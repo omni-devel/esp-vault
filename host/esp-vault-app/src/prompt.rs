@@ -208,12 +208,26 @@ impl eframe::App for UnlockPromptApp {
                         .inner_margin(Margin::same(12))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.label(
-                                egui::RichText::new("First connection on this computer — choose mount folder:")
-                                    .size(12.5)
-                                    .strong()
-                                    .color(theme::ACCENT_SOFT_FG),
-                            );
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Mount directory:")
+                                        .size(12.5)
+                                        .strong()
+                                        .color(theme::ACCENT_SOFT_FG),
+                                );
+                                if !self.mount_point_input.trim().is_empty() {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ui.small_button("Done").clicked() {
+                                            self.needs_mount_selection = false;
+                                            ctx.send_viewport_cmd(
+                                                egui::ViewportCommand::InnerSize(egui::vec2(
+                                                    450.0, 335.0,
+                                                )),
+                                            );
+                                        }
+                                    });
+                                }
+                            });
                             ui.add_space(4.0);
                             ui.horizontal(|ui| {
                                 ui.add(
@@ -237,36 +251,46 @@ impl eframe::App for UnlockPromptApp {
                         .inner_margin(Margin::same(12))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            egui::Grid::new("prompt_info_grid")
-                                .num_columns(2)
-                                .spacing([14.0, 4.0])
-                                .show(ui, |ui| {
-                                    ui.label(
-                                        egui::RichText::new("Mount Point")
-                                            .size(12.0)
-                                            .color(theme::TEXT_SECONDARY),
-                                    );
-                                    ui.monospace(&self.mount_point_input);
-                                    ui.end_row();
-
-                                    ui.label(
-                                        egui::RichText::new("Session")
-                                            .size(12.0)
-                                            .color(theme::TEXT_SECONDARY),
-                                    );
-                                    let dur = if self.config.session_timeout_minutes == 0 {
-                                        "Unlimited".to_string()
-                                    } else {
-                                        format!("{} minutes", self.config.session_timeout_minutes)
-                                    };
-                                    ui.label(
-                                        egui::RichText::new(dur)
-                                            .size(12.5)
-                                            .strong()
-                                            .color(theme::ACCENT_SOFT_FG),
-                                    );
-                                    ui.end_row();
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Mount Point")
+                                        .size(12.0)
+                                        .color(theme::TEXT_SECONDARY),
+                                );
+                                ui.add_space(6.0);
+                                ui.monospace(&self.mount_point_input);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui
+                                        .add_enabled(!self.busy, egui::Button::new("Edit").small())
+                                        .clicked()
+                                    {
+                                        self.needs_mount_selection = true;
+                                        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(
+                                            egui::vec2(450.0, 385.0),
+                                        ));
+                                    }
                                 });
+                            });
+                            ui.add_space(2.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Session")
+                                        .size(12.0)
+                                        .color(theme::TEXT_SECONDARY),
+                                );
+                                ui.add_space(28.0);
+                                let dur = if self.config.session_timeout_minutes == 0 {
+                                    "Unlimited".to_string()
+                                } else {
+                                    format!("{} minutes", self.config.session_timeout_minutes)
+                                };
+                                ui.label(
+                                    egui::RichText::new(dur)
+                                        .size(12.5)
+                                        .strong()
+                                        .color(theme::ACCENT_SOFT_FG),
+                                );
+                            });
                         });
                 }
 

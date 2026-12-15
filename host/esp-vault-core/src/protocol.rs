@@ -3,7 +3,8 @@ use serde::{Deserialize, Serialize};
 
 pub const SYNC_0: u8 = 0xAA;
 pub const SYNC_1: u8 = 0x55;
-pub const DEFAULT_BAUD: u32 = 1_500_000;
+pub const DEFAULT_BAUD: u32 = 921_600;
+pub const LEGACY_BAUD: u32 = 1_500_000;
 pub const MAX_PAYLOAD: usize = 8400;
 pub const CHUNK_SIZE: usize = 8192;
 

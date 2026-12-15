@@ -461,7 +461,7 @@ impl EspVaultApp {
                 mount_point: self.config.mount_point.clone(),
             };
             password.zeroize();
-            self.dispatch_ipc(ctx, req, "Initializing vault (PBKDF2 + NVS pepper)...", 20);
+            self.dispatch_ipc(ctx, req, "Initializing vault (PBKDF2 + NVS pepper)...", 30);
             return;
         }
 
@@ -510,7 +510,7 @@ impl EspVaultApp {
                 mount_point: self.config.mount_point.clone(),
             };
             pw.zeroize();
-            self.dispatch_ipc(ctx, req, "Verifying password on ESP32...", 20);
+            self.dispatch_ipc(ctx, req, "Verifying password on ESP32...", 30);
             return;
         }
 

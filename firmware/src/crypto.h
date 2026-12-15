@@ -1,4 +1,5 @@
 #pragma once
+#include <mbedtls/gcm.h>
 #include <stdint.h>
 #include <stddef.h>
 
@@ -28,6 +29,38 @@ struct VaultHeader {
     uint8_t  tag[TAG_LEN];
 };
 
+// Reusable AES-256-GCM session context so key schedule & GHASH tables are built once per session
+// rather than re-initialized on every 8 KB SD chunk transfer.
+class AesGcmSession {
+public:
+    AesGcmSession();
+    ~AesGcmSession();
+
+    bool set_key(const uint8_t key[KEY_LEN]);
+    void clear();
+    bool is_ready() const { return ready_; }
+
+    bool encrypt(
+        const uint8_t nonce[NONCE_LEN],
+        const uint8_t* aad, size_t aad_len,
+        const uint8_t* plaintext, size_t len,
+        uint8_t* ciphertext,
+        uint8_t out_tag[TAG_LEN]
+    );
+
+    bool decrypt(
+        const uint8_t nonce[NONCE_LEN],
+        const uint8_t* aad, size_t aad_len,
+        const uint8_t* ciphertext, size_t len,
+        const uint8_t tag[TAG_LEN],
+        uint8_t* plaintext
+    );
+
+private:
+    mbedtls_gcm_context ctx_;
+    bool ready_;
+};
+
 void random_bytes(uint8_t* out, size_t len);
 void zeroize(void* buf, size_t len);
 
@@ -37,7 +70,8 @@ bool load_pepper(uint8_t out_pepper[PEPPER_LEN]);
 bool regenerate_pepper(uint8_t out_pepper[PEPPER_LEN]);
 void clear_pepper();
 
-// KDF: PBKDF2-HMAC-SHA256(password || pepper, salt, iters) -> 32-byte KEK
+// Optimized PBKDF2-HMAC-SHA256(password || pepper, salt, iters) -> 32-byte KEK
+// Precomputes HMAC ipad/opad SHA-256 midstates and yields periodically to prevent WDT resets.
 bool derive_kek(
     const uint8_t* password, size_t pw_len,
     const uint8_t pepper[PEPPER_LEN],

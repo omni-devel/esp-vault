@@ -282,6 +282,7 @@ impl DaemonState {
         if let Some(ref m) = self.mounted {
             self.sync_fs_usage();
             if unlocked {
+                m.control().preload_entries(self.entries.clone());
                 m.mark_unlocked();
                 self.start_session_timer();
             } else {
@@ -299,6 +300,9 @@ impl DaemonState {
         let control = Arc::new(FsControl::new(unlocked));
         if let Some(ref st) = self.device_status {
             control.update_sd_usage(st.sd_total_bytes, st.sd_used_bytes);
+        }
+        if unlocked {
+            control.preload_entries(self.entries.clone());
         }
 
         let cb_control = Arc::clone(&control);

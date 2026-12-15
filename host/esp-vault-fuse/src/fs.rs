@@ -23,6 +23,7 @@ pub struct VaultFsControl {
     needs_reload: AtomicBool,
     sd_total_bytes: AtomicU64,
     sd_used_bytes: AtomicU64,
+    preloaded_entries: Mutex<Option<Vec<VaultEntry>>>,
 }
 
 impl VaultFsControl {
@@ -33,6 +34,7 @@ impl VaultFsControl {
             needs_reload: AtomicBool::new(false),
             sd_total_bytes: AtomicU64::new(512 * 1024 * 1024),
             sd_used_bytes: AtomicU64::new(0),
+            preloaded_entries: Mutex::new(None),
         }
     }
 
@@ -41,6 +43,10 @@ impl VaultFsControl {
             self.sd_total_bytes.store(total_bytes, Ordering::Relaxed);
             self.sd_used_bytes.store(used_bytes, Ordering::Relaxed);
         }
+    }
+
+    pub fn preload_entries(&self, entries: Vec<VaultEntry>) {
+        *self.preloaded_entries.lock() = Some(entries);
     }
 
     pub fn is_unlocked(&self) -> bool {
@@ -56,6 +62,7 @@ impl VaultFsControl {
     pub fn set_locked(&self) {
         self.unlocked.store(false, Ordering::Release);
         self.needs_reload.store(false, Ordering::Release);
+        *self.preloaded_entries.lock() = None;
         self.needs_wipe.store(true, Ordering::Release);
     }
 }
@@ -150,9 +157,13 @@ impl EspVaultFs {
     }
 
     fn reload_index(&mut self) -> Result<(), VaultError> {
-        let entries = {
-            let mut c = self.client.lock();
-            c.list_index()?
+        let preloaded = self.control.preloaded_entries.lock().take();
+        let entries = match preloaded {
+            Some(list) => list,
+            None => {
+                let mut c = self.client.lock();
+                c.list_index()?
+            }
         };
         self.reset_to_root();
         let mut sorted = entries;

@@ -1,12 +1,12 @@
 #include "crypto.h"
+#include "led.h"
 #include "protocol.h"
 #include <Arduino.h>
 #include <Preferences.h>
 #include <esp_system.h>
 #include <mbedtls/gcm.h>
-#include <mbedtls/md.h>
-#include <mbedtls/pkcs5.h>
 #include <mbedtls/platform_util.h>
+#include <mbedtls/sha256.h>
 #include <string.h>
 
 namespace crypto {
@@ -15,6 +15,65 @@ static const char* NVS_NS = "espvault";
 static const char* NVS_KEY_PEPPER = "pepper";
 static const char* NVS_KEY_FAILS = "fails";
 static const uint8_t VAULT_MAGIC[8] = {'E','S','P','V','A','U','L','T'};
+
+AesGcmSession::AesGcmSession() : ready_(false) {
+    mbedtls_gcm_init(&ctx_);
+}
+
+AesGcmSession::~AesGcmSession() {
+    clear();
+}
+
+bool AesGcmSession::set_key(const uint8_t key[KEY_LEN]) {
+    clear();
+    mbedtls_gcm_init(&ctx_);
+    if (mbedtls_gcm_setkey(&ctx_, MBEDTLS_CIPHER_ID_AES, key, 256) == 0) {
+        ready_ = true;
+        return true;
+    }
+    mbedtls_gcm_free(&ctx_);
+    return false;
+}
+
+void AesGcmSession::clear() {
+    mbedtls_gcm_free(&ctx_);
+    mbedtls_gcm_init(&ctx_);
+    ready_ = false;
+}
+
+bool AesGcmSession::encrypt(
+    const uint8_t nonce[NONCE_LEN],
+    const uint8_t* aad, size_t aad_len,
+    const uint8_t* plaintext, size_t len,
+    uint8_t* ciphertext,
+    uint8_t out_tag[TAG_LEN]
+) {
+    if (!ready_) return false;
+    return mbedtls_gcm_crypt_and_tag(
+        &ctx_, MBEDTLS_GCM_ENCRYPT,
+        len, nonce, NONCE_LEN,
+        aad, aad_len,
+        plaintext, ciphertext,
+        TAG_LEN, out_tag
+    ) == 0;
+}
+
+bool AesGcmSession::decrypt(
+    const uint8_t nonce[NONCE_LEN],
+    const uint8_t* aad, size_t aad_len,
+    const uint8_t* ciphertext, size_t len,
+    const uint8_t tag[TAG_LEN],
+    uint8_t* plaintext
+) {
+    if (!ready_) return false;
+    return mbedtls_gcm_auth_decrypt(
+        &ctx_, len,
+        nonce, NONCE_LEN,
+        aad, aad_len,
+        tag, TAG_LEN,
+        ciphertext, plaintext
+    ) == 0;
+}
 
 uint32_t load_failed_attempts() {
     Preferences prefs;
@@ -39,7 +98,9 @@ void random_bytes(uint8_t* out, size_t len) {
 }
 
 void zeroize(void* buf, size_t len) {
-    mbedtls_platform_zeroize(buf, len);
+    if (buf && len > 0) {
+        mbedtls_platform_zeroize(buf, len);
+    }
 }
 
 bool load_pepper(uint8_t out_pepper[PEPPER_LEN]) {
@@ -78,6 +139,10 @@ void clear_pepper() {
     }
 }
 
+// Fast PBKDF2-HMAC-SHA256 for 32-byte output (1 block):
+// Precomputes the SHA-256 midstate after the 64-byte HMAC ipad and opad key blocks ONCE,
+// eliminating 50% of all SHA-256 compressions and avoiding mbedtls_md virtual dispatch,
+// while calling yield() periodically so FreeRTOS Task Watchdog Timer never trips.
 bool derive_kek(
     const uint8_t* password, size_t pw_len,
     const uint8_t pepper[PEPPER_LEN],
@@ -85,8 +150,9 @@ bool derive_kek(
     uint32_t iters,
     uint8_t out_kek[KEY_LEN]
 ) {
-    // Combine password || pepper
-    size_t combined_len = pw_len + PEPPER_LEN;
+    if (iters == 0) return false;
+
+    const size_t combined_len = pw_len + PEPPER_LEN;
     uint8_t* combined = static_cast<uint8_t*>(malloc(combined_len));
     if (!combined) return false;
 
@@ -95,23 +161,106 @@ bool derive_kek(
     }
     memcpy(combined + pw_len, pepper, PEPPER_LEN);
 
-    mbedtls_md_context_t md_ctx;
-    mbedtls_md_init(&md_ctx);
-    const mbedtls_md_info_t* md_info = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
-    int rc = mbedtls_md_setup(&md_ctx, md_info, 1);
-    if (rc == 0) {
-        rc = mbedtls_pkcs5_pbkdf2_hmac(
-            &md_ctx,
-            combined, combined_len,
-            salt, SALT_LEN,
-            iters,
-            KEY_LEN, out_kek
-        );
+    uint8_t key_block[64];
+    memset(key_block, 0, sizeof(key_block));
+
+    if (combined_len > sizeof(key_block)) {
+        if (mbedtls_sha256_ret(combined, combined_len, key_block, 0) != 0) {
+            zeroize(combined, combined_len);
+            free(combined);
+            return false;
+        }
+    } else {
+        memcpy(key_block, combined, combined_len);
     }
-    mbedtls_md_free(&md_ctx);
     zeroize(combined, combined_len);
     free(combined);
-    return rc == 0;
+
+    uint8_t ipad[64];
+    uint8_t opad[64];
+    for (size_t i = 0; i < 64; ++i) {
+        ipad[i] = key_block[i] ^ 0x36U;
+        opad[i] = key_block[i] ^ 0x5CU;
+    }
+    zeroize(key_block, sizeof(key_block));
+
+    mbedtls_sha256_context ipad_mid, opad_mid, work;
+    mbedtls_sha256_init(&ipad_mid);
+    mbedtls_sha256_init(&opad_mid);
+    mbedtls_sha256_init(&work);
+
+    bool ok = false;
+    uint8_t u[32];
+    uint8_t acc[32];
+    const uint8_t block_idx_be[4] = {0, 0, 0, 1};
+
+    do {
+        if (mbedtls_sha256_starts_ret(&ipad_mid, 0) != 0) break;
+        if (mbedtls_sha256_update_ret(&ipad_mid, ipad, 64) != 0) break;
+
+        if (mbedtls_sha256_starts_ret(&opad_mid, 0) != 0) break;
+        if (mbedtls_sha256_update_ret(&opad_mid, opad, 64) != 0) break;
+
+        // U_1 = HMAC(key, salt || INT_32_BE(1))
+        mbedtls_sha256_clone(&work, &ipad_mid);
+        if (mbedtls_sha256_update_ret(&work, salt, SALT_LEN) != 0) break;
+        if (mbedtls_sha256_update_ret(&work, block_idx_be, 4) != 0) break;
+        if (mbedtls_sha256_finish_ret(&work, u) != 0) break;
+
+        mbedtls_sha256_clone(&work, &opad_mid);
+        if (mbedtls_sha256_update_ret(&work, u, 32) != 0) break;
+        if (mbedtls_sha256_finish_ret(&work, u) != 0) break;
+
+        memcpy(acc, u, 32);
+
+        // U_2 .. U_iters using cloned midstates (1 block inner + 1 block outer per iteration)
+        bool iter_err = false;
+        for (uint32_t i = 1; i < iters; ++i) {
+            mbedtls_sha256_clone(&work, &ipad_mid);
+            if (mbedtls_sha256_update_ret(&work, u, 32) != 0 ||
+                mbedtls_sha256_finish_ret(&work, u) != 0) {
+                iter_err = true;
+                break;
+            }
+
+            mbedtls_sha256_clone(&work, &opad_mid);
+            if (mbedtls_sha256_update_ret(&work, u, 32) != 0 ||
+                mbedtls_sha256_finish_ret(&work, u) != 0) {
+                iter_err = true;
+                break;
+            }
+
+            // 32-bit word XOR accumulation
+            uint32_t* acc32 = reinterpret_cast<uint32_t*>(acc);
+            const uint32_t* u32 = reinterpret_cast<const uint32_t*>(u);
+            acc32[0] ^= u32[0];
+            acc32[1] ^= u32[1];
+            acc32[2] ^= u32[2];
+            acc32[3] ^= u32[3];
+            acc32[4] ^= u32[4];
+            acc32[5] ^= u32[5];
+            acc32[6] ^= u32[6];
+            acc32[7] ^= u32[7];
+
+            if ((i & 1023U) == 0) {
+                StatusLed::tick();
+                yield();
+            }
+        }
+        if (iter_err) break;
+
+        memcpy(out_kek, acc, KEY_LEN);
+        ok = true;
+    } while (false);
+
+    zeroize(ipad, sizeof(ipad));
+    zeroize(opad, sizeof(opad));
+    zeroize(u, sizeof(u));
+    zeroize(acc, sizeof(acc));
+    mbedtls_sha256_free(&work);
+    mbedtls_sha256_free(&ipad_mid);
+    mbedtls_sha256_free(&opad_mid);
+    return ok;
 }
 
 bool aes_gcm_encrypt(
@@ -122,20 +271,9 @@ bool aes_gcm_encrypt(
     uint8_t* ciphertext,
     uint8_t out_tag[TAG_LEN]
 ) {
-    mbedtls_gcm_context ctx;
-    mbedtls_gcm_init(&ctx);
-    int rc = mbedtls_gcm_setkey(&ctx, MBEDTLS_CIPHER_ID_AES, key, 256);
-    if (rc == 0) {
-        rc = mbedtls_gcm_crypt_and_tag(
-            &ctx, MBEDTLS_GCM_ENCRYPT,
-            len, nonce, NONCE_LEN,
-            aad, aad_len,
-            plaintext, ciphertext,
-            TAG_LEN, out_tag
-        );
-    }
-    mbedtls_gcm_free(&ctx);
-    return rc == 0;
+    AesGcmSession s;
+    if (!s.set_key(key)) return false;
+    return s.encrypt(nonce, aad, aad_len, plaintext, len, ciphertext, out_tag);
 }
 
 bool aes_gcm_decrypt(
@@ -146,20 +284,9 @@ bool aes_gcm_decrypt(
     const uint8_t tag[TAG_LEN],
     uint8_t* plaintext
 ) {
-    mbedtls_gcm_context ctx;
-    mbedtls_gcm_init(&ctx);
-    int rc = mbedtls_gcm_setkey(&ctx, MBEDTLS_CIPHER_ID_AES, key, 256);
-    if (rc == 0) {
-        rc = mbedtls_gcm_auth_decrypt(
-            &ctx, len,
-            nonce, NONCE_LEN,
-            aad, aad_len,
-            tag, TAG_LEN,
-            ciphertext, plaintext
-        );
-    }
-    mbedtls_gcm_free(&ctx);
-    return rc == 0;
+    AesGcmSession s;
+    if (!s.set_key(key)) return false;
+    return s.decrypt(nonce, aad, aad_len, ciphertext, len, tag, plaintext);
 }
 
 void serialize_header(const VaultHeader& h, uint8_t out[VAULT_HEADER_SIZE]) {

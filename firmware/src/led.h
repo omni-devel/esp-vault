@@ -15,50 +15,81 @@ public:
         digitalWrite(PIN_FLASH_LED, LOW);
     }
 
-    static void on() {
+    static inline void on() {
         digitalWrite(PIN_STATUS_LED, LOW); // Active LOW
     }
 
-    static void off() {
+    static inline void off() {
         digitalWrite(PIN_STATUS_LED, HIGH);
     }
 
-    // Non-blocking activity pulse: turns LED ON immediately with ZERO delay(),
-    // and turns it OFF automatically from loop() after `duration_ms`.
-    static void pulse_async(uint16_t duration_ms = 35) {
+    // 100% non-blocking single pulse: zero delay(), auto-clears from loop().
+    static void pulse_async(uint16_t duration_ms = 25) {
+        LedState& s = state();
+        if (s.remaining_edges > 1) {
+            return; // Don't clobber an active multi-blink status pattern
+        }
         on();
-        off_at_ms_ = millis() + duration_ms;
-        active_ = true;
+        s.led_on = true;
+        s.remaining_edges = 1;
+        s.next_edge_ms = millis() + duration_ms;
+    }
+
+    // 100% non-blocking multi-blink pattern: zero delay() before sending UART responses!
+    static void blink(uint8_t times, uint16_t on_ms = 45, uint16_t off_ms = 45) {
+        if (times == 0) return;
+        LedState& s = state();
+        s.on_ms = on_ms;
+        s.off_ms = off_ms;
+        on();
+        s.led_on = true;
+        // Total remaining state transitions: (times * 2 - 1), ending in OFF state
+        s.remaining_edges = static_cast<uint8_t>(times * 2 - 1);
+        s.next_edge_ms = millis() + s.on_ms;
     }
 
     static void tick() {
-        if (active_ && static_cast<int32_t>(millis() - off_at_ms_) >= 0) {
-            off();
-            active_ = false;
-        }
-    }
+        LedState& s = state();
+        if (s.remaining_edges == 0) return;
+        uint32_t now = millis();
+        if (static_cast<int32_t>(now - s.next_edge_ms) < 0) return;
 
-    static void blink(uint8_t times, uint16_t on_ms = 50, uint16_t off_ms = 50) {
-        active_ = false;
-        for (uint8_t i = 0; i < times; ++i) {
-            on();
-            delay(on_ms);
+        s.remaining_edges--;
+        if (s.remaining_edges == 0) {
             off();
-            if (i + 1 < times) {
-                delay(off_ms);
-            }
+            s.led_on = false;
+            return;
+        }
+        if (s.led_on) {
+            off();
+            s.led_on = false;
+            s.next_edge_ms = now + s.off_ms;
+        } else {
+            on();
+            s.led_on = true;
+            s.next_edge_ms = now + s.on_ms;
         }
     }
 
 private:
-    static inline uint32_t off_at_ms_ = 0;
-    static inline bool active_ = false;
+    struct LedState {
+        uint32_t next_edge_ms;
+        uint16_t on_ms;
+        uint16_t off_ms;
+        uint8_t remaining_edges;
+        bool led_on;
+    };
+
+    static LedState& state() {
+        static LedState s = {0, 45, 45, 0, false};
+        return s;
+    }
 };
 
 // Non-blocking RAII guard: triggers the built-in LED without blocking SD transfers.
 class SdActivityLed {
 public:
-    explicit SdActivityLed(uint16_t pulse_ms = 30) {
+    explicit SdActivityLed(uint16_t pulse_ms = 25) {
         StatusLed::pulse_async(pulse_ms);
     }
 };

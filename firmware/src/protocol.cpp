@@ -1,17 +1,28 @@
 #include "protocol.h"
+#include "led.h"
 
 namespace proto {
 
-static uint32_t crc32_update(uint32_t crc, const uint8_t* data, size_t len) {
-    for (size_t i = 0; i < len; ++i) {
-        crc ^= data[i];
+// 256-entry IEEE 802.3 CRC-32 table in fast zero-wait-state internal SRAM (~12x faster than bit-by-bit loop).
+static uint32_t crc32_table[256];
+static bool crc32_table_ready = false;
+
+static void ensure_crc32_table() {
+    if (crc32_table_ready) return;
+    for (uint32_t i = 0; i < 256; ++i) {
+        uint32_t c = i;
         for (int b = 0; b < 8; ++b) {
-            if (crc & 1) {
-                crc = (crc >> 1) ^ 0xEDB88320UL;
-            } else {
-                crc >>= 1;
-            }
+            c = (c & 1U) ? ((c >> 1) ^ 0xEDB88320UL) : (c >> 1);
         }
+        crc32_table[i] = c;
+    }
+    crc32_table_ready = true;
+}
+
+static inline uint32_t crc32_update(uint32_t crc, const uint8_t* data, size_t len) {
+    ensure_crc32_table();
+    for (size_t i = 0; i < len; ++i) {
+        crc = crc32_table[(crc ^ data[i]) & 0xFFU] ^ (crc >> 8);
     }
     return crc;
 }
@@ -24,8 +35,8 @@ uint32_t crc32_frame(uint8_t code, uint8_t seq, uint16_t len, const uint8_t* pay
     uint8_t hdr[4];
     hdr[0] = code;
     hdr[1] = seq;
-    hdr[2] = len & 0xFF;
-    hdr[3] = (len >> 8) & 0xFF;
+    hdr[2] = static_cast<uint8_t>(len & 0xFFU);
+    hdr[3] = static_cast<uint8_t>((len >> 8) & 0xFFU);
     uint32_t crc = crc32_update(0xFFFFFFFFUL, hdr, 4);
     if (payload && len > 0) {
         crc = crc32_update(crc, payload, len);
@@ -33,43 +44,58 @@ uint32_t crc32_frame(uint8_t code, uint8_t seq, uint16_t len, const uint8_t* pay
     return ~crc;
 }
 
-static bool read_exact(uint8_t* buf, size_t count, uint32_t timeout_ms) {
+static bool read_exact(uint8_t* buf, size_t count, uint32_t inter_byte_timeout_ms) {
     size_t got = 0;
-    uint32_t start = millis();
+    uint32_t last_progress = millis();
     while (got < count) {
         int avail = Serial.available();
         if (avail > 0) {
             size_t to_read = min(static_cast<size_t>(avail), count - got);
             size_t n = Serial.readBytes(buf + got, to_read);
             got += n;
-            start = millis(); // reset inter-byte timeout on progress
+            last_progress = millis();
         } else {
-            if (millis() - start > timeout_ms) {
+            if (millis() - last_progress > inter_byte_timeout_ms) {
                 return false;
             }
-            delayMicroseconds(50);
+            StatusLed::tick();
+            delayMicroseconds(40);
         }
     }
     return true;
 }
 
 bool read_frame(Frame& out, uint32_t timeout_ms) {
-    // Wait for SYNC_0, SYNC_1
-    while (Serial.available() > 0) {
-        int b0 = Serial.read();
-        if (b0 != SYNC_0) {
-            continue;
+    // At 921600+ baud, an 8.4 KB frame arrives in ~90ms; cap inter-byte stall timeout
+    // so truncated line noise never blocks the parser for seconds.
+    const uint32_t byte_timeout = min<uint32_t>(timeout_ms, 350);
+    bool have_sync0 = false;
+
+    while (Serial.available() > 0 || have_sync0) {
+        if (!have_sync0) {
+            int b0 = Serial.read();
+            if (b0 != SYNC_0) {
+                continue;
+            }
         }
+        have_sync0 = false;
+
         uint8_t b1 = 0;
-        if (!read_exact(&b1, 1, 200)) {
+        if (!read_exact(&b1, 1, 120)) {
             return false;
+        }
+        if (b1 == SYNC_0) {
+            // Consecutive 0xAA (e.g. noise 0xAA right before real 0xAA 0x55 sync):
+            // preserve SYNC_0 instead of dropping the real frame!
+            have_sync0 = true;
+            continue;
         }
         if (b1 != SYNC_1) {
             continue;
         }
 
         uint8_t hdr[4];
-        if (!read_exact(hdr, 4, timeout_ms)) {
+        if (!read_exact(hdr, 4, byte_timeout)) {
             return false;
         }
         out.cmd = hdr[0];
@@ -77,18 +103,19 @@ bool read_frame(Frame& out, uint32_t timeout_ms) {
         out.len = read_u16_le(hdr + 2);
 
         if (out.len > MAX_PAYLOAD) {
-            send_response(STATUS_ERR_INVALID_ARGS, out.seq);
-            return false;
+            // False 0xAA 0x55 sync in boot/line noise: do not emit a bogus response frame,
+            // keep scanning any buffered bytes for the real sync marker.
+            continue;
         }
 
         if (out.len > 0) {
-            if (!read_exact(out.payload, out.len, timeout_ms)) {
+            if (!read_exact(out.payload, out.len, byte_timeout)) {
                 return false;
             }
         }
 
         uint8_t crc_buf[4];
-        if (!read_exact(crc_buf, 4, timeout_ms)) {
+        if (!read_exact(crc_buf, 4, byte_timeout)) {
             return false;
         }
         uint32_t rx_crc = read_u32_le(crc_buf);
@@ -108,8 +135,8 @@ void send_response(uint8_t status, uint8_t seq, const uint8_t* payload, uint16_t
     hdr[1] = SYNC_1;
     hdr[2] = status;
     hdr[3] = seq;
-    hdr[4] = len & 0xFF;
-    hdr[5] = (len >> 8) & 0xFF;
+    hdr[4] = static_cast<uint8_t>(len & 0xFFU);
+    hdr[5] = static_cast<uint8_t>((len >> 8) & 0xFFU);
 
     uint32_t crc = crc32_frame(status, seq, len, payload);
     uint8_t crc_buf[4];

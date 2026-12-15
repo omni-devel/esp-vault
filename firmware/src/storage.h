@@ -62,10 +62,18 @@ private:
     bool sd_mounted_;
     proto::VaultState state_;
     uint8_t dek_[crypto::KEY_LEN];
+    crypto::AesGcmSession gcm_;
     uint32_t failed_attempts_;
+
+    // Cached SD capacity to avoid full FAT32 table scans on every GET_STATUS
+    bool usage_cached_;
+    uint64_t sd_total_bytes_;
+    uint64_t sd_used_bytes_;
 
     uint32_t next_id_;
     std::vector<VaultEntry> index_;
+    std::vector<uint8_t> index_cache_;
+    bool index_cache_valid_;
 
     // Active streaming write state
     bool write_active_;
@@ -84,6 +92,10 @@ private:
     uint8_t read_base_nonce_[crypto::NONCE_LEN];
     File read_file_;
 
+    void clear_index_cache();
+    void adjust_cached_usage(int64_t delta);
+    static void backoff_sleep(uint32_t ms);
+
     void abort_active_write();
     void close_read_cache();
     bool read_vault_header(crypto::VaultHeader& out_hdr);
@@ -95,6 +107,7 @@ private:
 
     int find_entry_by_path(const std::string& path) const;
     int find_entry_by_id(uint32_t id) const;
+    static uint64_t estimate_encrypted_size(uint32_t plain_size);
     static std::string data_file_path(uint32_t id, bool tmp = false);
     static void make_chunk_nonce(const uint8_t base[crypto::NONCE_LEN],
                                  uint32_t chunk_idx,

@@ -42,7 +42,11 @@ VaultStorage::VaultStorage()
     : sd_mounted_(false),
       state_(proto::STATE_NO_SD),
       failed_attempts_(0),
+      usage_cached_(false),
+      sd_total_bytes_(0),
+      sd_used_bytes_(0),
       next_id_(1),
+      index_cache_valid_(false),
       write_active_(false),
       write_file_id_(0),
       write_mode_(0600),
@@ -56,20 +60,57 @@ VaultStorage::VaultStorage()
     crypto::zeroize(read_base_nonce_, sizeof(read_base_nonce_));
 }
 
+void VaultStorage::clear_index_cache() {
+    if (!index_cache_.empty()) {
+        crypto::zeroize(index_cache_.data(), index_cache_.size());
+        index_cache_.clear();
+        index_cache_.shrink_to_fit();
+    }
+    index_cache_valid_ = false;
+}
+
+void VaultStorage::adjust_cached_usage(int64_t delta) {
+    if (!usage_cached_) return;
+    if (delta >= 0) {
+        sd_used_bytes_ = min<uint64_t>(sd_total_bytes_, sd_used_bytes_ + static_cast<uint64_t>(delta));
+    } else {
+        uint64_t sub = static_cast<uint64_t>(-delta);
+        sd_used_bytes_ = (sd_used_bytes_ > sub) ? (sd_used_bytes_ - sub) : 0;
+    }
+}
+
+uint64_t VaultStorage::estimate_encrypted_size(uint32_t plain_size) {
+    if (plain_size == 0) return 16;
+    uint64_t chunks = (static_cast<uint64_t>(plain_size) + proto::CHUNK_SIZE - 1) / proto::CHUNK_SIZE;
+    return 16 + static_cast<uint64_t>(plain_size) + chunks * (2 + crypto::TAG_LEN);
+}
+
+void VaultStorage::backoff_sleep(uint32_t ms) {
+    uint32_t start = millis();
+    while (millis() - start < ms) {
+        StatusLed::tick();
+        delay(10);
+    }
+}
+
 bool VaultStorage::init_sd() {
-    SdActivityLed led(30);
-    // 1-bit SDMMC mode: frees GPIO 4 (white flash LED) and keeps camera pins usable.
-    if (!SD_MMC.begin("/sdcard", true)) {
+    SdActivityLed led(25);
+    usage_cached_ = false;
+    sd_total_bytes_ = 0;
+    sd_used_bytes_ = 0;
+
+    // 1-bit SDMMC mode frees GPIO 4 (white flash LED).
+    // Try 40 MHz High-Speed clock first (~2x faster SD throughput), falling back to 20 MHz default.
+    bool mounted = SD_MMC.begin("/sdcard", true, false, SDMMC_FREQ_HIGHSPEED, 8);
+    if (!mounted) {
+        mounted = SD_MMC.begin("/sdcard", true, false, SDMMC_FREQ_DEFAULT, 8);
+    }
+    if (!mounted || SD_MMC.cardType() == CARD_NONE) {
         sd_mounted_ = false;
         state_ = proto::STATE_NO_SD;
         return false;
     }
-    uint8_t card_type = SD_MMC.cardType();
-    if (card_type == CARD_NONE) {
-        sd_mounted_ = false;
-        state_ = proto::STATE_NO_SD;
-        return false;
-    }
+
     sd_mounted_ = true;
     failed_attempts_ = crypto::load_failed_attempts();
 
@@ -89,9 +130,14 @@ StorageStatus VaultStorage::get_status() {
     }
     st.sd_present = sd_mounted_;
     if (sd_mounted_) {
-        SdActivityLed led(12);
-        st.sd_total_bytes = SD_MMC.totalBytes();
-        st.sd_used_bytes = SD_MMC.usedBytes();
+        if (!usage_cached_) {
+            SdActivityLed led(15);
+            sd_total_bytes_ = SD_MMC.totalBytes();
+            sd_used_bytes_ = SD_MMC.usedBytes();
+            usage_cached_ = true;
+        }
+        st.sd_total_bytes = sd_total_bytes_;
+        st.sd_used_bytes = sd_used_bytes_;
     }
     st.state = state_;
     st.failed_attempts = failed_attempts_;
@@ -190,7 +236,7 @@ bool VaultStorage::deserialize_index_plain(const uint8_t* buf, size_t len) {
     uint32_t cnt = proto::read_u32_le(buf + o); o += 4;
 
     std::vector<VaultEntry> parsed;
-    parsed.reserve(cnt);
+    parsed.reserve(min<uint32_t>(cnt, 4096));
 
     for (uint32_t i = 0; i < cnt; ++i) {
         if (o + 23 > len) return false;
@@ -213,20 +259,22 @@ bool VaultStorage::deserialize_index_plain(const uint8_t* buf, size_t len) {
 
 bool VaultStorage::save_index() {
     SdActivityLed led;
-    std::vector<uint8_t> plain = serialize_index_plain();
+    clear_index_cache();
+    index_cache_ = serialize_index_plain();
+    index_cache_valid_ = true;
+
     uint8_t nonce[crypto::NONCE_LEN];
     uint8_t tag[crypto::TAG_LEN];
     crypto::random_bytes(nonce, sizeof(nonce));
 
-    std::vector<uint8_t> ct(plain.size());
+    std::vector<uint8_t> ct(index_cache_.size());
     static const uint8_t aad[] = {'I','N','D','E','X','1'};
-    bool ok = crypto::aes_gcm_encrypt(
-        dek_, nonce,
+    bool ok = gcm_.encrypt(
+        nonce,
         aad, sizeof(aad),
-        plain.data(), plain.size(),
+        index_cache_.data(), index_cache_.size(),
         ct.data(), tag
     );
-    crypto::zeroize(plain.data(), plain.size());
     if (!ok) return false;
 
     File f = SD_MMC.open(PATH_INDEX_TMP, FILE_WRITE);
@@ -249,6 +297,8 @@ bool VaultStorage::save_index() {
 
 bool VaultStorage::load_index() {
     SdActivityLed led;
+    clear_index_cache();
+
     File f = SD_MMC.open(PATH_INDEX, FILE_READ);
     if (!f) return false;
     size_t fsize = f.size();
@@ -272,8 +322,8 @@ bool VaultStorage::load_index() {
     }
 
     static const uint8_t aad[] = {'I','N','D','E','X','1'};
-    bool ok = crypto::aes_gcm_decrypt(
-        dek_, nonce,
+    bool ok = gcm_.decrypt(
+        nonce,
         aad, sizeof(aad),
         ct.data(), ct_len,
         tag, plain.data()
@@ -283,7 +333,12 @@ bool VaultStorage::load_index() {
         return false;
     }
     bool parsed = deserialize_index_plain(plain.data(), plain.size());
-    crypto::zeroize(plain.data(), plain.size());
+    if (parsed) {
+        index_cache_ = std::move(plain);
+        index_cache_valid_ = true;
+    } else {
+        crypto::zeroize(plain.data(), plain.size());
+    }
     return parsed;
 }
 
@@ -308,18 +363,20 @@ proto::Status VaultStorage::init_vault(const uint8_t* pw, size_t pw_len) {
     crypto::VaultHeader hdr{};
     bool ok = crypto::create_vault_header(pw, pw_len, pepper, dek_, hdr);
     crypto::zeroize(pepper, sizeof(pepper));
-    if (!ok) {
+    if (!ok || !gcm_.set_key(dek_)) {
+        gcm_.clear();
         crypto::zeroize(dek_, sizeof(dek_));
         return proto::STATUS_ERR_CRYPTO;
     }
 
     {
-        SdActivityLed led(40);
+        SdActivityLed led(30);
         if (!SD_MMC.exists(PATH_VAULT_DIR)) SD_MMC.mkdir(PATH_VAULT_DIR);
         if (!SD_MMC.exists(PATH_DATA_DIR)) SD_MMC.mkdir(PATH_DATA_DIR);
     }
 
     if (!write_vault_header(hdr)) {
+        gcm_.clear();
         crypto::zeroize(dek_, sizeof(dek_));
         return proto::STATUS_ERR_IO;
     }
@@ -327,14 +384,17 @@ proto::Status VaultStorage::init_vault(const uint8_t* pw, size_t pw_len) {
     index_.clear();
     next_id_ = 1;
     if (!save_index()) {
+        gcm_.clear();
         crypto::zeroize(dek_, sizeof(dek_));
         return proto::STATUS_ERR_IO;
     }
 
-    failed_attempts_ = 0;
-    crypto::save_failed_attempts(0);
+    if (failed_attempts_ != 0) {
+        failed_attempts_ = 0;
+        crypto::save_failed_attempts(0);
+    }
     state_ = proto::STATE_UNLOCKED;
-    StatusLed::blink(2, 70, 70);
+    StatusLed::blink(2, 55, 55);
     return proto::STATUS_OK;
 }
 
@@ -367,30 +427,36 @@ proto::Status VaultStorage::unlock(const uint8_t* pw, size_t pw_len) {
         crypto::zeroize(candidate_dek, sizeof(candidate_dek));
         failed_attempts_++;
         crypto::save_failed_attempts(failed_attempts_);
-        // Persistent escalating anti-bruteforce delay (survives ESP32 reset, capped at 15s)
-        uint32_t backoff = min<uint32_t>(failed_attempts_ * 1000, 15000);
-        delay(backoff);
+        // Capped persistent anti-bruteforce penalty (max 2.5s so UART never hits host timeout)
+        uint32_t backoff = min<uint32_t>(failed_attempts_ * 400, 2500);
+        backoff_sleep(backoff);
         return proto::STATUS_ERR_AUTH_FAILED;
     }
 
     memcpy(dek_, candidate_dek, sizeof(dek_));
     crypto::zeroize(candidate_dek, sizeof(candidate_dek));
 
-    if (!load_index()) {
+    if (!gcm_.set_key(dek_) || !load_index()) {
+        gcm_.clear();
         crypto::zeroize(dek_, sizeof(dek_));
         return proto::STATUS_ERR_CRYPTO;
     }
 
-    failed_attempts_ = 0;
-    crypto::save_failed_attempts(0);
+    // Only write NVS if there were prior failed attempts (saves NVS flash wear & ~15ms latency)
+    if (failed_attempts_ != 0) {
+        failed_attempts_ = 0;
+        crypto::save_failed_attempts(0);
+    }
     state_ = proto::STATE_UNLOCKED;
-    StatusLed::blink(2, 50, 50);
+    StatusLed::blink(2, 45, 45);
     return proto::STATUS_OK;
 }
 
 proto::Status VaultStorage::lock() {
     abort_active_write();
     close_read_cache();
+    clear_index_cache();
+    gcm_.clear();
     crypto::zeroize(dek_, sizeof(dek_));
     crypto::zeroize(chunk_io_buf, sizeof(chunk_io_buf));
     index_.clear();
@@ -398,7 +464,7 @@ proto::Status VaultStorage::lock() {
     if (sd_mounted_ && state_ == proto::STATE_UNLOCKED) {
         state_ = proto::STATE_LOCKED;
     }
-    StatusLed::blink(1, 100, 0);
+    StatusLed::blink(1, 80, 0);
     return proto::STATUS_OK;
 }
 
@@ -431,7 +497,7 @@ proto::Status VaultStorage::change_password(const uint8_t* old_pw, size_t old_le
         crypto::zeroize(unwrapped_dek, sizeof(unwrapped_dek));
         failed_attempts_++;
         crypto::save_failed_attempts(failed_attempts_);
-        delay(min<uint32_t>(failed_attempts_ * 1000, 15000));
+        backoff_sleep(min<uint32_t>(failed_attempts_ * 400, 2500));
         return proto::STATUS_ERR_AUTH_FAILED;
     }
 
@@ -447,9 +513,11 @@ proto::Status VaultStorage::change_password(const uint8_t* old_pw, size_t old_le
         return proto::STATUS_ERR_IO;
     }
 
-    failed_attempts_ = 0;
-    crypto::save_failed_attempts(0);
-    StatusLed::blink(3, 50, 50);
+    if (failed_attempts_ != 0) {
+        failed_attempts_ = 0;
+        crypto::save_failed_attempts(0);
+    }
+    StatusLed::blink(3, 45, 45);
     return proto::STATUS_OK;
 }
 
@@ -493,12 +561,17 @@ bool VaultStorage::wipe_dir_recursive(const char* dir_path, bool remove_self) {
 proto::Status VaultStorage::format_sd(bool regen_pepper) {
     abort_active_write();
     close_read_cache();
+    clear_index_cache();
+    gcm_.clear();
     crypto::zeroize(dek_, sizeof(dek_));
     crypto::zeroize(chunk_io_buf, sizeof(chunk_io_buf));
     index_.clear();
     next_id_ = 1;
-    failed_attempts_ = 0;
-    crypto::save_failed_attempts(0);
+    usage_cached_ = false;
+    if (failed_attempts_ != 0) {
+        failed_attempts_ = 0;
+        crypto::save_failed_attempts(0);
+    }
 
     if (!sd_mounted_ && !init_sd()) {
         return proto::STATUS_ERR_NO_SD;
@@ -506,7 +579,7 @@ proto::Status VaultStorage::format_sd(bool regen_pepper) {
 
     {
         SdActivityLed led(40);
-        // Perform a real fast FAT/FAT32 quick format via FatFs f_mkfs() (~1-2s regardless of file count).
+        // Fast FAT/FAT32 quick format via FatFs f_mkfs() (~1-2s regardless of file count).
         bool formatted = false;
         uint8_t* work = static_cast<uint8_t*>(malloc(4096));
         if (work) {
@@ -515,13 +588,13 @@ proto::Status VaultStorage::format_sd(bool regen_pepper) {
             if (fr == FR_OK) {
                 formatted = true;
                 SD_MMC.end();
-                delay(50);
+                delay(40);
                 init_sd();
             }
         }
-        // Fallback if f_mkfs was unavailable on this partition layout
         if (!formatted) {
             wipe_dir_recursive("/", false);
+            usage_cached_ = false;
         }
     }
 
@@ -532,13 +605,16 @@ proto::Status VaultStorage::format_sd(bool regen_pepper) {
     }
 
     state_ = sd_mounted_ ? proto::STATE_UNINITIALIZED : proto::STATE_NO_SD;
-    StatusLed::blink(3, 80, 60);
+    StatusLed::blink(3, 60, 50);
     return sd_mounted_ ? proto::STATUS_OK : proto::STATUS_ERR_IO;
 }
 
 int VaultStorage::find_entry_by_path(const std::string& path) const {
+    const size_t plen = path.size();
     for (size_t i = 0; i < index_.size(); ++i) {
-        if (index_[i].path == path) return static_cast<int>(i);
+        if (index_[i].path.size() == plen && index_[i].path == path) {
+            return static_cast<int>(i);
+        }
     }
     return -1;
 }
@@ -576,18 +652,21 @@ proto::Status VaultStorage::serialize_index_slice(uint32_t offset, uint8_t* out_
                                                   uint16_t max_len, uint16_t& out_len,
                                                   uint32_t& out_total, uint8_t& out_more) {
     if (state_ != proto::STATE_UNLOCKED) return proto::STATUS_ERR_LOCKED;
-    std::vector<uint8_t> plain = serialize_index_plain();
-    out_total = static_cast<uint32_t>(plain.size());
-    if (offset >= plain.size()) {
+    if (!index_cache_valid_) {
+        index_cache_ = serialize_index_plain();
+        index_cache_valid_ = true;
+    }
+    out_total = static_cast<uint32_t>(index_cache_.size());
+    if (offset >= index_cache_.size()) {
         out_len = 0;
         out_more = 0;
         return proto::STATUS_OK;
     }
-    size_t rem = plain.size() - offset;
+    size_t rem = index_cache_.size() - offset;
     size_t take = min<size_t>(rem, max_len);
-    memcpy(out_buf, plain.data() + offset, take);
+    memcpy(out_buf, index_cache_.data() + offset, take);
     out_len = static_cast<uint16_t>(take);
-    out_more = (offset + take < plain.size()) ? 1 : 0;
+    out_more = (offset + take < index_cache_.size()) ? 1 : 0;
     return proto::STATUS_OK;
 }
 
@@ -630,7 +709,6 @@ proto::Status VaultStorage::read_chunk(uint32_t file_id, uint32_t chunk_idx,
         read_active_ = true;
     }
 
-    // Each non-last chunk occupies: 2 (len) + CHUNK_SIZE + TAG_LEN bytes
     const size_t full_chunk_disk = 2 + proto::CHUNK_SIZE + crypto::TAG_LEN;
     size_t seek_pos = 16 + static_cast<size_t>(chunk_idx) * full_chunk_disk;
     if (read_file_.position() != seek_pos && !read_file_.seek(seek_pos)) {
@@ -660,8 +738,8 @@ proto::Status VaultStorage::read_chunk(uint32_t file_id, uint32_t chunk_idx,
     make_chunk_nonce(read_base_nonce_, chunk_idx, nonce);
     make_chunk_aad(file_id, chunk_idx, aad);
 
-    bool ok = crypto::aes_gcm_decrypt(
-        dek_, nonce,
+    bool ok = gcm_.decrypt(
+        nonce,
         aad, sizeof(aad),
         chunk_io_buf, ct_len,
         chunk_io_buf + ct_len, out_data
@@ -724,10 +802,14 @@ proto::Status VaultStorage::write_begin(const std::string& path, uint32_t mode,
 proto::Status VaultStorage::write_chunk(uint32_t file_id, uint32_t chunk_idx,
                                         const uint8_t* data, uint16_t len) {
     if (state_ != proto::STATE_UNLOCKED) return proto::STATUS_ERR_LOCKED;
-    if (!write_active_ || write_file_id_ != file_id || chunk_idx != write_expected_chunk_) {
+    if (!write_active_ || write_file_id_ != file_id) {
         return proto::STATUS_ERR_INVALID_ARGS;
     }
-    if (len > proto::CHUNK_SIZE) {
+    // Idempotent handling if the host retransmitted the last chunk after a lost ACK
+    if (write_expected_chunk_ > 0 && chunk_idx == write_expected_chunk_ - 1) {
+        return proto::STATUS_OK;
+    }
+    if (chunk_idx != write_expected_chunk_ || len > proto::CHUNK_SIZE) {
         return proto::STATUS_ERR_INVALID_ARGS;
     }
     if (write_total_bytes_ > 0xFFFF0000UL - len) {
@@ -741,8 +823,8 @@ proto::Status VaultStorage::write_chunk(uint32_t file_id, uint32_t chunk_idx,
     make_chunk_aad(file_id, chunk_idx, aad);
 
     proto::write_u16_le(chunk_io_buf, len);
-    bool ok = crypto::aes_gcm_encrypt(
-        dek_, nonce,
+    bool ok = gcm_.encrypt(
+        nonce,
         aad, sizeof(aad),
         data, len,
         chunk_io_buf + 2,
@@ -787,11 +869,14 @@ proto::Status VaultStorage::write_end(uint32_t file_id, uint32_t total_size) {
         return proto::STATUS_ERR_IO;
     }
 
+    uint64_t new_disk = estimate_encrypted_size(total_size);
     int existing = find_entry_by_path(write_path_);
     if (existing >= 0) {
+        uint64_t old_disk = estimate_encrypted_size(index_[existing].size);
         index_[existing].size = total_size;
         index_[existing].mode = write_mode_;
         index_[existing].mtime = write_mtime_;
+        adjust_cached_usage(static_cast<int64_t>(new_disk) - static_cast<int64_t>(old_disk));
     } else {
         VaultEntry e;
         e.id = file_id;
@@ -801,6 +886,7 @@ proto::Status VaultStorage::write_end(uint32_t file_id, uint32_t total_size) {
         e.mtime = write_mtime_;
         e.path = write_path_;
         index_.push_back(std::move(e));
+        adjust_cached_usage(static_cast<int64_t>(new_disk));
     }
 
     write_active_ = false;
@@ -842,8 +928,10 @@ proto::Status VaultStorage::delete_entry(const std::string& path) {
     } else {
         close_read_cache();
         SdActivityLed led;
+        uint64_t removed_disk = estimate_encrypted_size(index_[idx].size);
         std::string fpath = data_file_path(index_[idx].id, false);
         SD_MMC.remove(fpath.c_str());
+        adjust_cached_usage(-static_cast<int64_t>(removed_disk));
     }
 
     index_.erase(index_.begin() + idx);
@@ -870,7 +958,9 @@ proto::Status VaultStorage::rename_entry(const std::string& old_path, const std:
             return proto::STATUS_ERR_ALREADY_EXISTS;
         }
         SdActivityLed led;
+        uint64_t removed_disk = estimate_encrypted_size(index_[dst].size);
         SD_MMC.remove(data_file_path(index_[dst].id, false).c_str());
+        adjust_cached_usage(-static_cast<int64_t>(removed_disk));
         index_.erase(index_.begin() + dst);
         src = find_entry_by_path(old_path);
     }

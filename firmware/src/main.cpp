@@ -1,4 +1,6 @@
 #include <Arduino.h>
+#include <esp32-hal-bt.h>
+#include <esp32-hal-cpu.h>
 #include "led.h"
 #include "protocol.h"
 #include "storage.h"
@@ -7,10 +9,12 @@ static VaultStorage vault;
 static proto::Frame rx_frame;
 static uint8_t tx_buf[proto::MAX_PAYLOAD];
 
-static const char* FW_VERSION = "1.0.0";
+static const char* FW_VERSION = "1.1.0";
 static const char* BOARD_NAME = "ESP32-CAM-AI-Thinker";
 
 static void handle_frame(const proto::Frame& f) {
+    uint16_t tx_used = 0;
+
     switch (f.cmd) {
         case proto::CMD_PING: {
             size_t o = 0;
@@ -21,7 +25,8 @@ static void handle_frame(const proto::Frame& f) {
             uint8_t blen = static_cast<uint8_t>(strlen(BOARD_NAME));
             tx_buf[o++] = blen;
             memcpy(tx_buf + o, BOARD_NAME, blen); o += blen;
-            proto::send_response(proto::STATUS_OK, f.seq, tx_buf, static_cast<uint16_t>(o));
+            tx_used = static_cast<uint16_t>(o);
+            proto::send_response(proto::STATUS_OK, f.seq, tx_buf, tx_used);
             break;
         }
 
@@ -34,7 +39,8 @@ static void handle_frame(const proto::Frame& f) {
             proto::write_u64_le(tx_buf + o, st.sd_used_bytes); o += 8;
             proto::write_u32_le(tx_buf + o, st.failed_attempts); o += 4;
             proto::write_u32_le(tx_buf + o, st.file_count); o += 4;
-            proto::send_response(proto::STATUS_OK, f.seq, tx_buf, static_cast<uint16_t>(o));
+            tx_used = static_cast<uint16_t>(o);
+            proto::send_response(proto::STATUS_OK, f.seq, tx_buf, tx_used);
             break;
         }
 
@@ -103,7 +109,8 @@ static void handle_frame(const proto::Frame& f) {
             }
             proto::write_u32_le(tx_buf, total);
             tx_buf[4] = more;
-            proto::send_response(proto::STATUS_OK, f.seq, tx_buf, static_cast<uint16_t>(5 + slice_len));
+            tx_used = static_cast<uint16_t>(5 + slice_len);
+            proto::send_response(proto::STATUS_OK, f.seq, tx_buf, tx_used);
             break;
         }
 
@@ -124,7 +131,8 @@ static void handle_frame(const proto::Frame& f) {
             }
             proto::write_u32_le(tx_buf, total_size);
             tx_buf[4] = is_last;
-            proto::send_response(proto::STATUS_OK, f.seq, tx_buf, static_cast<uint16_t>(5 + data_len));
+            tx_used = static_cast<uint16_t>(5 + data_len);
+            proto::send_response(proto::STATUS_OK, f.seq, tx_buf, tx_used);
             break;
         }
 
@@ -148,7 +156,8 @@ static void handle_frame(const proto::Frame& f) {
                 break;
             }
             proto::write_u32_le(tx_buf, fid);
-            proto::send_response(proto::STATUS_OK, f.seq, tx_buf, 4);
+            tx_used = 4;
+            proto::send_response(proto::STATUS_OK, f.seq, tx_buf, tx_used);
             break;
         }
 
@@ -255,25 +264,34 @@ static void handle_frame(const proto::Frame& f) {
             break;
     }
 
-    crypto::zeroize(rx_frame.payload, sizeof(rx_frame.payload));
-    crypto::zeroize(tx_buf, sizeof(tx_buf));
+    // Zeroize only the bytes actually touched instead of wiping 16.8 KB on every PING
+    if (f.len > 0) {
+        crypto::zeroize(rx_frame.payload, f.len);
+    }
+    if (tx_used > 0) {
+        crypto::zeroize(tx_buf, tx_used);
+    }
 }
 
 void setup() {
+    setCpuFrequencyMhz(240);
+    btStop(); // Disable unused Bluetooth radio to save power, heat, and ~30 KB RAM
+
     StatusLed::init();
     Serial.setRxBufferSize(10240);
     Serial.setTxBufferSize(10240);
-    Serial.begin(1500000);
+    // 921600 baud provides rock-solid framing across CH340/CP2102 USB-UART bridges
+    Serial.begin(921600);
 
     vault.init_sd();
-    StatusLed::blink(2, 40, 60);
+    StatusLed::blink(2, 40, 50); // Non-blocking!
 }
 
 void loop() {
     StatusLed::tick();
-    if (proto::read_frame(rx_frame, 2500)) {
+    if (proto::read_frame(rx_frame, 350)) {
         handle_frame(rx_frame);
     } else {
-        delayMicroseconds(100);
+        delayMicroseconds(50);
     }
 }

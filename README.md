@@ -32,10 +32,10 @@ Decrypted files **never touch your PC's disk** — they live strictly in zeroize
 - **Zero-Hardcode Setup Wizard**: Set your master password interactively from the Manager — no passwords or keys are ever compiled into the firmware.
 - **Hardware-Bound 2FA**: Key derivation combines your master password with a 256-bit hardware TRNG `pepper` stored inside ESP32 NVS (`esp_fill_random`). Reading the microSD card in another PC's card reader yields only encrypted blobs.
 - **Envelope Encryption (`AES-256-GCM` + `PBKDF2-HMAC-SHA256`)**:
-  - 60,000 PBKDF2 iterations on ESP32 hardware SHA-256 + persistent NVS anti-bruteforce counter (survives board resets, up to 15s backoff).
+  - 60,000 PBKDF2 iterations on ESP32 hardware SHA-256 with precomputed HMAC midstates + persistent NVS anti-bruteforce counter (survives board resets, capped 2.5s penalty).
   - Instant password changes (re-wraps the 256-bit DEK in `/vault.hdr` without re-encrypting files).
   - Encrypted metadata index (`/vault/index.enc`) hides filenames, folder hierarchy, and sizes on the FAT32 microSD card.
-- **Fast Serial Transfer**: `1.5 Mbaud` UART with 8 KB authenticated chunks, non-blocking SD activity LED (`GPIO 33`), and fast FAT32 formatting (`f_mkfs` in 1–2s).
+- **Fast Serial & SD Transfer**: `921.6 Kbaud` UART (with automatic `1.5 Mbaud` legacy negotiation & frame retransmission), 40 MHz 1-bit `SD_MMC`, 8 KB authenticated chunks, non-blocking SD activity LED (`GPIO 33`), and fast FAT32 formatting (`f_mkfs` in 1–2s).
 - **Automatic COM Port Discovery with Caching**:
   - Scans `/dev/ttyUSB*` and `/dev/ttyACM*`, caches the detected ESP-Vault port, and shows the resolved device address in the Manager.
   - Manual port override is also available in Settings.
@@ -189,7 +189,7 @@ esp-vault/
 │   ├── platformio.ini
 │   └── src/
 │       ├── main.cpp           # Binary UART command dispatcher
-│       ├── protocol.{h,cpp}   # Framed serial protocol (1.5 Mbaud) + IEEE CRC-32
+│       ├── protocol.{h,cpp}   # Framed serial protocol (921.6 Kbaud) + table IEEE CRC-32
 │       ├── crypto.{h,cpp}     # TRNG, NVS pepper/fails, PBKDF2-HMAC-SHA256, AES-256-GCM
 │       ├── storage.{h,cpp}    # 1-bit SD_MMC, encrypted index, 8 KB chunks & f_mkfs
 │       └── led.h              # Non-blocking built-in LED blinker (GPIO 33)

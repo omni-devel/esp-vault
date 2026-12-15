@@ -1,12 +1,15 @@
 use crate::error::{Result, VaultError};
 use crate::protocol::{
     crc32_frame, encode_frame, parse_index_plain, status_to_error, Command, DeviceInfo,
-    DeviceStatus, VaultEntry, VaultState, CHUNK_SIZE, DEFAULT_BAUD, MAX_PAYLOAD, SYNC_0, SYNC_1,
+    DeviceStatus, VaultEntry, VaultState, CHUNK_SIZE, DEFAULT_BAUD, LEGACY_BAUD, MAX_PAYLOAD,
+    SYNC_0, SYNC_1,
 };
 use serialport::SerialPort;
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 use zeroize::Zeroize;
+
+const STATUS_ERR_CRC_CODE: u8 = 0x0D;
 
 pub fn list_serial_ports() -> Vec<String> {
     let mut ports: Vec<String> = serialport::available_ports()
@@ -27,48 +30,24 @@ pub struct VaultClient {
 
 impl VaultClient {
     pub fn open(port_name: &str) -> Result<Self> {
-        let mut port = serialport::new(port_name, DEFAULT_BAUD)
-            .timeout(Duration::from_millis(250))
-            .open()?;
-
-        // Avoid holding ESP32 in reset/bootloader mode via DTR/RTS
-        let _ = port.write_data_terminal_ready(false);
-        let _ = port.write_request_to_send(false);
-
-        // Give board a brief moment if opening the port caused an auto-reset
-        std::thread::sleep(Duration::from_millis(350));
-        let _ = port.clear(serialport::ClearBuffer::All);
-
-        let mut client = Self {
-            port_name: port_name.to_string(),
-            port,
-            seq: 1,
-        };
-
-        // Try pinging up to 5 times in case ESP32 just reset on port open
-        let mut last_err = VaultError::Timeout;
-        for _ in 0..5 {
-            match client.ping() {
-                Ok(_) => return Ok(client),
-                Err(e) => {
-                    last_err = e;
-                    std::thread::sleep(Duration::from_millis(300));
-                    let _ = client.port.clear(serialport::ClearBuffer::Input);
-                }
-            }
-        }
-        Err(last_err)
+        let (client, _) = Self::connect_internal(port_name, 4)?;
+        Ok(client)
     }
 
-    /// Faster probe used during COM auto-discovery (skips non-ESP-Vault devices quickly).
+    /// Fast probe used during COM auto-discovery: negotiates 921,600 (FW v1.1+) or
+    /// 1,500,000 (FW v1.0) baud without reopening the port or double-resetting ESP32.
     pub fn open_fast(port_name: &str) -> Result<(Self, DeviceInfo)> {
+        Self::connect_internal(port_name, 2)
+    }
+
+    fn connect_internal(port_name: &str, rounds: usize) -> Result<(Self, DeviceInfo)> {
         let mut port = serialport::new(port_name, DEFAULT_BAUD)
-            .timeout(Duration::from_millis(180))
+            .timeout(Duration::from_millis(120))
             .open()?;
 
+        // Release DTR/RTS so ESP32 is not held in reset/bootloader mode
         let _ = port.write_data_terminal_ready(false);
         let _ = port.write_request_to_send(false);
-        std::thread::sleep(Duration::from_millis(220));
         let _ = port.clear(serialport::ClearBuffer::All);
 
         let mut client = Self {
@@ -77,14 +56,25 @@ impl VaultClient {
             seq: 1,
         };
 
+        // Fast path: if opening the port did NOT reset ESP32, it answers immediately (<15ms)
+        for &baud in &[DEFAULT_BAUD, LEGACY_BAUD] {
+            let _ = client.port.set_baud_rate(baud);
+            let _ = client.port.clear(serialport::ClearBuffer::Input);
+            if let Ok(info) = client.ping_once(Duration::from_millis(140)) {
+                return Ok((client, info));
+            }
+        }
+
+        // Slow path: opening the port triggered DTR auto-reset; give ESP32 ~240ms to boot
         let mut last_err = VaultError::Timeout;
-        for _ in 0..3 {
-            match client.ping() {
-                Ok(info) => return Ok((client, info)),
-                Err(e) => {
-                    last_err = e;
-                    std::thread::sleep(Duration::from_millis(220));
-                    let _ = client.port.clear(serialport::ClearBuffer::Input);
+        for round in 0..rounds {
+            std::thread::sleep(Duration::from_millis(if round == 0 { 240 } else { 180 }));
+            for &baud in &[DEFAULT_BAUD, LEGACY_BAUD] {
+                let _ = client.port.set_baud_rate(baud);
+                let _ = client.port.clear(serialport::ClearBuffer::Input);
+                match client.ping_once(Duration::from_millis(220)) {
+                    Ok(info) => return Ok((client, info)),
+                    Err(e) => last_err = e,
                 }
             }
         }
@@ -103,6 +93,19 @@ impl VaultClient {
         self.seq
     }
 
+    fn is_idempotent_on_timeout(cmd: Command) -> bool {
+        matches!(
+            cmd,
+            Command::Ping
+                | Command::GetStatus
+                | Command::Unlock
+                | Command::Lock
+                | Command::ListIndex
+                | Command::ReadChunk
+                | Command::WriteChunk
+        )
+    }
+
     fn read_exact_timeout(&mut self, buf: &mut [u8], deadline: Instant) -> Result<()> {
         let mut got = 0usize;
         while got < buf.len() {
@@ -119,13 +122,15 @@ impl VaultClient {
         Ok(())
     }
 
-    fn send_and_recv(
+    /// Single frame exchange attempt. Returns `Ok(Ok(payload))` on success,
+    /// `Ok(Err(STATUS_ERR_CRC_CODE))` if ESP32 rejected the request CRC before executing it,
+    /// or `Err(VaultError)` on timeout / response error.
+    fn send_and_recv_once(
         &mut self,
         cmd: Command,
         payload: &[u8],
         timeout: Duration,
-    ) -> Result<Vec<u8>> {
-        // Discard any stale noise left in the serial RX buffer before sending a new frame
+    ) -> Result<std::result::Result<Vec<u8>, u8>> {
         let _ = self.port.clear(serialport::ClearBuffer::Input);
 
         let seq = self.next_seq();
@@ -162,7 +167,6 @@ impl VaultClient {
             let rx_seq = hdr[1];
             let len = u16::from_le_bytes([hdr[2], hdr[3]]) as usize;
             if len > MAX_PAYLOAD {
-                // Likely a false 0xAA 0x55 sync in line noise; keep scanning until deadline
                 log::warn!("Ignoring frame with invalid payload length: {}", len);
                 continue;
             }
@@ -181,17 +185,76 @@ impl VaultClient {
             }
 
             if rx_seq != seq {
-                // Stale frame from previous timed-out request; keep waiting
+                // Stale frame from an earlier timed-out request; keep reading until deadline
                 continue;
             }
 
+            if status == STATUS_ERR_CRC_CODE {
+                return Ok(Err(STATUS_ERR_CRC_CODE));
+            }
+
             status_to_error(status)?;
-            return Ok(resp_payload);
+            return Ok(Ok(resp_payload));
         }
     }
 
-    pub fn ping(&mut self) -> Result<DeviceInfo> {
-        let p = self.send_and_recv(Command::Ping, &[], Duration::from_millis(800))?;
+    fn send_and_recv(
+        &mut self,
+        cmd: Command,
+        payload: &[u8],
+        timeout: Duration,
+    ) -> Result<Vec<u8>> {
+        let max_attempts = if Self::is_idempotent_on_timeout(cmd) {
+            2
+        } else {
+            1
+        };
+        let mut req_crc_retries = 0usize;
+        let mut attempt = 0usize;
+
+        loop {
+            match self.send_and_recv_once(cmd, payload, timeout) {
+                Ok(Ok(resp)) => return Ok(resp),
+                Ok(Err(STATUS_ERR_CRC_CODE)) => {
+                    // ESP32 rejected request CRC before executing `handle_frame` -> always safe to retry!
+                    if req_crc_retries < 2 {
+                        req_crc_retries += 1;
+                        log::warn!("ESP32 reported request CRC mismatch for {:?}, retrying...", cmd);
+                        std::thread::sleep(Duration::from_millis(15));
+                        continue;
+                    }
+                    return Err(VaultError::CrcMismatch);
+                }
+                Ok(Err(other)) => {
+                    status_to_error(other)?;
+                    return Err(VaultError::UnknownStatus(other));
+                }
+                Err(VaultError::Timeout) | Err(VaultError::CrcMismatch)
+                    if attempt + 1 < max_attempts =>
+                {
+                    attempt += 1;
+                    log::warn!(
+                        "Transient UART timeout/CRC on {:?} (attempt {}/{}), retransmitting...",
+                        cmd,
+                        attempt,
+                        max_attempts
+                    );
+                    std::thread::sleep(Duration::from_millis(35));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    fn ping_once(&mut self, timeout: Duration) -> Result<DeviceInfo> {
+        let p = match self.send_and_recv_once(Command::Ping, &[], timeout)? {
+            Ok(p) => p,
+            Err(_) => return Err(VaultError::CrcMismatch),
+        };
+        Self::parse_ping(&p)
+    }
+
+    fn parse_ping(p: &[u8]) -> Result<DeviceInfo> {
         if p.len() < 3 {
             return Err(VaultError::MalformedResponse("Short PING".into()));
         }
@@ -214,8 +277,15 @@ impl VaultClient {
         })
     }
 
+    pub fn ping(&mut self) -> Result<DeviceInfo> {
+        let p = self.send_and_recv(Command::Ping, &[], Duration::from_millis(600))?;
+        Self::parse_ping(&p)
+    }
+
     pub fn get_status(&mut self) -> Result<DeviceStatus> {
-        let p = self.send_and_recv(Command::GetStatus, &[], Duration::from_secs(4))?;
+        // First call after mount may scan FAT32 free clusters once (~1-3s on large cards),
+        // subsequent calls return from ESP32 RAM cache in <1ms.
+        let p = self.send_and_recv(Command::GetStatus, &[], Duration::from_secs(6))?;
         if p.len() < 26 {
             return Err(VaultError::MalformedResponse("Short GET_STATUS".into()));
         }
@@ -231,7 +301,6 @@ impl VaultClient {
 
     pub fn init_vault(&mut self, password: &str) -> Result<()> {
         let mut pw = password.as_bytes().to_vec();
-        // PBKDF2 takes ~1-2s on ESP32
         let res = self.send_and_recv(Command::InitVault, &pw, Duration::from_secs(12));
         pw.zeroize();
         res.map(|_| ())
@@ -239,13 +308,15 @@ impl VaultClient {
 
     pub fn unlock(&mut self, password: &str) -> Result<()> {
         let mut pw = password.as_bytes().to_vec();
-        let res = self.send_and_recv(Command::Unlock, &pw, Duration::from_secs(15));
+        // 8s per attempt (x2 automatic retry on UART glitch = 16s budget, while FW v1.1 unlocks in <1s
+        // and wrong-password backoff is capped at 2.5s so AuthFailed never turns into a timeout).
+        let res = self.send_and_recv(Command::Unlock, &pw, Duration::from_secs(8));
         pw.zeroize();
         res.map(|_| ())
     }
 
     pub fn lock(&mut self) -> Result<()> {
-        self.send_and_recv(Command::Lock, &[], Duration::from_secs(3))?;
+        self.send_and_recv(Command::Lock, &[], Duration::from_secs(2))?;
         Ok(())
     }
 
@@ -266,7 +337,7 @@ impl VaultClient {
         let mut payload = Vec::with_capacity(8);
         payload.extend_from_slice(b"FORMAT!");
         payload.push(if regen_pepper { 1 } else { 0 });
-        self.send_and_recv(Command::FormatSd, &payload, Duration::from_secs(60))?;
+        self.send_and_recv(Command::FormatSd, &payload, Duration::from_secs(45))?;
         Ok(())
     }
 
@@ -277,7 +348,7 @@ impl VaultClient {
             let p = self.send_and_recv(
                 Command::ListIndex,
                 &offset.to_le_bytes(),
-                Duration::from_secs(5),
+                Duration::from_secs(4),
             )?;
             if p.len() < 5 {
                 return Err(VaultError::MalformedResponse("Short LIST_INDEX".into()));
@@ -303,7 +374,7 @@ impl VaultClient {
             let mut req = [0u8; 8];
             req[0..4].copy_from_slice(&file_id.to_le_bytes());
             req[4..8].copy_from_slice(&chunk_idx.to_le_bytes());
-            let p = self.send_and_recv(Command::ReadChunk, &req, Duration::from_secs(5))?;
+            let p = self.send_and_recv(Command::ReadChunk, &req, Duration::from_secs(4))?;
             if p.len() < 5 {
                 return Err(VaultError::MalformedResponse("Short READ_CHUNK".into()));
             }
@@ -340,7 +411,7 @@ impl VaultClient {
             req.extend_from_slice(&file_id.to_le_bytes());
             req.extend_from_slice(&(idx as u32).to_le_bytes());
             req.extend_from_slice(chunk);
-            self.send_and_recv(Command::WriteChunk, &req, Duration::from_secs(5))?;
+            self.send_and_recv(Command::WriteChunk, &req, Duration::from_secs(4))?;
         }
 
         let mut end_req = [0u8; 8];

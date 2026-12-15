@@ -84,6 +84,33 @@ enum BgResult {
     Error(String),
 }
 
+struct ToastBanner {
+    text: String,
+    remaining: Duration,
+    last_tick: Instant,
+}
+
+impl ToastBanner {
+    fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            remaining: Duration::from_secs(5),
+            last_tick: Instant::now(),
+        }
+    }
+
+    /// Advances auto-hide countdown when not hovered. Returns `true` once expired.
+    fn tick(&mut self, hovered: bool) -> bool {
+        let now = Instant::now();
+        let dt = now.saturating_duration_since(self.last_tick);
+        self.last_tick = now;
+        if !hovered {
+            self.remaining = self.remaining.saturating_sub(dt);
+        }
+        self.remaining.is_zero()
+    }
+}
+
 pub struct EspVaultApp {
     config: VaultConfig,
     draft_port_is_auto: bool,
@@ -128,8 +155,8 @@ pub struct EspVaultApp {
     tx: Sender<BgResult>,
     rx: Receiver<BgResult>,
 
-    banner_error: Option<String>,
-    banner_success: Option<String>,
+    banner_error: Option<ToastBanner>,
+    banner_success: Option<ToastBanner>,
     logs: Vec<String>,
 }
 
@@ -208,6 +235,14 @@ impl EspVaultApp {
     fn clear_banners(&mut self) {
         self.banner_error = None;
         self.banner_success = None;
+    }
+
+    fn set_error(&mut self, msg: impl Into<String>) {
+        self.banner_error = Some(ToastBanner::new(msg));
+    }
+
+    fn set_success(&mut self, msg: impl Into<String>) {
+        self.banner_success = Some(ToastBanner::new(msg));
     }
 
     fn apply_snapshot(&mut self, snap: DaemonSnapshot) {
@@ -443,7 +478,7 @@ impl EspVaultApp {
 
     fn start_unlock(&mut self, ctx: &egui::Context, mount: bool) {
         if self.unlock_password.is_empty() {
-            self.banner_error = Some("Please enter your master password.".into());
+            self.set_error("Please enter your master password.");
             return;
         }
         let mut pw = std::mem::take(&mut self.unlock_password);
@@ -546,11 +581,11 @@ impl EspVaultApp {
                             + Duration::from_secs(self.config.session_timeout_minutes * 60),
                     );
                 }
-                self.banner_success = Some(format!("Mounted vault at {}", mp.display()));
+                self.set_success(format!("Mounted vault at {}", mp.display()));
                 self.log(format!("Mounted FUSE vault at {}", mp.display()));
             }
             Err(e) => {
-                self.banner_error = Some(format!("FUSE mount failed: {}", e));
+                self.set_error(format!("FUSE mount failed: {}", e));
             }
         }
     }
@@ -566,12 +601,11 @@ impl EspVaultApp {
 
     fn start_change_password(&mut self, ctx: &egui::Context) {
         if self.old_pw.is_empty() || self.new_pw.chars().count() < 4 {
-            self.banner_error =
-                Some("Enter current password and a new password (min 4 characters).".into());
+            self.set_error("Enter current password and a new password (min 4 characters).");
             return;
         }
         if self.new_pw != self.new_pw_confirm {
-            self.banner_error = Some("New passwords do not match.".into());
+            self.set_error("New passwords do not match.");
             return;
         }
 
@@ -761,7 +795,7 @@ impl EspVaultApp {
                     }
                     self.apply_snapshot(snapshot);
                     if let Some(m) = message {
-                        self.banner_success = Some(m);
+                        self.set_success(m);
                     }
                 }
                 BgResult::DaemonUnavailable => {
@@ -798,7 +832,7 @@ impl EspVaultApp {
                     self.device_status = Some(status);
                     self.entries.clear();
                     self.wizard.close();
-                    self.banner_success = Some("Vault initialized and unlocked.".into());
+                    self.set_success("Vault initialized and unlocked.");
                     if auto_mount {
                         self.direct_mount();
                     }
@@ -819,7 +853,7 @@ impl EspVaultApp {
                     if auto_mount {
                         self.direct_mount();
                     } else {
-                        self.banner_success = Some("Vault unlocked.".into());
+                        self.set_success("Vault unlocked.");
                     }
                 }
                 BgResult::DirectLocked { status } => {
@@ -827,12 +861,11 @@ impl EspVaultApp {
                     self.entries.clear();
                     self.direct_session_expires = None;
                     self.session_remaining_secs = None;
-                    self.banner_success = Some("Vault unmounted and locked.".into());
+                    self.set_success("Vault unmounted and locked.");
                 }
                 BgResult::DirectPasswordChanged => {
-                    self.banner_success = Some(
-                        "Master password updated. All existing encrypted files remain intact."
-                            .into(),
+                    self.set_success(
+                        "Master password updated. All existing encrypted files remain intact.",
                     );
                 }
                 BgResult::DirectFormatted { status } => {
@@ -840,8 +873,7 @@ impl EspVaultApp {
                     self.entries.clear();
                     self.direct_session_expires = None;
                     self.session_remaining_secs = None;
-                    self.banner_success =
-                        Some("SD card formatted. Ready to initialize a new vault.".into());
+                    self.set_success("SD card formatted. Ready to initialize a new vault.");
                     self.active_tab = ActiveTab::Dashboard;
                     self.wizard.open();
                 }
@@ -850,13 +882,13 @@ impl EspVaultApp {
                     install_status,
                 } => {
                     self.install_status = install_status;
-                    self.banner_success = Some(message.clone());
+                    self.set_success(message.clone());
                     self.log(message);
                     self.trigger_daemon_poll(ctx, false);
                 }
                 BgResult::Error(err) => {
                     self.log(format!("Error: {}", err));
-                    self.banner_error = Some(err);
+                    self.set_error(err);
                 }
             }
         }
@@ -1237,45 +1269,51 @@ impl eframe::App for EspVaultApp {
                             ui.add_space(12.0);
                         }
 
-                        // Error / Success alerts
-                        if let Some(err) = self.banner_error.clone() {
+                        // Error / Success alerts (auto-hide after 5s unless hovered)
+                        if let Some(ref mut err) = self.banner_error {
                             let mut close = false;
-                            banner_card(
+                            let hovered = banner_card(
                                 ui,
                                 Icon::Alert,
                                 theme::DANGER_BG,
                                 theme::DANGER_BORDER,
                                 theme::DANGER_FG,
-                                &err,
+                                &err.text,
                                 |ui| {
                                     if button(ui, true, BtnStyle::Ghost, "Close").clicked() {
                                         close = true;
                                     }
                                 },
                             );
-                            if close {
+                            let expired = err.tick(hovered);
+                            if close || expired {
                                 self.banner_error = None;
+                            } else {
+                                ctx.request_repaint_after(Duration::from_millis(100));
                             }
                             ui.add_space(12.0);
                         }
 
-                        if let Some(ok) = self.banner_success.clone() {
+                        if let Some(ref mut ok) = self.banner_success {
                             let mut close = false;
-                            banner_card(
+                            let hovered = banner_card(
                                 ui,
                                 Icon::Check,
                                 theme::SUCCESS_BG,
                                 theme::SUCCESS,
                                 theme::SUCCESS_FG,
-                                &ok,
+                                &ok.text,
                                 |ui| {
                                     if button(ui, true, BtnStyle::Ghost, "Close").clicked() {
                                         close = true;
                                     }
                                 },
                             );
-                            if close {
+                            let expired = ok.tick(hovered);
+                            if close || expired {
                                 self.banner_success = None;
+                            } else {
+                                ctx.request_repaint_after(Duration::from_millis(100));
                             }
                             ui.add_space(12.0);
                         }
@@ -1732,8 +1770,7 @@ impl EspVaultApp {
                         }
                         if button(ui, true, BtnStyle::Secondary, "Copy Mounted Path").clicked() {
                             ctx.copy_text(full_mounted.to_string_lossy().into_owned());
-                            self.banner_success =
-                                Some(format!("Copied path: {}", full_mounted.display()));
+                            self.set_success(format!("Copied path: {}", full_mounted.display()));
                         }
                     });
                 }
@@ -1871,11 +1908,11 @@ impl EspVaultApp {
                                         5,
                                     );
                                 } else {
-                                    self.banner_success = Some("Settings saved.".into());
+                                    self.set_success("Settings saved.");
                                 }
                             }
                             Err(e) => {
-                                self.banner_error = Some(format!("Failed to save config: {}", e));
+                                self.set_error(format!("Failed to save config: {}", e));
                             }
                         }
                     }
@@ -2139,7 +2176,7 @@ impl EspVaultApp {
                 },
             );
             if copied {
-                self.banner_success = Some("Copied udev install command to clipboard.".into());
+                self.set_success("Copied udev install command to clipboard.");
             }
         }
     }

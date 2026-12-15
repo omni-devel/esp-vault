@@ -376,7 +376,7 @@ pub fn section_card(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui)) {
         });
 }
 
-/// Tinted alert/banner card (`10px` radius).
+/// Tinted alert/banner card (`10px` radius). Returns `true` while pointer is hovering over it.
 pub fn banner_card(
     ui: &mut Ui,
     icon: Icon,
@@ -385,8 +385,8 @@ pub fn banner_card(
     fg: Color32,
     text: &str,
     right_action: impl FnOnce(&mut Ui),
-) {
-    egui::Frame::new()
+) -> bool {
+    let resp = egui::Frame::new()
         .fill(bg)
         .stroke(Stroke::new(1.0_f32, border))
         .corner_radius(CornerRadius::same(10))
@@ -402,6 +402,7 @@ pub fn banner_card(
                 });
             });
         });
+    resp.response.contains_pointer()
 }
 
 /// Guaranteed fixed-height (`88px`) metric tile — painted atomically so 3 columns ALWAYS align to the pixel!

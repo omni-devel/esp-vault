@@ -3,14 +3,22 @@ use esp_vault_core::{
     list_serial_ports, socket_path, DaemonSnapshot, DeviceInfo, DeviceStatus, IpcRequest,
     IpcResponse, PortCache, PortMode, VaultClient, VaultConfig, VaultEntry, VaultState,
 };
-use esp_vault_fuse::MountedVault;
+use esp_vault_fuse::{FsControl, MountedVault};
 use parking_lot::Mutex;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use zeroize::Zeroize;
+
+/// Serializes all unlock-prompt windows so at most ONE dialog can ever be open.
+#[derive(Default)]
+struct PromptGate {
+    last_cancel_at: Option<Instant>,
+    prompt_open: AtomicBool,
+}
 
 struct DaemonState {
     config: VaultConfig,
@@ -20,6 +28,7 @@ struct DaemonState {
     device_info: Option<DeviceInfo>,
     device_status: Option<DeviceStatus>,
     mounted: Option<MountedVault>,
+    prompt_gate: Arc<Mutex<PromptGate>>,
     session_expires_at: Option<Instant>,
     entries: Vec<VaultEntry>,
     prompted_for_current_connection: bool,
@@ -38,6 +47,7 @@ impl DaemonState {
             device_info: None,
             device_status: None,
             mounted: None,
+            prompt_gate: Arc::new(Mutex::new(PromptGate::default())),
             session_expires_at: None,
             entries: Vec::new(),
             prompted_for_current_connection: false,
@@ -70,7 +80,11 @@ impl DaemonState {
             available_ports: list_serial_ports(),
             device_info: self.device_info.clone(),
             device_status: self.device_status.clone(),
-            mounted: self.mounted.is_some(),
+            mounted: self
+                .mounted
+                .as_ref()
+                .map(|m| m.control().is_unlocked())
+                .unwrap_or(false),
             mount_point: self.config.mount_point.clone(),
             session_timeout_minutes: self.config.session_timeout_minutes,
             session_remaining_secs,
@@ -151,40 +165,153 @@ impl DaemonState {
         ));
 
         if let Some(st) = status {
-            if st.state == VaultState::Locked && self.config.auto_mount_on_connect {
-                self.prompted_for_current_connection = true;
-                self.spawn_unlock_prompt();
+            if st.state == VaultState::Locked {
+                // Mount FUSE in locked gatekeeper mode so any folder/SSH access triggers unlock prompt
+                if let Err(e) = self.ensure_fuse_mounted(false) {
+                    self.log(format!("Gatekeeper FUSE mount failed: {}", e));
+                }
+                if self.config.auto_mount_on_connect {
+                    self.prompted_for_current_connection = true;
+                    self.spawn_unlock_prompt();
+                }
+            } else if st.state == VaultState::Unlocked && self.config.auto_mount_on_connect {
+                let _ = self.ensure_fuse_mounted(true);
             }
         }
     }
 
     fn spawn_unlock_prompt(&mut self) {
+        let gate_arc = Arc::clone(&self.prompt_gate);
+        {
+            let gate = gate_arc.lock();
+            if gate.prompt_open.swap(true, Ordering::AcqRel) {
+                return;
+            }
+        }
         if let Ok(exe) = std::env::current_exe() {
             self.log("Launching password unlock prompt...");
             match std::process::Command::new(exe).arg("unlock-prompt").spawn() {
-                Ok(_) => {}
-                Err(e) => self.log(format!("Failed to launch unlock prompt: {}", e)),
+                Ok(mut child) => {
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
+                        let mut gate = gate_arc.lock();
+                        gate.prompt_open.store(false, Ordering::Release);
+                        gate.last_cancel_at = Some(Instant::now());
+                    });
+                }
+                Err(e) => {
+                    gate_arc.lock().prompt_open.store(false, Ordering::Release);
+                    self.log(format!("Failed to launch unlock prompt: {}", e));
+                }
             }
+        } else {
+            gate_arc.lock().prompt_open.store(false, Ordering::Release);
         }
     }
 
-    fn mount_now(&mut self) -> Result<(), String> {
-        if self.mounted.is_some() {
+    fn ensure_fuse_mounted(&mut self, unlocked: bool) -> Result<(), String> {
+        if let Some(ref m) = self.mounted {
+            if unlocked {
+                m.mark_unlocked();
+                self.start_session_timer();
+            } else {
+                m.mark_locked();
+            }
             return Ok(());
         }
         let Some(client) = self.client.clone() else {
             return Err("No device connected".into());
         };
         let mp = PathBuf::from(self.config.mount_point.trim());
-        match MountedVault::mount(client, mp.clone()) {
+        let control = Arc::new(FsControl::new(unlocked));
+        let cb_control = Arc::clone(&control);
+        let cb_gate = Arc::clone(&self.prompt_gate);
+
+        let on_locked_access: esp_vault_fuse::fs::UnlockCallback = Arc::new(move || {
+            let mut gate = cb_gate.lock();
+            if cb_control.is_unlocked() {
+                return true;
+            }
+            // If an unlock prompt is already open (e.g. from USB plug-in), wait for it instead of spawning a 2nd one
+            if gate.prompt_open.load(Ordering::Acquire) {
+                drop(gate);
+                let deadline = Instant::now() + Duration::from_secs(90);
+                while Instant::now() < deadline {
+                    if cb_control.is_unlocked() {
+                        return true;
+                    }
+                    if !cb_gate.lock().prompt_open.load(Ordering::Acquire) {
+                        return cb_control.is_unlocked();
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                return cb_control.is_unlocked();
+            }
+            // Short cooldown after user cancels so rapid follow-up probes don't spam dialogs
+            if let Some(t) = gate.last_cancel_at {
+                if t.elapsed() < Duration::from_secs(3) {
+                    return false;
+                }
+            }
+            let Ok(exe) = std::env::current_exe() else {
+                return false;
+            };
+            let Ok(mut child) = std::process::Command::new(exe).arg("unlock-prompt").spawn()
+            else {
+                return false;
+            };
+            gate.prompt_open.store(true, Ordering::Release);
+            drop(gate);
+
+            let deadline = Instant::now() + Duration::from_secs(90);
+            loop {
+                if cb_control.is_unlocked() {
+                    let _ = child.wait();
+                    cb_gate.lock().prompt_open.store(false, Ordering::Release);
+                    return true;
+                }
+                if let Ok(Some(_)) = child.try_wait() {
+                    let mut g = cb_gate.lock();
+                    g.prompt_open.store(false, Ordering::Release);
+                    if cb_control.is_unlocked() {
+                        return true;
+                    }
+                    g.last_cancel_at = Some(Instant::now());
+                    return false;
+                }
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let mut g = cb_gate.lock();
+                    g.prompt_open.store(false, Ordering::Release);
+                    g.last_cancel_at = Some(Instant::now());
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        });
+
+        match MountedVault::mount_with_control(client, mp.clone(), control, Some(on_locked_access))
+        {
             Ok(m) => {
                 self.mounted = Some(m);
-                self.start_session_timer();
-                self.log(format!("Mounted encrypted vault at {}", mp.display()));
+                if unlocked {
+                    self.start_session_timer();
+                    self.log(format!("Mounted encrypted vault at {}", mp.display()));
+                } else {
+                    self.log(format!(
+                        "Armed locked FUSE gatekeeper at {} (access will prompt for password)",
+                        mp.display()
+                    ));
+                }
                 Ok(())
             }
             Err(e) => Err(format!("FUSE mount failed: {}", e)),
         }
+    }
+
+    fn mount_now(&mut self) -> Result<(), String> {
+        self.ensure_fuse_mounted(true)
     }
 
     fn refresh_status_and_entries(&mut self) {
@@ -209,8 +336,10 @@ impl DaemonState {
         // 1. Check session timeout
         if let Some(exp) = self.session_expires_at {
             if Instant::now() >= exp {
-                self.log("Session timeout reached — unmounting and locking vault.");
-                self.unmount_if_mounted();
+                self.log("Session timeout reached — locking vault (FUSE gatekeeper remains armed).");
+                if let Some(ref m) = self.mounted {
+                    m.mark_locked();
+                }
                 if let Some(ref client) = self.client {
                     let _ = client.lock().lock();
                 }
@@ -233,10 +362,13 @@ impl DaemonState {
             if self.device_status.is_none() {
                 self.refresh_status_and_entries();
             }
-            if !self.prompted_for_current_connection && self.config.auto_mount_on_connect {
+            if !self.prompted_for_current_connection {
                 if self.device_status.as_ref().map(|s| s.state) == Some(VaultState::Locked) {
-                    self.prompted_for_current_connection = true;
-                    self.spawn_unlock_prompt();
+                    let _ = self.ensure_fuse_mounted(false);
+                    if self.config.auto_mount_on_connect {
+                        self.prompted_for_current_connection = true;
+                        self.spawn_unlock_prompt();
+                    }
                 }
             }
             return;
@@ -442,16 +574,20 @@ impl DaemonState {
             }
 
             IpcRequest::Lock => {
-                self.unmount_if_mounted();
+                // Keep FUSE mounted in locked gatekeeper mode (all RAM buffers wiped!)
+                // so any future access to the mountpoint triggers the password dialog.
+                if let Some(ref m) = self.mounted {
+                    m.mark_locked();
+                }
                 if let Some(ref client) = self.client {
                     let _ = client.lock().lock();
                 }
                 self.session_expires_at = None;
                 self.refresh_status_and_entries();
-                self.log("Vault locked and RAM buffers wiped.");
+                self.log("Vault locked and RAM buffers wiped (gatekeeper armed).");
                 IpcResponse::Ok {
                     snapshot: self.snapshot(),
-                    message: Some("Vault locked and unmounted.".into()),
+                    message: Some("Vault locked. Accessing the mount folder will prompt for your password.".into()),
                 }
             }
 

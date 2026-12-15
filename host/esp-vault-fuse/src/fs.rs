@@ -7,17 +7,53 @@ use libc::{EACCES, EEXIST, EINVAL, EIO, ENOENT, ENOTDIR, ENOTEMPTY};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::ffi::OsStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroize;
 
 const TTL: Duration = Duration::from_secs(1);
 
+pub type UnlockCallback = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// Shared lock state handle allowing the daemon to lock/wipe or unlock an active FUSE mount.
+pub struct VaultFsControl {
+    unlocked: AtomicBool,
+    needs_wipe: AtomicBool,
+    needs_reload: AtomicBool,
+}
+
+impl VaultFsControl {
+    pub fn new(initially_unlocked: bool) -> Self {
+        Self {
+            unlocked: AtomicBool::new(initially_unlocked),
+            needs_wipe: AtomicBool::new(false),
+            needs_reload: AtomicBool::new(false),
+        }
+    }
+
+    pub fn is_unlocked(&self) -> bool {
+        self.unlocked.load(Ordering::Acquire)
+    }
+
+    pub fn set_unlocked(&self) {
+        self.needs_wipe.store(false, Ordering::Release);
+        self.needs_reload.store(true, Ordering::Release);
+        self.unlocked.store(true, Ordering::Release);
+    }
+
+    pub fn set_locked(&self) {
+        self.unlocked.store(false, Ordering::Release);
+        self.needs_reload.store(false, Ordering::Release);
+        self.needs_wipe.store(true, Ordering::Release);
+    }
+}
+
 struct Node {
     ino: u64,
     parent: u64,
     name: String,
-    rel_path: String, // e.g. "id_ed25519" or "work/id_rsa", "" for root
+    rel_path: String,
     device_id: u32,
     is_dir: bool,
     mode: u32,
@@ -37,33 +73,53 @@ impl Drop for Node {
 
 pub struct EspVaultFs {
     client: Arc<Mutex<VaultClient>>,
+    control: Arc<VaultFsControl>,
+    on_locked_access: Option<UnlockCallback>,
     uid: u32,
     gid: u32,
     next_ino: u64,
     nodes: HashMap<u64, Node>,
     path_to_ino: HashMap<String, u64>,
+    index_loaded: bool,
 }
 
 impl EspVaultFs {
-    pub fn new(client: Arc<Mutex<VaultClient>>) -> Result<Self, VaultError> {
+    pub fn new(
+        client: Arc<Mutex<VaultClient>>,
+        control: Arc<VaultFsControl>,
+        on_locked_access: Option<UnlockCallback>,
+    ) -> Result<Self, VaultError> {
         let uid = unsafe { libc::geteuid() };
         let gid = unsafe { libc::getegid() };
-        let entries = {
-            let mut c = client.lock();
-            c.list_index()?
-        };
 
         let mut fs = Self {
             client,
+            control,
+            on_locked_access,
             uid,
             gid,
             next_ino: 2,
             nodes: HashMap::new(),
             path_to_ino: HashMap::new(),
+            index_loaded: false,
         };
 
+        fs.reset_to_root();
+        if fs.control.is_unlocked() {
+            fs.reload_index()?;
+        }
+        Ok(fs)
+    }
+
+    fn reset_to_root(&mut self) {
+        // Dropping old nodes zeroizes all decrypted RAM buffers via Node::drop.
+        self.nodes.clear();
+        self.path_to_ino.clear();
+        self.next_ino = 2;
+        self.index_loaded = false;
+
         let now = now_unix();
-        fs.nodes.insert(
+        self.nodes.insert(
             FUSE_ROOT_ID,
             Node {
                 ino: FUSE_ROOT_ID,
@@ -79,16 +135,50 @@ impl EspVaultFs {
                 dirty: false,
             },
         );
-        fs.path_to_ino.insert(String::new(), FUSE_ROOT_ID);
+        self.path_to_ino.insert(String::new(), FUSE_ROOT_ID);
+    }
 
-        // Sort so parent directories are inserted before children
+    fn reload_index(&mut self) -> Result<(), VaultError> {
+        let entries = {
+            let mut c = self.client.lock();
+            c.list_index()?
+        };
+        self.reset_to_root();
         let mut sorted = entries;
         sorted.sort_by_key(|e| e.path.matches('/').count());
         for e in sorted {
-            fs.insert_entry(e);
+            self.insert_entry(e);
+        }
+        self.index_loaded = true;
+        self.control.needs_reload.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    /// Ensures the vault is unlocked before serving any directory/file access.
+    /// If currently locked, triggers the interactive password prompt callback and waits.
+    fn ensure_unlocked(&mut self) -> Result<(), i32> {
+        if self.control.needs_wipe.swap(false, Ordering::AcqRel) {
+            self.reset_to_root();
         }
 
-        Ok(fs)
+        if !self.control.is_unlocked() {
+            if let Some(ref cb) = self.on_locked_access {
+                if !cb() {
+                    return Err(EACCES);
+                }
+            } else {
+                return Err(EACCES);
+            }
+        }
+
+        if !self.control.is_unlocked() {
+            return Err(EACCES);
+        }
+
+        if !self.index_loaded || self.control.needs_reload.load(Ordering::Acquire) {
+            self.reload_index().map_err(err_to_errno)?;
+        }
+        Ok(())
     }
 
     fn insert_entry(&mut self, e: VaultEntry) {
@@ -250,6 +340,23 @@ impl EspVaultFs {
 
 impl Filesystem for EspVaultFs {
     fn lookup(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
+        // Ignore background desktop volume-monitor probes while locked (e.g. GNOME gvfs)
+        if !self.control.is_unlocked() {
+            if let Some(n) = name.to_str() {
+                if matches!(
+                    n,
+                    ".xdg-volume-info" | "autorun.inf" | ".DS_Store" | ".directory"
+                ) || n.starts_with(".Trash")
+                {
+                    reply.error(ENOENT);
+                    return;
+                }
+            }
+        }
+        if let Err(e) = self.ensure_unlocked() {
+            reply.error(e);
+            return;
+        }
         let Some(name_str) = name.to_str() else {
             reply.error(ENOENT);
             return;
@@ -264,6 +371,21 @@ impl Filesystem for EspVaultFs {
     }
 
     fn getattr(&mut self, _req: &Request<'_>, ino: u64, _fh: Option<u64>, reply: ReplyAttr) {
+        if self.control.needs_wipe.swap(false, Ordering::AcqRel) {
+            self.reset_to_root();
+        }
+        // Allow `stat` on the mountpoint root without triggering the password popup
+        // (file managers & shell prompts stat the parent directory constantly).
+        if ino == FUSE_ROOT_ID {
+            if let Some(n) = self.nodes.get(&FUSE_ROOT_ID) {
+                reply.attr(&TTL, &self.node_attr(n));
+                return;
+            }
+        }
+        if !self.control.is_unlocked() {
+            reply.error(ENOENT);
+            return;
+        }
         if let Some(n) = self.nodes.get(&ino) {
             reply.attr(&TTL, &self.node_attr(n));
         } else {
@@ -293,6 +415,10 @@ impl Filesystem for EspVaultFs {
             if let Some(n) = self.nodes.get(&ino) {
                 reply.attr(&TTL, &self.node_attr(n));
             }
+            return;
+        }
+        if let Err(e) = self.ensure_unlocked() {
+            reply.error(e);
             return;
         }
 
@@ -331,7 +457,6 @@ impl Filesystem for EspVaultFs {
                     n.size = new_sz as u32;
                     n.mtime = now_unix();
                     n.dirty = true;
-                    // Only flush immediately for path-based truncate(); ftruncate(fd) flushes on close.
                     if fh.is_none() {
                         need_flush = true;
                     }
@@ -368,6 +493,10 @@ impl Filesystem for EspVaultFs {
         offset: i64,
         mut reply: ReplyDirectory,
     ) {
+        if let Err(e) = self.ensure_unlocked() {
+            reply.error(e);
+            return;
+        }
         let Some(dir) = self.nodes.get(&ino) else {
             reply.error(ENOENT);
             return;
@@ -410,6 +539,10 @@ impl Filesystem for EspVaultFs {
         _umask: u32,
         reply: ReplyEntry,
     ) {
+        if let Err(e) = self.ensure_unlocked() {
+            reply.error(e);
+            return;
+        }
         let Some(name_str) = name.to_str() else {
             reply.error(EINVAL);
             return;
@@ -464,6 +597,10 @@ impl Filesystem for EspVaultFs {
         _flags: i32,
         reply: ReplyCreate,
     ) {
+        if let Err(e) = self.ensure_unlocked() {
+            reply.error(e);
+            return;
+        }
         let Some(name_str) = name.to_str() else {
             reply.error(EINVAL);
             return;
@@ -513,6 +650,10 @@ impl Filesystem for EspVaultFs {
     }
 
     fn open(&mut self, _req: &Request<'_>, ino: u64, _flags: i32, reply: ReplyOpen) {
+        if let Err(e) = self.ensure_unlocked() {
+            reply.error(e);
+            return;
+        }
         if let Err(e) = self.ensure_loaded(ino) {
             reply.error(e);
             return;
@@ -531,6 +672,10 @@ impl Filesystem for EspVaultFs {
         _lock_owner: Option<u64>,
         reply: ReplyData,
     ) {
+        if let Err(e) = self.ensure_unlocked() {
+            reply.error(e);
+            return;
+        }
         if let Err(e) = self.ensure_loaded(ino) {
             reply.error(e);
             return;
@@ -557,6 +702,10 @@ impl Filesystem for EspVaultFs {
         _lock_owner: Option<u64>,
         reply: ReplyWrite,
     ) {
+        if let Err(e) = self.ensure_unlocked() {
+            reply.error(e);
+            return;
+        }
         if let Err(e) = self.ensure_loaded(ino) {
             reply.error(e);
             return;
@@ -586,6 +735,10 @@ impl Filesystem for EspVaultFs {
         _lock_owner: u64,
         reply: ReplyEmpty,
     ) {
+        if !self.control.is_unlocked() {
+            reply.error(EACCES);
+            return;
+        }
         match self.flush_node(ino) {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(e),
@@ -602,6 +755,10 @@ impl Filesystem for EspVaultFs {
         _flush: bool,
         reply: ReplyEmpty,
     ) {
+        if !self.control.is_unlocked() {
+            reply.ok();
+            return;
+        }
         match self.flush_node(ino) {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(e),
@@ -616,6 +773,10 @@ impl Filesystem for EspVaultFs {
         _datasync: bool,
         reply: ReplyEmpty,
     ) {
+        if !self.control.is_unlocked() {
+            reply.error(EACCES);
+            return;
+        }
         match self.flush_node(ino) {
             Ok(()) => reply.ok(),
             Err(e) => reply.error(e),
@@ -623,6 +784,10 @@ impl Filesystem for EspVaultFs {
     }
 
     fn unlink(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        if let Err(e) = self.ensure_unlocked() {
+            reply.error(e);
+            return;
+        }
         let Some(name_str) = name.to_str() else {
             reply.error(ENOENT);
             return;
@@ -655,6 +820,10 @@ impl Filesystem for EspVaultFs {
     }
 
     fn rmdir(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        if let Err(e) = self.ensure_unlocked() {
+            reply.error(e);
+            return;
+        }
         let Some(name_str) = name.to_str() else {
             reply.error(ENOENT);
             return;
@@ -674,7 +843,11 @@ impl Filesystem for EspVaultFs {
                 return;
             }
         };
-        if self.nodes.values().any(|n| n.ino != FUSE_ROOT_ID && n.parent == ino) {
+        if self
+            .nodes
+            .values()
+            .any(|n| n.ino != FUSE_ROOT_ID && n.parent == ino)
+        {
             reply.error(ENOTEMPTY);
             return;
         }
@@ -700,6 +873,10 @@ impl Filesystem for EspVaultFs {
         _flags: u32,
         reply: ReplyEmpty,
     ) {
+        if let Err(e) = self.ensure_unlocked() {
+            reply.error(e);
+            return;
+        }
         let (Some(old_name), Some(new_name)) = (name.to_str(), newname.to_str()) else {
             reply.error(EINVAL);
             return;
@@ -715,7 +892,6 @@ impl Filesystem for EspVaultFs {
         let old_rel = self.nodes[&src_ino].rel_path.clone();
         let new_rel = join_rel(&new_parent_node.rel_path, new_name);
 
-        // Flush pending writes before renaming
         let _ = self.flush_node(src_ino);
 
         {
@@ -726,7 +902,6 @@ impl Filesystem for EspVaultFs {
             }
         }
 
-        // Remove overwritten target if present
         if let Some(existing_ino) = self.path_to_ino.remove(&new_rel) {
             if existing_ino != src_ino {
                 self.nodes.remove(&existing_ino);

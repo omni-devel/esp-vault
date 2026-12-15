@@ -1,20 +1,33 @@
 pub mod fs;
 
 use esp_vault_core::{VaultClient, VaultError};
-use fs::EspVaultFs;
+use fs::{EspVaultFs, UnlockCallback, VaultFsControl};
 use fuser::{BackgroundSession, MountOption};
 use parking_lot::Mutex;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
+pub use fs::VaultFsControl as FsControl;
+
 pub struct MountedVault {
     mountpoint: PathBuf,
+    control: Arc<VaultFsControl>,
     _session: BackgroundSession,
 }
 
 impl MountedVault {
     pub fn mount(client: Arc<Mutex<VaultClient>>, mountpoint: PathBuf) -> Result<Self, VaultError> {
+        let control = Arc::new(VaultFsControl::new(true));
+        Self::mount_with_control(client, mountpoint, control, None)
+    }
+
+    pub fn mount_with_control(
+        client: Arc<Mutex<VaultClient>>,
+        mountpoint: PathBuf,
+        control: Arc<VaultFsControl>,
+        on_locked_access: Option<UnlockCallback>,
+    ) -> Result<Self, VaultError> {
         // Heal stale unmounted FUSE endpoint if a previous process crashed with SIGKILL
         if mountpoint.metadata().is_err() {
             let _ = Command::new("fusermount3")
@@ -31,10 +44,7 @@ impl MountedVault {
             let _ = std::fs::set_permissions(&mountpoint, std::fs::Permissions::from_mode(0o700));
         }
 
-        let filesystem = EspVaultFs::new(client)?;
-        // Note: Do NOT pass MountOption::AutoUnmount because fusermount3 rejects it
-        // unless 'user_allow_other' is enabled in /etc/fuse.conf.
-        // BackgroundSession::drop cleanly unmounts via fusermount3 without root config.
+        let filesystem = EspVaultFs::new(client, Arc::clone(&control), on_locked_access)?;
         let options = vec![
             MountOption::FSName("esp-vault".to_string()),
             MountOption::Subtype("espvault".to_string()),
@@ -44,6 +54,7 @@ impl MountedVault {
         let session = fuser::spawn_mount2(filesystem, &mountpoint, &options)?;
         Ok(Self {
             mountpoint,
+            control,
             _session: session,
         })
     }
@@ -52,9 +63,20 @@ impl MountedVault {
         &self.mountpoint
     }
 
+    pub fn control(&self) -> &Arc<VaultFsControl> {
+        &self.control
+    }
+
+    pub fn mark_unlocked(&self) {
+        self.control.set_unlocked();
+    }
+
+    pub fn mark_locked(&self) {
+        self.control.set_locked();
+    }
+
     pub fn unmount(self) {
-        // Dropping BackgroundSession cleanly unmounts the FUSE filesystem
-        // and drops EspVaultFs (which zeroizes all decrypted RAM buffers).
+        self.control.set_locked();
         drop(self._session);
     }
 }

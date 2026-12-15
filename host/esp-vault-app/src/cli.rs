@@ -205,7 +205,18 @@ pub fn run_cli(cmd: CliCommand) -> Result<(), String> {
                 None => read_password_prompt("Master password: ")?,
             };
             let cfg = VaultConfig::load();
-            let mp = mountpoint.unwrap_or_else(|| PathBuf::from(cfg.mount_point));
+            let mp = match mountpoint {
+                Some(p) => p,
+                None => match cfg.configured_mount_point() {
+                    Some(p) => PathBuf::from(p),
+                    None => {
+                        return Err(
+                            "No mount point configured yet. Specify one with --mountpoint <DIR>."
+                                .into(),
+                        );
+                    }
+                },
+            };
             let mut client = open_or_discover(port)?;
             let res = client.unlock(&password).map_err(|e| e.to_string());
             password.zeroize();

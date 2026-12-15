@@ -256,7 +256,7 @@ pub fn render_wizard(
                     ui.add(
                         egui::TextEdit::singleline(mount_path)
                             .desired_width(360.0)
-                            .hint_text("/home/user/.ssh/esp-vault"),
+                            .hint_text("Select a mount directory..."),
                     );
                     if button(ui, !busy, BtnStyle::Secondary, "Browse...").clicked() {
                         action = WizardAction::PickMountFolder;

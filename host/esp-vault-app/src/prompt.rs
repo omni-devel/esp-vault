@@ -14,6 +14,8 @@ enum PromptBg {
 struct UnlockPromptApp {
     snapshot: Option<DaemonSnapshot>,
     config: VaultConfig,
+    mount_point_input: String,
+    needs_mount_selection: bool,
     password: String,
     show_password: bool,
     auto_focus_done: bool,
@@ -32,10 +34,17 @@ impl UnlockPromptApp {
             _ => None,
         };
         let config = VaultConfig::load();
+        let existing_mp = config
+            .configured_mount_point()
+            .map(str::to_string)
+            .unwrap_or_default();
+        let needs_mount_selection = existing_mp.is_empty();
         let (tx, rx) = mpsc::channel();
         Self {
             snapshot,
             config,
+            mount_point_input: existing_mp,
+            needs_mount_selection,
             password: String::new(),
             show_password: false,
             auto_focus_done: false,
@@ -47,7 +56,16 @@ impl UnlockPromptApp {
     }
 
     fn submit(&mut self, ctx: &egui::Context) {
-        if self.password.is_empty() || self.busy {
+        if self.busy {
+            return;
+        }
+        let mp = self.mount_point_input.trim().to_string();
+        if mp.is_empty() {
+            self.error = Some("Please choose a mount directory first.".into());
+            return;
+        }
+        if self.password.is_empty() {
+            self.error = Some("Please enter your master password.".into());
             return;
         }
         self.error = None;
@@ -60,6 +78,7 @@ impl UnlockPromptApp {
             let req = IpcRequest::UnlockAndMount {
                 password: pw.clone(),
                 mount: true,
+                mount_point: Some(mp),
             };
             pw.zeroize();
             let res = match send_ipc(&req, 20) {
@@ -130,44 +149,75 @@ impl eframe::App for UnlockPromptApp {
 
                 ui.add_space(10.0);
 
-                egui::Frame::new()
-                    .fill(theme::BG_CARD)
-                    .stroke(Stroke::new(1.0_f32, theme::BORDER))
-                    .corner_radius(CornerRadius::same(10))
-                    .inner_margin(Margin::same(12))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        egui::Grid::new("prompt_info_grid")
-                            .num_columns(2)
-                            .spacing([14.0, 4.0])
-                            .show(ui, |ui| {
-                                ui.label(
-                                    egui::RichText::new("Mount Point")
-                                        .size(12.0)
-                                        .color(theme::TEXT_SECONDARY),
+                if self.needs_mount_selection {
+                    egui::Frame::new()
+                        .fill(theme::BG_CARD)
+                        .stroke(Stroke::new(1.0_f32, theme::BORDER))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(
+                                egui::RichText::new("First connection on this computer — choose mount folder:")
+                                    .size(12.5)
+                                    .strong()
+                                    .color(theme::ACCENT_SOFT_FG),
+                            );
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.mount_point_input)
+                                        .desired_width(275.0)
+                                        .hint_text("Select mount directory..."),
                                 );
-                                ui.monospace(&self.config.mount_point);
-                                ui.end_row();
-
-                                ui.label(
-                                    egui::RichText::new("Session")
-                                        .size(12.0)
-                                        .color(theme::TEXT_SECONDARY),
-                                );
-                                let dur = if self.config.session_timeout_minutes == 0 {
-                                    "Unlimited".to_string()
-                                } else {
-                                    format!("{} minutes", self.config.session_timeout_minutes)
-                                };
-                                ui.label(
-                                    egui::RichText::new(dur)
-                                        .size(12.5)
-                                        .strong()
-                                        .color(theme::ACCENT_SOFT_FG),
-                                );
-                                ui.end_row();
+                                if button(ui, !self.busy, BtnStyle::Secondary, "Browse...").clicked() {
+                                    if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                                        self.mount_point_input =
+                                            folder.to_string_lossy().into_owned();
+                                    }
+                                }
                             });
-                    });
+                        });
+                } else {
+                    egui::Frame::new()
+                        .fill(theme::BG_CARD)
+                        .stroke(Stroke::new(1.0_f32, theme::BORDER))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            egui::Grid::new("prompt_info_grid")
+                                .num_columns(2)
+                                .spacing([14.0, 4.0])
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new("Mount Point")
+                                            .size(12.0)
+                                            .color(theme::TEXT_SECONDARY),
+                                    );
+                                    ui.monospace(&self.mount_point_input);
+                                    ui.end_row();
+
+                                    ui.label(
+                                        egui::RichText::new("Session")
+                                            .size(12.0)
+                                            .color(theme::TEXT_SECONDARY),
+                                    );
+                                    let dur = if self.config.session_timeout_minutes == 0 {
+                                        "Unlimited".to_string()
+                                    } else {
+                                        format!("{} minutes", self.config.session_timeout_minutes)
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(dur)
+                                            .size(12.5)
+                                            .strong()
+                                            .color(theme::ACCENT_SOFT_FG),
+                                    );
+                                    ui.end_row();
+                                });
+                        });
+                }
 
                 ui.add_space(10.0);
                 ui.label(
@@ -181,7 +231,7 @@ impl eframe::App for UnlockPromptApp {
                         .desired_width(ui.available_width())
                         .hint_text("Enter master password..."),
                 );
-                if !self.auto_focus_done {
+                if !self.auto_focus_done && !self.needs_mount_selection {
                     resp.request_focus();
                     self.auto_focus_done = true;
                 }
@@ -208,8 +258,9 @@ impl eframe::App for UnlockPromptApp {
                                 .color(theme::ACCENT_SOFT_FG),
                         );
                     }
+                    let ready = !self.busy && !self.mount_point_input.trim().is_empty();
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if button(ui, !self.busy, BtnStyle::Primary, "Unlock & Mount").clicked() {
+                        if button(ui, ready, BtnStyle::Primary, "Unlock & Mount").clicked() {
                             self.submit(ctx);
                         }
                     });
@@ -219,11 +270,17 @@ impl eframe::App for UnlockPromptApp {
 }
 
 pub fn run_unlock_prompt() -> eframe::Result<()> {
+    let cfg = VaultConfig::load();
+    let height = if cfg.configured_mount_point().is_none() {
+        375.0
+    } else {
+        335.0
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_app_id("esp-vault")
             .with_icon(crate::ui_kit::build_window_icon())
-            .with_inner_size([440.0, 330.0])
+            .with_inner_size([450.0, height])
             .with_resizable(false)
             .with_always_on_top()
             .with_title("Unlock ESP-Vault"),

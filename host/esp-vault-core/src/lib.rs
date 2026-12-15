@@ -6,7 +6,7 @@ pub mod ipc;
 pub mod protocol;
 
 pub use client::{list_serial_ports, VaultClient};
-pub use config::{default_mount_point, PortMode, VaultConfig};
+pub use config::{PortMode, VaultConfig};
 pub use discovery::{PortCache, PortDiff};
 pub use error::{Result, VaultError};
 pub use ipc::{is_daemon_reachable, send_ipc, socket_path, DaemonSnapshot, IpcRequest, IpcResponse};

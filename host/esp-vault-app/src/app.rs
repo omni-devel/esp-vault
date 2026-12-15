@@ -115,6 +115,7 @@ pub struct EspVaultApp {
     config: VaultConfig,
     draft_port_is_auto: bool,
     draft_manual_port: String,
+    draft_mount_point: String,
 
     daemon_connected: bool,
     last_poll: Instant,
@@ -178,12 +179,17 @@ impl EspVaultApp {
             PortMode::Manual(p) => (false, p.clone()),
         };
 
+        let draft_mount_point = config
+            .configured_mount_point()
+            .map(str::to_string)
+            .unwrap_or_default();
         let install_status = check_installation();
         let (tx, rx) = mpsc::channel();
         let mut app = Self {
             config,
             draft_port_is_auto,
             draft_manual_port,
+            draft_mount_point,
             daemon_connected: false,
             last_poll: Instant::now() - Duration::from_secs(10),
             direct_client: None,
@@ -270,6 +276,12 @@ impl EspVaultApp {
         }
         if let Some(cp) = snap.cached_port {
             self.config.cached_port = Some(cp);
+        }
+        if let Some(mp) = snap.mount_point {
+            if self.draft_mount_point.trim().is_empty() {
+                self.draft_mount_point = mp.clone();
+            }
+            self.config.set_mount_point(mp);
         }
 
         if now_uninit && !was_uninit && !self.wizard.active {
@@ -440,12 +452,13 @@ impl EspVaultApp {
     }
 
     fn start_init_vault(&mut self, ctx: &egui::Context, mut password: String, auto_mount: bool) {
+        self.config.set_mount_point(self.draft_mount_point.clone());
         let _ = self.config.save();
         if self.daemon_connected {
             let req = IpcRequest::InitVault {
                 password: password.clone(),
                 auto_mount,
-                mount_point: Some(self.config.mount_point.clone()),
+                mount_point: self.config.mount_point.clone(),
             };
             password.zeroize();
             self.dispatch_ipc(ctx, req, "Initializing vault (PBKDF2 + NVS pepper)...", 20);
@@ -477,15 +490,24 @@ impl EspVaultApp {
     }
 
     fn start_unlock(&mut self, ctx: &egui::Context, mount: bool) {
+        if mount && self.draft_mount_point.trim().is_empty() {
+            self.set_error("Please select a mount directory first.");
+            return;
+        }
         if self.unlock_password.is_empty() {
             self.set_error("Please enter your master password.");
             return;
+        }
+        if !self.draft_mount_point.trim().is_empty() {
+            self.config.set_mount_point(self.draft_mount_point.clone());
+            let _ = self.config.save();
         }
         let mut pw = std::mem::take(&mut self.unlock_password);
         if self.daemon_connected {
             let req = IpcRequest::UnlockAndMount {
                 password: pw.clone(),
                 mount,
+                mount_point: self.config.mount_point.clone(),
             };
             pw.zeroize();
             self.dispatch_ipc(ctx, req, "Verifying password on ESP32...", 20);
@@ -548,8 +570,21 @@ impl EspVaultApp {
     }
 
     fn start_mount(&mut self, ctx: &egui::Context) {
+        if self.draft_mount_point.trim().is_empty() {
+            self.set_error("Please select a mount directory first.");
+            return;
+        }
+        self.config.set_mount_point(self.draft_mount_point.clone());
+        let _ = self.config.save();
         if self.daemon_connected {
-            self.dispatch_ipc(ctx, IpcRequest::Mount, "Mounting FUSE filesystem...", 10);
+            self.dispatch_ipc(
+                ctx,
+                IpcRequest::Mount {
+                    mount_point: self.config.mount_point.clone(),
+                },
+                "Mounting FUSE filesystem...",
+                10,
+            );
             return;
         }
         self.direct_mount();
@@ -570,7 +605,11 @@ impl EspVaultApp {
         let Some(client) = self.direct_client.clone() else {
             return;
         };
-        let mp = PathBuf::from(self.config.mount_point.trim());
+        let Some(mp_str) = self.config.configured_mount_point() else {
+            self.set_error("Please select a mount directory first.");
+            return;
+        };
+        let mp = PathBuf::from(mp_str);
         match MountedVault::mount(client, mp.clone()) {
             Ok(m) => {
                 self.direct_mounted = Some(m);
@@ -1472,7 +1511,7 @@ impl EspVaultApp {
             match render_wizard(
                 ui,
                 &mut self.wizard,
-                &mut self.config.mount_point,
+                &mut self.draft_mount_point,
                 st.sd_present,
                 sd_total_mb,
                 self.busy,
@@ -1480,7 +1519,7 @@ impl EspVaultApp {
                 WizardAction::None => {}
                 WizardAction::PickMountFolder => {
                     if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                        self.config.mount_point = folder.to_string_lossy().into_owned();
+                        self.draft_mount_point = folder.to_string_lossy().into_owned();
                     }
                 }
                 WizardAction::FinishInit {
@@ -1543,14 +1582,37 @@ impl EspVaultApp {
                         );
                     });
                     ui.add_space(4.0);
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "Target mount directory: {}",
-                            self.config.mount_point
-                        ))
-                        .size(12.5)
-                        .color(theme::TEXT_SECONDARY),
-                    );
+                    if self.draft_mount_point.trim().is_empty() {
+                        ui.label(
+                            egui::RichText::new(
+                                "Choose a local mount directory on this computer:",
+                            )
+                            .size(12.5)
+                            .color(theme::ACCENT_SOFT_FG),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.draft_mount_point)
+                                    .desired_width(320.0)
+                                    .hint_text("Select mount directory..."),
+                            );
+                            if button(ui, !self.busy, BtnStyle::Secondary, "Browse...").clicked() {
+                                if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                                    self.draft_mount_point =
+                                        folder.to_string_lossy().into_owned();
+                                }
+                            }
+                        });
+                    } else {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Target mount directory: {}",
+                                self.draft_mount_point
+                            ))
+                            .size(12.5)
+                            .color(theme::TEXT_SECONDARY),
+                        );
+                    }
                     divider(ui);
 
                     ui.horizontal(|ui| {
@@ -1603,29 +1665,38 @@ impl EspVaultApp {
                     });
                     divider(ui);
 
-                    let mp = self.config.mount_point.clone();
-                    pref_row(
-                        ui,
-                        "FUSE Mount Point",
-                        &mp,
-                        |ui| {
-                            if self.is_mounted {
-                                if button(ui, !self.busy, BtnStyle::Secondary, "Unmount").clicked()
+                    let mp = self.draft_mount_point.clone();
+                    let mp_display = if mp.trim().is_empty() {
+                        "Not configured — choose a folder to mount"
+                    } else {
+                        mp.as_str()
+                    };
+                    pref_row(ui, "FUSE Mount Point", mp_display, |ui| {
+                        if self.is_mounted {
+                            if button(ui, !self.busy, BtnStyle::Secondary, "Unmount").clicked() {
+                                self.start_unmount(ctx);
+                            }
+                            if button(ui, true, BtnStyle::Primary, "Open Folder").clicked() {
+                                let _ = std::process::Command::new("xdg-open").arg(&mp).spawn();
+                            }
+                        } else {
+                            if mp.trim().is_empty() {
+                                if button(ui, !self.busy, BtnStyle::Primary, "Choose Folder...")
+                                    .clicked()
                                 {
-                                    self.start_unmount(ctx);
-                                }
-                                if button(ui, true, BtnStyle::Primary, "Open Folder").clicked() {
-                                    let _ = std::process::Command::new("xdg-open")
-                                        .arg(&mp)
-                                        .spawn();
+                                    if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                                        self.draft_mount_point =
+                                            folder.to_string_lossy().into_owned();
+                                        self.start_mount(ctx);
+                                    }
                                 }
                             } else if button(ui, !self.busy, BtnStyle::Primary, "Mount Now")
                                 .clicked()
                             {
                                 self.start_mount(ctx);
                             }
-                        },
-                    );
+                        }
+                    });
 
                     divider(ui);
 
@@ -1749,8 +1820,11 @@ impl EspVaultApp {
             if let Some(sel) = self.selected_entry_path.clone() {
                 if let Some(entry) = self.entries.iter().find(|e| e.path == sel).cloned() {
                     divider(ui);
-                    let full_mounted =
-                        PathBuf::from(&self.config.mount_point).join(&entry.path);
+                    let full_mounted = if self.draft_mount_point.trim().is_empty() {
+                        PathBuf::from(&entry.path)
+                    } else {
+                        PathBuf::from(self.draft_mount_point.trim()).join(&entry.path)
+                    };
                     let mut meta = format!("Mode {:04o}", entry.mode & 0o7777);
                     if !entry.is_dir {
                         meta.push_str(&format!("  •  {} bytes", entry.size));
@@ -1828,16 +1902,17 @@ impl EspVaultApp {
             pref_row(
                 ui,
                 "FUSE Mount Directory",
-                "Local folder where decrypted files are mounted in RAM",
+                "Local folder on this PC where decrypted files are mounted in RAM",
                 |ui| {
                     if button(ui, true, BtnStyle::Secondary, "Browse...").clicked() {
                         if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                            self.config.mount_point = folder.to_string_lossy().into_owned();
+                            self.draft_mount_point = folder.to_string_lossy().into_owned();
                         }
                     }
                     ui.add(
-                        egui::TextEdit::singleline(&mut self.config.mount_point)
-                            .desired_width(230.0),
+                        egui::TextEdit::singleline(&mut self.draft_mount_point)
+                            .desired_width(230.0)
+                            .hint_text("Not set"),
                     );
                 },
             );
@@ -1897,6 +1972,7 @@ impl EspVaultApp {
                         } else {
                             PortMode::Manual(self.draft_manual_port.clone())
                         };
+                        self.config.set_mount_point(self.draft_mount_point.clone());
                         match self.config.save() {
                             Ok(()) => {
                                 self.log("Saved configuration to ~/.config/esp-vault/config.json");

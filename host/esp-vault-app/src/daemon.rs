@@ -166,15 +166,20 @@ impl DaemonState {
 
         if let Some(st) = status {
             if st.state == VaultState::Locked {
-                // Mount FUSE in locked gatekeeper mode so any folder/SSH access triggers unlock prompt
-                if let Err(e) = self.ensure_fuse_mounted(false) {
-                    self.log(format!("Gatekeeper FUSE mount failed: {}", e));
+                // Only mount FUSE gatekeeper if a local mount directory has been chosen on this PC
+                if self.config.configured_mount_point().is_some() {
+                    if let Err(e) = self.ensure_fuse_mounted(false) {
+                        self.log(format!("Gatekeeper FUSE mount failed: {}", e));
+                    }
                 }
                 if self.config.auto_mount_on_connect {
                     self.prompted_for_current_connection = true;
                     self.spawn_unlock_prompt();
                 }
-            } else if st.state == VaultState::Unlocked && self.config.auto_mount_on_connect {
+            } else if st.state == VaultState::Unlocked
+                && self.config.auto_mount_on_connect
+                && self.config.configured_mount_point().is_some()
+            {
                 let _ = self.ensure_fuse_mounted(true);
             }
         }
@@ -222,7 +227,10 @@ impl DaemonState {
         let Some(client) = self.client.clone() else {
             return Err("No device connected".into());
         };
-        let mp = PathBuf::from(self.config.mount_point.trim());
+        let Some(mp_str) = self.config.configured_mount_point() else {
+            return Err("No mount directory configured on this computer yet.".into());
+        };
+        let mp = PathBuf::from(mp_str);
         let control = Arc::new(FsControl::new(unlocked));
         let cb_control = Arc::clone(&control);
         let cb_gate = Arc::clone(&self.prompt_gate);
@@ -364,7 +372,9 @@ impl DaemonState {
             }
             if !self.prompted_for_current_connection {
                 if self.device_status.as_ref().map(|s| s.state) == Some(VaultState::Locked) {
-                    let _ = self.ensure_fuse_mounted(false);
+                    if self.config.configured_mount_point().is_some() {
+                        let _ = self.ensure_fuse_mounted(false);
+                    }
                     if self.config.auto_mount_on_connect {
                         self.prompted_for_current_connection = true;
                         self.spawn_unlock_prompt();
@@ -484,7 +494,7 @@ impl DaemonState {
             } => {
                 if let Some(mp) = mount_point {
                     if !mp.trim().is_empty() {
-                        self.config.mount_point = mp;
+                        self.config.set_mount_point(mp);
                         let _ = self.config.save();
                     }
                 }
@@ -520,7 +530,18 @@ impl DaemonState {
             IpcRequest::UnlockAndMount {
                 mut password,
                 mount,
+                mount_point,
             } => {
+                if let Some(mp) = mount_point {
+                    if !mp.trim().is_empty() {
+                        let changed = self.config.configured_mount_point() != Some(mp.trim());
+                        self.config.set_mount_point(mp);
+                        let _ = self.config.save();
+                        if changed {
+                            self.unmount_if_mounted();
+                        }
+                    }
+                }
                 let Some(client) = self.client.clone() else {
                     password.zeroize();
                     return IpcResponse::Err {
@@ -539,13 +560,17 @@ impl DaemonState {
                                 return IpcResponse::Err { error: e };
                             }
                         }
+                        let msg = if mount {
+                            format!(
+                                "Unlocked and mounted at {}",
+                                self.config.configured_mount_point().unwrap_or("")
+                            )
+                        } else {
+                            "Vault unlocked.".into()
+                        };
                         IpcResponse::Ok {
                             snapshot: self.snapshot(),
-                            message: Some(if mount {
-                                format!("Unlocked and mounted at {}", self.config.mount_point)
-                            } else {
-                                "Vault unlocked.".into()
-                            }),
+                            message: Some(msg),
                         }
                     }
                     Err(e) => {
@@ -557,13 +582,28 @@ impl DaemonState {
                 }
             }
 
-            IpcRequest::Mount => match self.mount_now() {
-                Ok(()) => IpcResponse::Ok {
-                    snapshot: self.snapshot(),
-                    message: Some(format!("Mounted at {}", self.config.mount_point)),
-                },
-                Err(e) => IpcResponse::Err { error: e },
-            },
+            IpcRequest::Mount { mount_point } => {
+                if let Some(mp) = mount_point {
+                    if !mp.trim().is_empty() {
+                        let changed = self.config.configured_mount_point() != Some(mp.trim());
+                        self.config.set_mount_point(mp);
+                        let _ = self.config.save();
+                        if changed {
+                            self.unmount_if_mounted();
+                        }
+                    }
+                }
+                match self.mount_now() {
+                    Ok(()) => IpcResponse::Ok {
+                        snapshot: self.snapshot(),
+                        message: Some(format!(
+                            "Mounted at {}",
+                            self.config.configured_mount_point().unwrap_or("")
+                        )),
+                    },
+                    Err(e) => IpcResponse::Err { error: e },
+                }
+            }
 
             IpcRequest::Unmount => {
                 self.unmount_if_mounted();

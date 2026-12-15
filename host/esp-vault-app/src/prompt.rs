@@ -12,7 +12,8 @@ enum PromptBg {
     Unlocked,
     Failed(String),
     ShouldClose,
-    PollDone,
+    PollOk,
+    PollErr,
 }
 
 struct UnlockPromptApp {
@@ -27,6 +28,7 @@ struct UnlockPromptApp {
     error: Option<String>,
     last_watch_poll: Instant,
     watch_in_flight: bool,
+    consecutive_ipc_errors: u8,
     tx: Sender<PromptBg>,
     rx: Receiver<PromptBg>,
 }
@@ -58,6 +60,7 @@ impl UnlockPromptApp {
             error: None,
             last_watch_poll: Instant::now(),
             watch_in_flight: false,
+            consecutive_ipc_errors: 0,
             tx,
             rx,
         }
@@ -118,8 +121,17 @@ impl eframe::App for UnlockPromptApp {
                     self.error = Some(err);
                     self.auto_focus_done = false;
                 }
-                PromptBg::PollDone => {
+                PromptBg::PollOk => {
                     self.watch_in_flight = false;
+                    self.consecutive_ipc_errors = 0;
+                }
+                PromptBg::PollErr => {
+                    self.watch_in_flight = false;
+                    self.consecutive_ipc_errors = self.consecutive_ipc_errors.saturating_add(1);
+                    if self.consecutive_ipc_errors >= 4 {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        return;
+                    }
                 }
             }
         }
@@ -135,28 +147,29 @@ impl eframe::App for UnlockPromptApp {
         }
 
         // Periodic daemon check (auto-close if disconnected or unlocked elsewhere)
-        if !self.busy && !self.watch_in_flight && self.last_watch_poll.elapsed() >= Duration::from_millis(450) {
+        if !self.busy && !self.watch_in_flight && self.last_watch_poll.elapsed() >= Duration::from_millis(800) {
             self.last_watch_poll = Instant::now();
             self.watch_in_flight = true;
             let tx = self.tx.clone();
             let ctx = ctx.clone();
             std::thread::spawn(move || {
-                let should_close = match send_ipc(&IpcRequest::GetState, 2) {
+                let msg = match send_ipc(&IpcRequest::GetState, 4) {
                     Ok(IpcResponse::Ok { snapshot, .. }) => {
-                        !snapshot.connected
+                        let gone_or_unlocked = !snapshot.connected
                             || snapshot
                                 .device_status
                                 .as_ref()
                                 .map(|s| s.state == VaultState::Unlocked)
-                                .unwrap_or(false)
+                                .unwrap_or(false);
+                        if gone_or_unlocked {
+                            PromptBg::ShouldClose
+                        } else {
+                            PromptBg::PollOk
+                        }
                     }
-                    _ => true,
+                    _ => PromptBg::PollErr,
                 };
-                let _ = tx.send(if should_close {
-                    PromptBg::ShouldClose
-                } else {
-                    PromptBg::PollDone
-                });
+                let _ = tx.send(msg);
                 ctx.request_repaint();
             });
         }

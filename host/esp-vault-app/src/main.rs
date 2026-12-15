@@ -10,7 +10,11 @@ use clap::Parser;
 use cli::{run_cli, CliArgs};
 
 fn main() -> eframe::Result<()> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    env_logger::Builder::from_env(
+        env_logger::Env::default()
+            .default_filter_or("esp_vault=info,esp_vault_core=info,esp_vault_fuse=info,warn"),
+    )
+    .init();
 
     let args = CliArgs::parse();
     if let Some(cmd) = args.command {

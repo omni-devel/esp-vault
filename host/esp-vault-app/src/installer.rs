@@ -128,7 +128,7 @@ pub fn install_to_system() -> Result<String, String> {
          RestartSec=3\n\
          \n\
          [Install]\n\
-         WantedBy=default.target\n",
+         WantedBy=graphical-session.target default.target\n",
         st.bin_path.display()
     );
     std::fs::write(&st.service_path, service_content)
@@ -139,7 +139,7 @@ pub fn install_to_system() -> Result<String, String> {
         .args(["--user", "daemon-reload"])
         .status();
     let _ = Command::new("systemctl")
-        .args(["--user", "enable", "esp-vaultd.service"])
+        .args(["--user", "reenable", "esp-vaultd.service"])
         .status();
     let restart_ok = Command::new("systemctl")
         .args(["--user", "restart", "esp-vaultd.service"])

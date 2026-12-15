@@ -13,6 +13,61 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use zeroize::Zeroize;
 
+/// Injects live Wayland/X11 session variables into spawned GUI child processes.
+/// Crucial after reboot when `esp-vaultd` starts before the graphical session exports DISPLAY/WAYLAND_DISPLAY.
+fn apply_graphical_env(cmd: &mut std::process::Command) {
+    let mut has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let mut has_display = std::env::var_os("DISPLAY").is_some();
+
+    if let Ok(out) = std::process::Command::new("systemctl")
+        .args(["--user", "show-environment"])
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                if let Some((k, v)) = line.split_once('=') {
+                    if matches!(
+                        k,
+                        "WAYLAND_DISPLAY"
+                            | "DISPLAY"
+                            | "XAUTHORITY"
+                            | "XDG_RUNTIME_DIR"
+                            | "DBUS_SESSION_BUS_ADDRESS"
+                            | "XDG_CURRENT_DESKTOP"
+                            | "XDG_SESSION_TYPE"
+                    ) && !v.is_empty()
+                    {
+                        cmd.env(k, v);
+                        if k == "WAYLAND_DISPLAY" {
+                            has_wayland = true;
+                        }
+                        if k == "DISPLAY" {
+                            has_display = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let uid = unsafe { libc::geteuid() };
+    let runtime_dir = std::env::var("XDG_RUNTIME_DIR")
+        .unwrap_or_else(|_| format!("/run/user/{}", uid));
+    if !has_wayland {
+        for candidate in ["wayland-0", "wayland-1"] {
+            if std::path::Path::new(&runtime_dir).join(candidate).exists() {
+                cmd.env("WAYLAND_DISPLAY", candidate);
+                cmd.env("XDG_RUNTIME_DIR", &runtime_dir);
+                break;
+            }
+        }
+    }
+    if !has_display && std::path::Path::new("/tmp/.X11-unix/X0").exists() {
+        cmd.env("DISPLAY", ":0");
+    }
+}
+
 /// Serializes all unlock-prompt windows so at most ONE dialog can ever be open.
 #[derive(Default)]
 struct PromptGate {
@@ -195,7 +250,10 @@ impl DaemonState {
         }
         if let Ok(exe) = std::env::current_exe() {
             self.log("Launching password unlock prompt...");
-            match std::process::Command::new(exe).arg("unlock-prompt").spawn() {
+            let mut cmd = std::process::Command::new(exe);
+            cmd.arg("unlock-prompt");
+            apply_graphical_env(&mut cmd);
+            match cmd.spawn() {
                 Ok(mut child) => {
                     std::thread::spawn(move || {
                         let _ = child.wait();
@@ -264,8 +322,10 @@ impl DaemonState {
             let Ok(exe) = std::env::current_exe() else {
                 return false;
             };
-            let Ok(mut child) = std::process::Command::new(exe).arg("unlock-prompt").spawn()
-            else {
+            let mut cmd = std::process::Command::new(exe);
+            cmd.arg("unlock-prompt");
+            apply_graphical_env(&mut cmd);
+            let Ok(mut child) = cmd.spawn() else {
                 return false;
             };
             gate.prompt_open.store(true, Ordering::Release);

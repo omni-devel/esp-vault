@@ -2,13 +2,17 @@ use crate::ui_kit::{
     brand_logo, button, configure_theme, divider, icon_text, theme, BtnStyle, Icon,
 };
 use eframe::egui::{self, Align, CornerRadius, Layout, Margin, Stroke};
-use esp_vault_core::{send_ipc, DaemonSnapshot, IpcRequest, IpcResponse, VaultConfig};
+use esp_vault_core::{send_ipc, DaemonSnapshot, IpcRequest, IpcResponse, VaultConfig, VaultState};
+use std::path::Path;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
 use zeroize::Zeroize;
 
 enum PromptBg {
     Unlocked,
     Failed(String),
+    ShouldClose,
+    PollDone,
 }
 
 struct UnlockPromptApp {
@@ -21,6 +25,8 @@ struct UnlockPromptApp {
     auto_focus_done: bool,
     busy: bool,
     error: Option<String>,
+    last_watch_poll: Instant,
+    watch_in_flight: bool,
     tx: Sender<PromptBg>,
     rx: Receiver<PromptBg>,
 }
@@ -50,6 +56,8 @@ impl UnlockPromptApp {
             auto_focus_done: false,
             busy: false,
             error: None,
+            last_watch_poll: Instant::now(),
+            watch_in_flight: false,
             tx,
             rx,
         }
@@ -99,17 +107,60 @@ impl eframe::App for UnlockPromptApp {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         while let Ok(msg) = self.rx.try_recv() {
-            self.busy = false;
             match msg {
-                PromptBg::Unlocked => {
+                PromptBg::Unlocked | PromptBg::ShouldClose => {
+                    self.busy = false;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    return;
                 }
                 PromptBg::Failed(err) => {
+                    self.busy = false;
                     self.error = Some(err);
                     self.auto_focus_done = false;
                 }
+                PromptBg::PollDone => {
+                    self.watch_in_flight = false;
+                }
             }
         }
+
+        // Fast local check: if the serial device node disappeared, close immediately
+        if let Some(ref snap) = self.snapshot {
+            if let Some(ref port) = snap.resolved_port {
+                if !Path::new(port).exists() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    return;
+                }
+            }
+        }
+
+        // Periodic daemon check (auto-close if disconnected or unlocked elsewhere)
+        if !self.busy && !self.watch_in_flight && self.last_watch_poll.elapsed() >= Duration::from_millis(450) {
+            self.last_watch_poll = Instant::now();
+            self.watch_in_flight = true;
+            let tx = self.tx.clone();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let should_close = match send_ipc(&IpcRequest::GetState, 2) {
+                    Ok(IpcResponse::Ok { snapshot, .. }) => {
+                        !snapshot.connected
+                            || snapshot
+                                .device_status
+                                .as_ref()
+                                .map(|s| s.state == VaultState::Unlocked)
+                                .unwrap_or(false)
+                    }
+                    _ => true,
+                };
+                let _ = tx.send(if should_close {
+                    PromptBg::ShouldClose
+                } else {
+                    PromptBg::PollDone
+                });
+                ctx.request_repaint();
+            });
+        }
+        ctx.request_repaint_after(Duration::from_millis(250));
 
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);

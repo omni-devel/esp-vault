@@ -49,11 +49,11 @@ public:
         StripState& s = state();
         s.host_state = link;
         if (link == HostLinkState::Connected) {
-            // Crisp electric cyan — connected to PC daemon/manager
-            set_target(0, 0.0f, 195.0f, 255.0f, 2.8f, 0.18f, 0.72f);
+            // Crisp electric cyan — calm subtle glow when connected to PC
+            set_target(0, 0.0f, 195.0f, 255.0f, 4.0f, 0.55f, 0.80f);
         } else {
-            // Warm amber — powered on, waiting for PC connection
-            set_target(0, 255.0f, 110.0f, 0.0f, 3.2f, 0.12f, 0.58f);
+            // Warm amber — soft, pronounced pulse when not connected to PC
+            set_target(0, 255.0f, 110.0f, 0.0f, 2.2f, 0.04f, 0.92f);
         }
     }
 
@@ -117,8 +117,8 @@ private:
         rmt_data_t rmt_buf[WS2812B_COUNT * 24];
     };
 
-    // Cap peak brightness (~42%) to keep desk lighting pleasant and USB 5V current < 25mA
-    static constexpr float GLOBAL_BRIGHTNESS = 0.42f;
+    // Low-power brightness cap (~16% peak PWM -> ~4-7 mA total for 2 LEDs)
+    static constexpr float GLOBAL_BRIGHTNESS = 0.16f;
     static constexpr float TWO_PI_F = 6.2831853f;
 
     static StripState& state() {
@@ -174,16 +174,10 @@ private:
         }
     }
 
-    static inline uint8_t gamma_byte(float linear_0_to_255) {
-        if (linear_0_to_255 <= 0.0f) return 0;
-        if (linear_0_to_255 >= 255.0f) return 255;
-        float norm = linear_0_to_255 * (1.0f / 255.0f);
-        // Perceptual gamma (~2.0) makes low-end breathing transitions buttery smooth
-        float corrected = norm * norm * 255.0f;
-        int v = static_cast<int>(corrected + 0.5f);
-        if (v < 0) v = 0;
-        if (v > 255) v = 255;
-        return static_cast<uint8_t>(v);
+    static inline uint8_t clamp_byte(float val) {
+        if (val <= 0.0f) return 0;
+        if (val >= 255.0f) return 255;
+        return static_cast<uint8_t>(val + 0.5f);
     }
 
     static void encode_grb(rmt_data_t* dst, uint8_t r, uint8_t g, uint8_t b) {
@@ -240,17 +234,19 @@ private:
             // Slight harmonic offset on LED 1 so both LEDs breathe organically
             float phase_eval = (i == 1) ? (ch.phase + 0.9f) : ch.phase;
             float wave = 0.5f - 0.5f * cosf(phase_eval); // 0.0 .. 1.0 smooth cosine
-            float bri = ch.min_bri + (ch.max_bri - ch.min_bri) * wave;
+            // Perceptual ease-in-out curve keeps low-power pulsing silky smooth with accurate hues
+            float shaped = wave * wave;
+            float bri = ch.min_bri + (ch.max_bri - ch.min_bri) * shaped;
 
             if (i == 0 && s.activity_boost > 0.0f) {
-                bri += s.activity_boost;
+                bri += s.activity_boost * 0.5f;
                 if (bri > 1.0f) bri = 1.0f;
             }
 
             float scale = bri * GLOBAL_BRIGHTNESS;
-            uint8_t out_r = gamma_byte(ch.cur_r * scale);
-            uint8_t out_g = gamma_byte(ch.cur_g * scale);
-            uint8_t out_b = gamma_byte(ch.cur_b * scale);
+            uint8_t out_r = clamp_byte(ch.cur_r * scale);
+            uint8_t out_g = clamp_byte(ch.cur_g * scale);
+            uint8_t out_b = clamp_byte(ch.cur_b * scale);
 
             encode_grb(&s.rmt_buf[i * 24], out_r, out_g, out_b);
         }

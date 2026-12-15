@@ -125,6 +125,9 @@ impl VaultClient {
         payload: &[u8],
         timeout: Duration,
     ) -> Result<Vec<u8>> {
+        // Discard any stale noise left in the serial RX buffer before sending a new frame
+        let _ = self.port.clear(serialport::ClearBuffer::Input);
+
         let seq = self.next_seq();
         let frame = encode_frame(cmd, seq, payload)?;
         self.port.write_all(&frame)?;
@@ -132,14 +135,23 @@ impl VaultClient {
 
         let deadline = Instant::now() + timeout;
 
-        // Scan for SYNC_0, SYNC_1
+        // Scan for SYNC_0, SYNC_1 (handles consecutive 0xAA bytes and ignores false syncs)
         let mut b = [0u8; 1];
+        let mut have_sync0 = false;
         loop {
+            if !have_sync0 {
+                self.read_exact_timeout(&mut b, deadline)?;
+                if b[0] != SYNC_0 {
+                    continue;
+                }
+            }
+            have_sync0 = false;
+
             self.read_exact_timeout(&mut b, deadline)?;
-            if b[0] != SYNC_0 {
+            if b[0] == SYNC_0 {
+                have_sync0 = true;
                 continue;
             }
-            self.read_exact_timeout(&mut b, deadline)?;
             if b[0] != SYNC_1 {
                 continue;
             }
@@ -150,10 +162,9 @@ impl VaultClient {
             let rx_seq = hdr[1];
             let len = u16::from_le_bytes([hdr[2], hdr[3]]) as usize;
             if len > MAX_PAYLOAD {
-                return Err(VaultError::MalformedResponse(format!(
-                    "Payload too large: {}",
-                    len
-                )));
+                // Likely a false 0xAA 0x55 sync in line noise; keep scanning until deadline
+                log::warn!("Ignoring frame with invalid payload length: {}", len);
+                continue;
             }
 
             let mut resp_payload = vec![0u8; len];

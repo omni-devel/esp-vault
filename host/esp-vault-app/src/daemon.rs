@@ -891,10 +891,16 @@ pub fn run_daemon() -> Result<(), String> {
     let state = Arc::new(Mutex::new(DaemonState::new()));
 
     // Background polling loop for USB hotplug & session timeout
+    // Scans rapidly (300ms) while disconnected for instant plug-in detection.
     let poll_state = Arc::clone(&state);
     std::thread::spawn(move || loop {
-        poll_state.lock().tick();
-        std::thread::sleep(Duration::from_millis(1500));
+        let connected = {
+            let mut st = poll_state.lock();
+            st.tick();
+            st.resolved_port.is_some()
+        };
+        let sleep_ms = if connected { 500 } else { 300 };
+        std::thread::sleep(Duration::from_millis(sleep_ms));
     });
 
     for conn in listener.incoming() {

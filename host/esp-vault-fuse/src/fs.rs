@@ -7,20 +7,22 @@ use libc::{EACCES, EEXIST, EINVAL, EIO, ENOENT, ENOTDIR, ENOTEMPTY};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::ffi::OsStr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroize;
 
-const TTL: Duration = Duration::from_secs(1);
+const TTL: Duration = Duration::from_secs(10);
 
-pub type UnlockCallback = Arc<dyn Fn() -> bool + Send + Sync>;
+pub type UnlockCallback = Arc<dyn Fn() + Send + Sync>;
 
-/// Shared lock state handle allowing the daemon to lock/wipe or unlock an active FUSE mount.
+/// Shared lock & telemetry handle allowing lock-free `statfs` and instant lock/unlock transitions.
 pub struct VaultFsControl {
     unlocked: AtomicBool,
     needs_wipe: AtomicBool,
     needs_reload: AtomicBool,
+    sd_total_bytes: AtomicU64,
+    sd_used_bytes: AtomicU64,
 }
 
 impl VaultFsControl {
@@ -29,6 +31,15 @@ impl VaultFsControl {
             unlocked: AtomicBool::new(initially_unlocked),
             needs_wipe: AtomicBool::new(false),
             needs_reload: AtomicBool::new(false),
+            sd_total_bytes: AtomicU64::new(512 * 1024 * 1024),
+            sd_used_bytes: AtomicU64::new(0),
+        }
+    }
+
+    pub fn update_sd_usage(&self, total_bytes: u64, used_bytes: u64) {
+        if total_bytes > 0 {
+            self.sd_total_bytes.store(total_bytes, Ordering::Relaxed);
+            self.sd_used_bytes.store(used_bytes, Ordering::Relaxed);
         }
     }
 
@@ -155,7 +166,8 @@ impl EspVaultFs {
     }
 
     /// Ensures the vault is unlocked before serving any directory/file access.
-    /// If currently locked, triggers the interactive password prompt callback and waits.
+    /// Never blocks the kernel FUSE thread: if locked, triggers the async password dialog
+    /// and immediately returns `EACCES` so file managers (Nautilus/Dolphin) never freeze.
     fn ensure_unlocked(&mut self) -> Result<(), i32> {
         if self.control.needs_wipe.swap(false, Ordering::AcqRel) {
             self.reset_to_root();
@@ -163,15 +175,8 @@ impl EspVaultFs {
 
         if !self.control.is_unlocked() {
             if let Some(ref cb) = self.on_locked_access {
-                if !cb() {
-                    return Err(EACCES);
-                }
-            } else {
-                return Err(EACCES);
+                cb();
             }
-        }
-
-        if !self.control.is_unlocked() {
             return Err(EACCES);
         }
 
@@ -340,12 +345,18 @@ impl EspVaultFs {
 
 impl Filesystem for EspVaultFs {
     fn lookup(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
-        // Ignore background desktop volume-monitor probes while locked (e.g. GNOME gvfs)
+        // Ignore background desktop volume-monitor & indexer probes while locked
         if !self.control.is_unlocked() {
             if let Some(n) = name.to_str() {
                 if matches!(
                     n,
-                    ".xdg-volume-info" | "autorun.inf" | ".DS_Store" | ".directory"
+                    ".xdg-volume-info"
+                        | "autorun.inf"
+                        | ".DS_Store"
+                        | ".directory"
+                        | ".hidden"
+                        | "folder.jpg"
+                        | "cover.jpg"
                 ) || n.starts_with(".Trash")
                 {
                     reply.error(ENOENT);
@@ -942,19 +953,24 @@ impl Filesystem for EspVaultFs {
     }
 
     fn statfs(&mut self, _req: &Request<'_>, _ino: u64, reply: ReplyStatfs) {
+        // Lock-free cached SD capacity: prevents Nautilus/gvfs volume monitors
+        // from spamming serial UART round-trips and stalling the file manager UI!
         let bsize = 4096u32;
-        let (total, free) = {
-            let mut c = self.client.lock();
-            match c.get_status() {
-                Ok(st) => {
-                    let total_blocks = st.sd_total_bytes / bsize as u64;
-                    let used_blocks = st.sd_used_bytes / bsize as u64;
-                    (total_blocks, total_blocks.saturating_sub(used_blocks))
-                }
-                Err(_) => (1024, 1024),
-            }
-        };
-        reply.statfs(total, free, free, 100_000, 99_000, bsize, 255, bsize);
+        let total_bytes = self.control.sd_total_bytes.load(Ordering::Relaxed);
+        let used_bytes = self.control.sd_used_bytes.load(Ordering::Relaxed);
+        let total_blocks = (total_bytes / bsize as u64).max(1024);
+        let used_blocks = used_bytes / bsize as u64;
+        let free_blocks = total_blocks.saturating_sub(used_blocks);
+        reply.statfs(
+            total_blocks,
+            free_blocks,
+            free_blocks,
+            100_000,
+            99_000,
+            bsize,
+            255,
+            bsize,
+        );
     }
 }
 

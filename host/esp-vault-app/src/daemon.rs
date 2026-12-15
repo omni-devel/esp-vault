@@ -14,7 +14,6 @@ use std::time::{Duration, Instant};
 use zeroize::Zeroize;
 
 /// Injects live Wayland/X11 session variables into spawned GUI child processes.
-/// Crucial after reboot when `esp-vaultd` starts before the graphical session exports DISPLAY/WAYLAND_DISPLAY.
 fn apply_graphical_env(cmd: &mut std::process::Command) {
     let mut has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
     let mut has_display = std::env::var_os("DISPLAY").is_some();
@@ -52,8 +51,8 @@ fn apply_graphical_env(cmd: &mut std::process::Command) {
     }
 
     let uid = unsafe { libc::geteuid() };
-    let runtime_dir = std::env::var("XDG_RUNTIME_DIR")
-        .unwrap_or_else(|_| format!("/run/user/{}", uid));
+    let runtime_dir =
+        std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| format!("/run/user/{}", uid));
     if !has_wayland {
         for candidate in ["wayland-0", "wayland-1"] {
             if std::path::Path::new(&runtime_dir).join(candidate).exists() {
@@ -68,16 +67,59 @@ fn apply_graphical_env(cmd: &mut std::process::Command) {
     }
 }
 
-/// Serializes all unlock-prompt windows so at most ONE dialog can ever be open.
+/// Ensures at most ONE `unlock-prompt` dialog is open at any time, with a brief cooldown after cancel.
 #[derive(Default)]
 struct PromptGate {
-    last_cancel_at: Option<Instant>,
+    last_closed_at: Option<Instant>,
     prompt_open: AtomicBool,
+}
+
+fn try_spawn_unlock_prompt(gate_arc: Arc<Mutex<PromptGate>>, respect_cooldown: bool) -> bool {
+    {
+        let gate = gate_arc.lock();
+        if gate.prompt_open.load(Ordering::Acquire) {
+            return false;
+        }
+        if respect_cooldown {
+            if let Some(t) = gate.last_closed_at {
+                if t.elapsed() < Duration::from_secs(4) {
+                    return false;
+                }
+            }
+        }
+        gate.prompt_open.store(true, Ordering::Release);
+    }
+
+    let Ok(exe) = std::env::current_exe() else {
+        gate_arc.lock().prompt_open.store(false, Ordering::Release);
+        return false;
+    };
+
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("unlock-prompt");
+    apply_graphical_env(&mut cmd);
+
+    match cmd.spawn() {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+                let mut gate = gate_arc.lock();
+                gate.prompt_open.store(false, Ordering::Release);
+                gate.last_closed_at = Some(Instant::now());
+            });
+            true
+        }
+        Err(e) => {
+            log::warn!("Failed to launch unlock prompt: {}", e);
+            gate_arc.lock().prompt_open.store(false, Ordering::Release);
+            false
+        }
+    }
 }
 
 struct DaemonState {
     config: VaultConfig,
-    port_cache: PortCache,
+    cached_port: Option<String>,
     client: Option<Arc<Mutex<VaultClient>>>,
     resolved_port: Option<String>,
     device_info: Option<DeviceInfo>,
@@ -93,10 +135,10 @@ struct DaemonState {
 impl DaemonState {
     fn new() -> Self {
         let config = VaultConfig::load();
-        let port_cache = PortCache::new(config.cached_port.clone());
+        let cached_port = config.cached_port.clone();
         let mut st = Self {
             config,
-            port_cache,
+            cached_port,
             client: None,
             resolved_port: None,
             device_info: None,
@@ -123,15 +165,15 @@ impl DaemonState {
     }
 
     fn snapshot(&self) -> DaemonSnapshot {
-        let session_remaining_secs = self.session_expires_at.map(|exp| {
-            exp.saturating_duration_since(Instant::now()).as_secs()
-        });
+        let session_remaining_secs = self
+            .session_expires_at
+            .map(|exp| exp.saturating_duration_since(Instant::now()).as_secs());
         DaemonSnapshot {
             daemon_running: true,
             connected: self.client.is_some(),
             port_mode: self.config.port_mode.clone(),
             resolved_port: self.resolved_port.clone(),
-            cached_port: self.port_cache.cached_vault_port().map(|s| s.to_string()),
+            cached_port: self.cached_port.clone(),
             available_ports: list_serial_ports(),
             device_info: self.device_info.clone(),
             device_status: self.device_status.clone(),
@@ -145,6 +187,13 @@ impl DaemonState {
             session_remaining_secs,
             entries: self.entries.clone(),
             recent_logs: self.logs.clone(),
+        }
+    }
+
+    fn sync_fs_usage(&self) {
+        if let (Some(ref m), Some(ref st)) = (&self.mounted, &self.device_status) {
+            m.control()
+                .update_sd_usage(st.sd_total_bytes, st.sd_used_bytes);
         }
     }
 
@@ -182,30 +231,17 @@ impl DaemonState {
         self.prompted_for_current_connection = false;
     }
 
-    fn attach_client(&mut self, mut client: VaultClient, info: DeviceInfo) {
+    fn attach_discovered(
+        &mut self,
+        client: VaultClient,
+        info: DeviceInfo,
+        status: Option<DeviceStatus>,
+        entries: Vec<VaultEntry>,
+    ) {
         let port = client.port_name().to_string();
-        // Retry get_status briefly on cold USB plug-in while SD_MMC finishes initializing
-        let mut status = None;
-        for _ in 0..3 {
-            match client.get_status() {
-                Ok(st) => {
-                    status = Some(st);
-                    break;
-                }
-                Err(_) => {
-                    std::thread::sleep(Duration::from_millis(300));
-                }
-            }
-        }
-        let entries = if status.as_ref().map(|s| s.state) == Some(VaultState::Unlocked) {
-            client.list_index().unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-
         self.config.cached_port = Some(port.clone());
         let _ = self.config.save();
-        self.port_cache.set_cached_vault_port(Some(port.clone()));
+        self.cached_port = Some(port.clone());
 
         self.resolved_port = Some(port.clone());
         self.device_info = Some(info.clone());
@@ -221,7 +257,6 @@ impl DaemonState {
 
         if let Some(st) = status {
             if st.state == VaultState::Locked {
-                // Only mount FUSE gatekeeper if a local mount directory has been chosen on this PC
                 if self.config.configured_mount_point().is_some() {
                     if let Err(e) = self.ensure_fuse_mounted(false) {
                         self.log(format!("Gatekeeper FUSE mount failed: {}", e));
@@ -229,7 +264,9 @@ impl DaemonState {
                 }
                 if self.config.auto_mount_on_connect {
                     self.prompted_for_current_connection = true;
-                    self.spawn_unlock_prompt();
+                    if try_spawn_unlock_prompt(Arc::clone(&self.prompt_gate), false) {
+                        self.log("Launching password unlock prompt...");
+                    }
                 }
             } else if st.state == VaultState::Unlocked
                 && self.config.auto_mount_on_connect
@@ -238,42 +275,12 @@ impl DaemonState {
                 let _ = self.ensure_fuse_mounted(true);
             }
         }
-    }
-
-    fn spawn_unlock_prompt(&mut self) {
-        let gate_arc = Arc::clone(&self.prompt_gate);
-        {
-            let gate = gate_arc.lock();
-            if gate.prompt_open.swap(true, Ordering::AcqRel) {
-                return;
-            }
-        }
-        if let Ok(exe) = std::env::current_exe() {
-            self.log("Launching password unlock prompt...");
-            let mut cmd = std::process::Command::new(exe);
-            cmd.arg("unlock-prompt");
-            apply_graphical_env(&mut cmd);
-            match cmd.spawn() {
-                Ok(mut child) => {
-                    std::thread::spawn(move || {
-                        let _ = child.wait();
-                        let mut gate = gate_arc.lock();
-                        gate.prompt_open.store(false, Ordering::Release);
-                        gate.last_cancel_at = Some(Instant::now());
-                    });
-                }
-                Err(e) => {
-                    gate_arc.lock().prompt_open.store(false, Ordering::Release);
-                    self.log(format!("Failed to launch unlock prompt: {}", e));
-                }
-            }
-        } else {
-            gate_arc.lock().prompt_open.store(false, Ordering::Release);
-        }
+        self.sync_fs_usage();
     }
 
     fn ensure_fuse_mounted(&mut self, unlocked: bool) -> Result<(), String> {
         if let Some(ref m) = self.mounted {
+            self.sync_fs_usage();
             if unlocked {
                 m.mark_unlocked();
                 self.start_session_timer();
@@ -290,72 +297,18 @@ impl DaemonState {
         };
         let mp = PathBuf::from(mp_str);
         let control = Arc::new(FsControl::new(unlocked));
+        if let Some(ref st) = self.device_status {
+            control.update_sd_usage(st.sd_total_bytes, st.sd_used_bytes);
+        }
+
         let cb_control = Arc::clone(&control);
         let cb_gate = Arc::clone(&self.prompt_gate);
 
+        // Non-blocking callback: launches `unlock-prompt` asynchronously in <0.1ms
+        // so FUSE syscalls never stall GNOME Files / Nautilus!
         let on_locked_access: esp_vault_fuse::fs::UnlockCallback = Arc::new(move || {
-            let mut gate = cb_gate.lock();
-            if cb_control.is_unlocked() {
-                return true;
-            }
-            // If an unlock prompt is already open (e.g. from USB plug-in), wait for it instead of spawning a 2nd one
-            if gate.prompt_open.load(Ordering::Acquire) {
-                drop(gate);
-                let deadline = Instant::now() + Duration::from_secs(90);
-                while Instant::now() < deadline {
-                    if cb_control.is_unlocked() {
-                        return true;
-                    }
-                    if !cb_gate.lock().prompt_open.load(Ordering::Acquire) {
-                        return cb_control.is_unlocked();
-                    }
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                return cb_control.is_unlocked();
-            }
-            // Short cooldown after user cancels so rapid follow-up probes don't spam dialogs
-            if let Some(t) = gate.last_cancel_at {
-                if t.elapsed() < Duration::from_secs(3) {
-                    return false;
-                }
-            }
-            let Ok(exe) = std::env::current_exe() else {
-                return false;
-            };
-            let mut cmd = std::process::Command::new(exe);
-            cmd.arg("unlock-prompt");
-            apply_graphical_env(&mut cmd);
-            let Ok(mut child) = cmd.spawn() else {
-                return false;
-            };
-            gate.prompt_open.store(true, Ordering::Release);
-            drop(gate);
-
-            let deadline = Instant::now() + Duration::from_secs(90);
-            loop {
-                if cb_control.is_unlocked() {
-                    let _ = child.wait();
-                    cb_gate.lock().prompt_open.store(false, Ordering::Release);
-                    return true;
-                }
-                if let Ok(Some(_)) = child.try_wait() {
-                    let mut g = cb_gate.lock();
-                    g.prompt_open.store(false, Ordering::Release);
-                    if cb_control.is_unlocked() {
-                        return true;
-                    }
-                    g.last_cancel_at = Some(Instant::now());
-                    return false;
-                }
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let mut g = cb_gate.lock();
-                    g.prompt_open.store(false, Ordering::Release);
-                    g.last_cancel_at = Some(Instant::now());
-                    return false;
-                }
-                std::thread::sleep(Duration::from_millis(100));
+            if !cb_control.is_unlocked() {
+                try_spawn_unlock_prompt(Arc::clone(&cb_gate), true);
             }
         });
 
@@ -368,7 +321,7 @@ impl DaemonState {
                     self.log(format!("Mounted encrypted vault at {}", mp.display()));
                 } else {
                     self.log(format!(
-                        "Armed locked FUSE gatekeeper at {} (access will prompt for password)",
+                        "Armed locked FUSE gatekeeper at {}",
                         mp.display()
                     ));
                 }
@@ -377,438 +330,467 @@ impl DaemonState {
             Err(e) => Err(format!("FUSE mount failed: {}", e)),
         }
     }
+}
 
-    fn mount_now(&mut self) -> Result<(), String> {
-        self.ensure_fuse_mounted(true)
+/// Fetches device status + index using `client` mutex WITHOUT holding `DaemonState` mutex.
+fn query_device(client: &Arc<Mutex<VaultClient>>) -> Option<(DeviceStatus, Vec<VaultEntry>)> {
+    let mut c = client.lock();
+    let st = c.get_status().ok()?;
+    let entries = if st.state == VaultState::Unlocked {
+        c.list_index().unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    Some((st, entries))
+}
+
+/// Probes a candidate port and fetches its initial status completely outside `DaemonState` lock.
+fn prepare_client(mut client: VaultClient) -> (VaultClient, Option<DeviceStatus>, Vec<VaultEntry>) {
+    let mut status = None;
+    for _ in 0..3 {
+        if let Ok(st) = client.get_status() {
+            status = Some(st);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(250));
     }
+    let entries = if status.as_ref().map(|s| s.state) == Some(VaultState::Unlocked) {
+        client.list_index().unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    (client, status, entries)
+}
 
-    fn refresh_status_and_entries(&mut self) {
-        let Some(client) = self.client.clone() else {
-            return;
-        };
-        let mut c = client.lock();
-        if let Ok(st) = c.get_status() {
-            let unlocked = st.state == VaultState::Unlocked;
-            self.device_status = Some(st);
-            if unlocked {
-                if let Ok(e) = c.list_index() {
-                    self.entries = e;
+fn process_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) -> IpcResponse {
+    match req {
+        // Pure in-memory snapshot (<0.05ms, ZERO serial UART calls -> never times out!)
+        IpcRequest::GetState => {
+            let st = state.lock();
+            IpcResponse::Ok {
+                snapshot: st.snapshot(),
+                message: None,
+            }
+        }
+
+        IpcRequest::ReloadConfig => {
+            let mut st = state.lock();
+            let old_mode = st.config.port_mode.clone();
+            st.config = VaultConfig::load();
+            st.cached_port = st.config.cached_port.clone();
+            st.log("Configuration reloaded.");
+            if old_mode != st.config.port_mode {
+                st.disconnect_internal(true);
+            } else if st.mounted.is_some() {
+                st.start_session_timer();
+            }
+            IpcResponse::Ok {
+                snapshot: st.snapshot(),
+                message: Some("Configuration updated.".into()),
+            }
+        }
+
+        IpcRequest::RescanNow => {
+            let existing_client = { state.lock().client.clone() };
+            if let Some(client) = existing_client {
+                if let Some((dev_st, entries)) = query_device(&client) {
+                    let mut st = state.lock();
+                    st.device_status = Some(dev_st);
+                    st.entries = entries;
+                    st.sync_fs_usage();
+                }
+                let st = state.lock();
+                return IpcResponse::Ok {
+                    snapshot: st.snapshot(),
+                    message: None,
+                };
+            }
+
+            let (mode, cached) = {
+                let st = state.lock();
+                (st.config.port_mode.clone(), st.cached_port.clone())
+            };
+            let found = match mode {
+                PortMode::Auto => {
+                    let mut cache = PortCache::new(cached);
+                    cache.discover_esp_vault(true)
+                }
+                PortMode::Manual(p) => VaultClient::open_fast(&p).ok(),
+            };
+            if let Some((c, info)) = found {
+                let (c, dev_st, entries) = prepare_client(c);
+                let mut st = state.lock();
+                if st.client.is_none() {
+                    st.attach_discovered(c, info, dev_st, entries);
+                }
+            }
+            let st = state.lock();
+            IpcResponse::Ok {
+                snapshot: st.snapshot(),
+                message: None,
+            }
+        }
+
+        IpcRequest::ConnectPort { port } => {
+            let cached = {
+                let mut st = state.lock();
+                st.disconnect_internal(true);
+                st.cached_port.clone()
+            };
+            let res = match port {
+                Some(p) => VaultClient::open_fast(&p).map_err(|e| e.to_string()),
+                None => {
+                    let mut cache = PortCache::new(cached);
+                    cache
+                        .discover_esp_vault(true)
+                        .ok_or_else(|| "No ESP-Vault device found on any serial port".to_string())
+                }
+            };
+            match res {
+                Ok((c, info)) => {
+                    let (c, dev_st, entries) = prepare_client(c);
+                    let mut st = state.lock();
+                    st.attach_discovered(c, info, dev_st, entries);
+                    IpcResponse::Ok {
+                        snapshot: st.snapshot(),
+                        message: Some("Connected to ESP-Vault.".into()),
+                    }
+                }
+                Err(e) => IpcResponse::Err { error: e },
+            }
+        }
+
+        IpcRequest::Disconnect => {
+            let mut st = state.lock();
+            st.disconnect_internal(true);
+            st.log("Disconnected from device.");
+            IpcResponse::Ok {
+                snapshot: st.snapshot(),
+                message: Some("Disconnected.".into()),
+            }
+        }
+
+        IpcRequest::InitVault {
+            mut password,
+            auto_mount,
+            mount_point,
+        } => {
+            let client = {
+                let mut st = state.lock();
+                if let Some(mp) = mount_point {
+                    if !mp.trim().is_empty() {
+                        st.config.set_mount_point(mp);
+                        let _ = st.config.save();
+                    }
+                }
+                st.client.clone()
+            };
+            let Some(client) = client else {
+                password.zeroize();
+                return IpcResponse::Err {
+                    error: "No device connected".into(),
+                };
+            };
+            // Run PBKDF2 WITHOUT holding DaemonState mutex!
+            let res = client.lock().init_vault(&password);
+            password.zeroize();
+            match res {
+                Ok(()) => {
+                    let queried = query_device(&client);
+                    let mut st = state.lock();
+                    if let Some((dev_st, entries)) = queried {
+                        st.device_status = Some(dev_st);
+                        st.entries = entries;
+                    }
+                    st.log("Vault initialized successfully.");
+                    st.start_session_timer();
+                    if auto_mount {
+                        if let Err(e) = st.ensure_fuse_mounted(true) {
+                            return IpcResponse::Err { error: e };
+                        }
+                    }
+                    st.sync_fs_usage();
+                    IpcResponse::Ok {
+                        snapshot: st.snapshot(),
+                        message: Some("Vault initialized and unlocked.".into()),
+                    }
+                }
+                Err(e) => IpcResponse::Err {
+                    error: e.to_string(),
+                },
+            }
+        }
+
+        IpcRequest::UnlockAndMount {
+            mut password,
+            mount,
+            mount_point,
+        } => {
+            let client = {
+                let mut st = state.lock();
+                if let Some(mp) = mount_point {
+                    if !mp.trim().is_empty() {
+                        let changed = st.config.configured_mount_point() != Some(mp.trim());
+                        st.config.set_mount_point(mp);
+                        let _ = st.config.save();
+                        if changed {
+                            st.unmount_if_mounted();
+                        }
+                    }
+                }
+                st.client.clone()
+            };
+            let Some(client) = client else {
+                password.zeroize();
+                return IpcResponse::Err {
+                    error: "No device connected".into(),
+                };
+            };
+            // Run PBKDF2 on ESP32 WITHOUT holding DaemonState mutex!
+            let res = client.lock().unlock(&password);
+            password.zeroize();
+            let queried = query_device(&client);
+
+            let mut st = state.lock();
+            if let Some((dev_st, entries)) = queried {
+                st.device_status = Some(dev_st);
+                st.entries = entries;
+            }
+            match res {
+                Ok(()) => {
+                    st.log("Vault unlocked.");
+                    st.start_session_timer();
+                    if mount {
+                        if let Err(e) = st.ensure_fuse_mounted(true) {
+                            return IpcResponse::Err { error: e };
+                        }
+                    }
+                    st.sync_fs_usage();
+                    let msg = if mount {
+                        format!(
+                            "Unlocked and mounted at {}",
+                            st.config.configured_mount_point().unwrap_or("")
+                        )
+                    } else {
+                        "Vault unlocked.".into()
+                    };
+                    IpcResponse::Ok {
+                        snapshot: st.snapshot(),
+                        message: Some(msg),
+                    }
+                }
+                Err(e) => IpcResponse::Err {
+                    error: e.to_string(),
+                },
+            }
+        }
+
+        IpcRequest::Mount { mount_point } => {
+            let mut st = state.lock();
+            if let Some(mp) = mount_point {
+                if !mp.trim().is_empty() {
+                    let changed = st.config.configured_mount_point() != Some(mp.trim());
+                    st.config.set_mount_point(mp);
+                    let _ = st.config.save();
+                    if changed {
+                        st.unmount_if_mounted();
+                    }
+                }
+            }
+            match st.ensure_fuse_mounted(true) {
+                Ok(()) => IpcResponse::Ok {
+                    snapshot: st.snapshot(),
+                    message: Some(format!(
+                        "Mounted at {}",
+                        st.config.configured_mount_point().unwrap_or("")
+                    )),
+                },
+                Err(e) => IpcResponse::Err { error: e },
+            }
+        }
+
+        IpcRequest::Unmount => {
+            let mut st = state.lock();
+            st.unmount_if_mounted();
+            IpcResponse::Ok {
+                snapshot: st.snapshot(),
+                message: Some("Unmounted.".into()),
+            }
+        }
+
+        IpcRequest::Lock => {
+            let client = {
+                let mut st = state.lock();
+                if let Some(ref m) = st.mounted {
+                    m.mark_locked();
+                }
+                st.session_expires_at = None;
+                st.client.clone()
+            };
+            if let Some(ref c) = client {
+                let _ = c.lock().lock();
+            }
+            let queried = client.as_ref().and_then(query_device);
+            let mut st = state.lock();
+            if let Some((dev_st, entries)) = queried {
+                st.device_status = Some(dev_st);
+                st.entries = entries;
+            } else {
+                st.entries.clear();
+            }
+            st.log("Vault locked and RAM buffers wiped (gatekeeper armed).");
+            IpcResponse::Ok {
+                snapshot: st.snapshot(),
+                message: Some(
+                    "Vault locked. Accessing the mount folder will prompt for your password."
+                        .into(),
+                ),
+            }
+        }
+
+        IpcRequest::ExtendSession => {
+            let mut st = state.lock();
+            if st.device_status.as_ref().map(|s| s.state) == Some(VaultState::Unlocked) {
+                st.start_session_timer();
+                st.log("Session timer extended.");
+                IpcResponse::Ok {
+                    snapshot: st.snapshot(),
+                    message: Some("Session timer extended.".into()),
                 }
             } else {
-                self.entries.clear();
-            }
-        }
-    }
-
-    fn tick(&mut self) {
-        // 1. Check session timeout
-        if let Some(exp) = self.session_expires_at {
-            if Instant::now() >= exp {
-                self.log("Session timeout reached — locking vault (FUSE gatekeeper remains armed).");
-                if let Some(ref m) = self.mounted {
-                    m.mark_locked();
-                }
-                if let Some(ref client) = self.client {
-                    let _ = client.lock().lock();
-                }
-                self.session_expires_at = None;
-                self.refresh_status_and_entries();
-            }
-        }
-
-        // 2. Check if currently connected port was physically unplugged
-        if let Some(ref port) = self.resolved_port.clone() {
-            let ports = list_serial_ports();
-            if !ports.contains(port) {
-                self.log(format!("Device on {} disconnected.", port));
-                self.disconnect_internal(false);
-                // Refresh port cache so next plug-in is recognized as newly added
-                let _ = self.port_cache.scan_diff();
-                return;
-            }
-            // If status wasn't ready right at plug-in, fetch it and trigger unlock prompt once ready
-            if self.device_status.is_none() {
-                self.refresh_status_and_entries();
-            }
-            if !self.prompted_for_current_connection {
-                if self.device_status.as_ref().map(|s| s.state) == Some(VaultState::Locked) {
-                    if self.config.configured_mount_point().is_some() {
-                        let _ = self.ensure_fuse_mounted(false);
-                    }
-                    if self.config.auto_mount_on_connect {
-                        self.prompted_for_current_connection = true;
-                        self.spawn_unlock_prompt();
-                    }
-                }
-            }
-            return;
-        }
-
-        // 3. Auto-discover or connect to manual port
-        match self.config.port_mode.clone() {
-            PortMode::Auto => {
-                if let Some((client, info)) = self.port_cache.discover_esp_vault(false) {
-                    self.attach_client(client, info);
-                }
-            }
-            PortMode::Manual(port) => {
-                let diff = self.port_cache.scan_diff();
-                if diff.all.contains(&port) {
-                    if let Ok((client, info)) = VaultClient::open_fast(&port) {
-                        self.attach_client(client, info);
-                    }
+                IpcResponse::Err {
+                    error: "Vault is not unlocked".into(),
                 }
             }
         }
-    }
 
-    fn handle_request(&mut self, req: IpcRequest) -> IpcResponse {
-        match req {
-            IpcRequest::GetState => {
-                if self.client.is_some() {
-                    self.refresh_status_and_entries();
-                }
-                IpcResponse::Ok {
-                    snapshot: self.snapshot(),
-                    message: None,
-                }
-            }
-
-            IpcRequest::ReloadConfig => {
-                let old_mode = self.config.port_mode.clone();
-                self.config = VaultConfig::load();
-                self.port_cache
-                    .set_cached_vault_port(self.config.cached_port.clone());
-                self.log("Configuration reloaded.");
-                if old_mode != self.config.port_mode {
-                    self.disconnect_internal(true);
-                    self.port_cache.reset_ignored();
-                } else if self.mounted.is_some() {
-                    self.start_session_timer();
-                }
-                IpcResponse::Ok {
-                    snapshot: self.snapshot(),
-                    message: Some("Configuration updated.".into()),
-                }
-            }
-
-            IpcRequest::RescanNow => {
-                self.port_cache.reset_ignored();
-                if self.client.is_none() {
-                    match self.config.port_mode.clone() {
-                        PortMode::Auto => {
-                            if let Some((c, info)) = self.port_cache.discover_esp_vault(true) {
-                                self.attach_client(c, info);
-                            }
-                        }
-                        PortMode::Manual(p) => {
-                            if let Ok((c, info)) = VaultClient::open_fast(&p) {
-                                self.attach_client(c, info);
-                            }
-                        }
-                    }
-                } else {
-                    self.refresh_status_and_entries();
-                }
-                IpcResponse::Ok {
-                    snapshot: self.snapshot(),
-                    message: None,
-                }
-            }
-
-            IpcRequest::ConnectPort { port } => {
-                self.disconnect_internal(true);
-                self.port_cache.reset_ignored();
-                let res = match port {
-                    Some(p) => VaultClient::open_fast(&p).map_err(|e| e.to_string()),
-                    None => self
-                        .port_cache
-                        .discover_esp_vault(true)
-                        .ok_or_else(|| "No ESP-Vault device found on any serial port".to_string()),
-                };
-                match res {
-                    Ok((c, info)) => {
-                        self.attach_client(c, info);
-                        IpcResponse::Ok {
-                            snapshot: self.snapshot(),
-                            message: Some("Connected to ESP-Vault.".into()),
-                        }
-                    }
-                    Err(e) => IpcResponse::Err { error: e },
-                }
-            }
-
-            IpcRequest::Disconnect => {
-                self.disconnect_internal(true);
-                self.log("Disconnected from device.");
-                IpcResponse::Ok {
-                    snapshot: self.snapshot(),
-                    message: Some("Disconnected.".into()),
-                }
-            }
-
-            IpcRequest::InitVault {
-                mut password,
-                auto_mount,
-                mount_point,
-            } => {
-                if let Some(mp) = mount_point {
-                    if !mp.trim().is_empty() {
-                        self.config.set_mount_point(mp);
-                        let _ = self.config.save();
-                    }
-                }
-                let Some(client) = self.client.clone() else {
-                    password.zeroize();
-                    return IpcResponse::Err {
-                        error: "No device connected".into(),
-                    };
-                };
-                let res = client.lock().init_vault(&password);
-                password.zeroize();
-                match res {
-                    Ok(()) => {
-                        self.log("Vault initialized successfully.");
-                        self.refresh_status_and_entries();
-                        self.start_session_timer();
-                        if auto_mount {
-                            if let Err(e) = self.mount_now() {
-                                return IpcResponse::Err { error: e };
-                            }
-                        }
-                        IpcResponse::Ok {
-                            snapshot: self.snapshot(),
-                            message: Some("Vault initialized and unlocked.".into()),
-                        }
-                    }
-                    Err(e) => IpcResponse::Err {
-                        error: e.to_string(),
-                    },
-                }
-            }
-
-            IpcRequest::UnlockAndMount {
-                mut password,
-                mount,
-                mount_point,
-            } => {
-                if let Some(mp) = mount_point {
-                    if !mp.trim().is_empty() {
-                        let changed = self.config.configured_mount_point() != Some(mp.trim());
-                        self.config.set_mount_point(mp);
-                        let _ = self.config.save();
-                        if changed {
-                            self.unmount_if_mounted();
-                        }
-                    }
-                }
-                let Some(client) = self.client.clone() else {
-                    password.zeroize();
-                    return IpcResponse::Err {
-                        error: "No device connected".into(),
-                    };
-                };
-                let res = client.lock().unlock(&password);
-                password.zeroize();
-                match res {
-                    Ok(()) => {
-                        self.log("Vault unlocked.");
-                        self.refresh_status_and_entries();
-                        self.start_session_timer();
-                        if mount {
-                            if let Err(e) = self.mount_now() {
-                                return IpcResponse::Err { error: e };
-                            }
-                        }
-                        let msg = if mount {
-                            format!(
-                                "Unlocked and mounted at {}",
-                                self.config.configured_mount_point().unwrap_or("")
-                            )
-                        } else {
-                            "Vault unlocked.".into()
-                        };
-                        IpcResponse::Ok {
-                            snapshot: self.snapshot(),
-                            message: Some(msg),
-                        }
-                    }
-                    Err(e) => {
-                        self.refresh_status_and_entries();
-                        IpcResponse::Err {
-                            error: e.to_string(),
-                        }
-                    }
-                }
-            }
-
-            IpcRequest::Mount { mount_point } => {
-                if let Some(mp) = mount_point {
-                    if !mp.trim().is_empty() {
-                        let changed = self.config.configured_mount_point() != Some(mp.trim());
-                        self.config.set_mount_point(mp);
-                        let _ = self.config.save();
-                        if changed {
-                            self.unmount_if_mounted();
-                        }
-                    }
-                }
-                match self.mount_now() {
-                    Ok(()) => IpcResponse::Ok {
-                        snapshot: self.snapshot(),
-                        message: Some(format!(
-                            "Mounted at {}",
-                            self.config.configured_mount_point().unwrap_or("")
-                        )),
-                    },
-                    Err(e) => IpcResponse::Err { error: e },
-                }
-            }
-
-            IpcRequest::Unmount => {
-                self.unmount_if_mounted();
-                IpcResponse::Ok {
-                    snapshot: self.snapshot(),
-                    message: Some("Unmounted.".into()),
-                }
-            }
-
-            IpcRequest::Lock => {
-                // Keep FUSE mounted in locked gatekeeper mode (all RAM buffers wiped!)
-                // so any future access to the mountpoint triggers the password dialog.
-                if let Some(ref m) = self.mounted {
-                    m.mark_locked();
-                }
-                if let Some(ref client) = self.client {
-                    let _ = client.lock().lock();
-                }
-                self.session_expires_at = None;
-                self.refresh_status_and_entries();
-                self.log("Vault locked and RAM buffers wiped (gatekeeper armed).");
-                IpcResponse::Ok {
-                    snapshot: self.snapshot(),
-                    message: Some("Vault locked. Accessing the mount folder will prompt for your password.".into()),
-                }
-            }
-
-            IpcRequest::ExtendSession => {
-                if self.device_status.as_ref().map(|s| s.state) == Some(VaultState::Unlocked) {
-                    self.start_session_timer();
-                    self.log("Session timer extended.");
-                    IpcResponse::Ok {
-                        snapshot: self.snapshot(),
-                        message: Some("Session timer extended.".into()),
-                    }
-                } else {
-                    IpcResponse::Err {
-                        error: "Vault is not unlocked".into(),
-                    }
-                }
-            }
-
-            IpcRequest::ChangePassword {
-                mut old_password,
-                mut new_password,
-            } => {
-                let Some(client) = self.client.clone() else {
-                    old_password.zeroize();
-                    new_password.zeroize();
-                    return IpcResponse::Err {
-                        error: "No device connected".into(),
-                    };
-                };
-                let res = client.lock().change_password(&old_password, &new_password);
+        IpcRequest::ChangePassword {
+            mut old_password,
+            mut new_password,
+        } => {
+            let client = { state.lock().client.clone() };
+            let Some(client) = client else {
                 old_password.zeroize();
                 new_password.zeroize();
-                match res {
-                    Ok(()) => {
-                        self.log("Master password changed successfully.");
-                        IpcResponse::Ok {
-                            snapshot: self.snapshot(),
-                            message: Some(
-                                "Master password changed! All SD files remain intact.".into(),
-                            ),
-                        }
-                    }
-                    Err(e) => IpcResponse::Err {
-                        error: e.to_string(),
-                    },
-                }
-            }
-
-            IpcRequest::FormatSd { regen_pepper } => {
-                self.unmount_if_mounted();
-                let Some(client) = self.client.clone() else {
-                    return IpcResponse::Err {
-                        error: "No device connected".into(),
-                    };
+                return IpcResponse::Err {
+                    error: "No device connected".into(),
                 };
-                let res = client.lock().format_sd(regen_pepper);
-                match res {
-                    Ok(()) => {
-                        self.session_expires_at = None;
-                        self.entries.clear();
-                        self.refresh_status_and_entries();
-                        self.log("SD card formatted and vault reset.");
-                        IpcResponse::Ok {
-                            snapshot: self.snapshot(),
-                            message: Some("SD card formatted. Ready for Setup Wizard.".into()),
-                        }
+            };
+            let res = client.lock().change_password(&old_password, &new_password);
+            old_password.zeroize();
+            new_password.zeroize();
+            match res {
+                Ok(()) => {
+                    let mut st = state.lock();
+                    st.log("Master password changed successfully.");
+                    IpcResponse::Ok {
+                        snapshot: st.snapshot(),
+                        message: Some(
+                            "Master password changed! All SD files remain intact.".into(),
+                        ),
                     }
-                    Err(e) => IpcResponse::Err {
-                        error: e.to_string(),
-                    },
                 }
+                Err(e) => IpcResponse::Err {
+                    error: e.to_string(),
+                },
             }
+        }
 
-            IpcRequest::Mkdir { path } => {
-                let Some(client) = self.client.clone() else {
-                    return IpcResponse::Err {
-                        error: "No device connected".into(),
-                    };
+        IpcRequest::FormatSd { regen_pepper } => {
+            let client = {
+                let mut st = state.lock();
+                st.unmount_if_mounted();
+                st.session_expires_at = None;
+                st.entries.clear();
+                st.client.clone()
+            };
+            let Some(client) = client else {
+                return IpcResponse::Err {
+                    error: "No device connected".into(),
                 };
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                let clean = path.trim_matches('/').to_string();
-                let res = client.lock().mkdir(&clean, 0o700, now);
-                match res {
-                    Ok(()) => {
-                        self.refresh_status_and_entries();
-                        self.log(format!("Created directory: {}", clean));
-                        IpcResponse::Ok {
-                            snapshot: self.snapshot(),
-                            message: Some(format!("Directory '{}' created.", clean)),
-                        }
-                    }
-                    Err(e) => IpcResponse::Err {
-                        error: e.to_string(),
-                    },
-                }
+            };
+            let res = client.lock().format_sd(regen_pepper);
+            let queried = query_device(&client);
+            let mut st = state.lock();
+            if let Some((dev_st, entries)) = queried {
+                st.device_status = Some(dev_st);
+                st.entries = entries;
             }
-
-            IpcRequest::Delete { path } => {
-                let Some(client) = self.client.clone() else {
-                    return IpcResponse::Err {
-                        error: "No device connected".into(),
-                    };
-                };
-                let clean = path.trim_matches('/').to_string();
-                let res = client.lock().delete(&clean);
-                match res {
-                    Ok(()) => {
-                        self.refresh_status_and_entries();
-                        self.log(format!("Deleted entry: {}", clean));
-                        IpcResponse::Ok {
-                            snapshot: self.snapshot(),
-                            message: Some(format!("Deleted '{}'.", clean)),
-                        }
+            match res {
+                Ok(()) => {
+                    st.log("SD card formatted and vault reset.");
+                    IpcResponse::Ok {
+                        snapshot: st.snapshot(),
+                        message: Some("SD card formatted. Ready for Setup Wizard.".into()),
                     }
-                    Err(e) => IpcResponse::Err {
-                        error: e.to_string(),
-                    },
                 }
+                Err(e) => IpcResponse::Err {
+                    error: e.to_string(),
+                },
+            }
+        }
+
+        IpcRequest::Mkdir { path } => {
+            let client = { state.lock().client.clone() };
+            let Some(client) = client else {
+                return IpcResponse::Err {
+                    error: "No device connected".into(),
+                };
+            };
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let clean = path.trim_matches('/').to_string();
+            let res = client.lock().mkdir(&clean, 0o700, now);
+            match res {
+                Ok(()) => {
+                    let queried = query_device(&client);
+                    let mut st = state.lock();
+                    if let Some((dev_st, entries)) = queried {
+                        st.device_status = Some(dev_st);
+                        st.entries = entries;
+                    }
+                    st.sync_fs_usage();
+                    st.log(format!("Created directory: {}", clean));
+                    IpcResponse::Ok {
+                        snapshot: st.snapshot(),
+                        message: Some(format!("Directory '{}' created.", clean)),
+                    }
+                }
+                Err(e) => IpcResponse::Err {
+                    error: e.to_string(),
+                },
+            }
+        }
+
+        IpcRequest::Delete { path } => {
+            let client = { state.lock().client.clone() };
+            let Some(client) = client else {
+                return IpcResponse::Err {
+                    error: "No device connected".into(),
+                };
+            };
+            let clean = path.trim_matches('/').to_string();
+            let res = client.lock().delete(&clean);
+            match res {
+                Ok(()) => {
+                    let queried = query_device(&client);
+                    let mut st = state.lock();
+                    if let Some((dev_st, entries)) = queried {
+                        st.device_status = Some(dev_st);
+                        st.entries = entries;
+                    }
+                    st.sync_fs_usage();
+                    st.log(format!("Deleted entry: {}", clean));
+                    IpcResponse::Ok {
+                        snapshot: st.snapshot(),
+                        message: Some(format!("Deleted '{}'.", clean)),
+                    }
+                }
+                Err(e) => IpcResponse::Err {
+                    error: e.to_string(),
+                },
             }
         }
     }
@@ -843,8 +825,8 @@ fn handle_ipc_client(stream: UnixStream, state: Arc<Mutex<DaemonState>>) {
         log::warn!("Rejected IPC connection from unauthorized UID.");
         return;
     }
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     let mut reader = BufReader::new(match stream.try_clone() {
         Ok(s) => s,
         Err(_) => return,
@@ -857,7 +839,7 @@ fn handle_ipc_client(stream: UnixStream, state: Arc<Mutex<DaemonState>>) {
     let parsed = serde_json::from_str::<IpcRequest>(&line);
     line.zeroize();
     let resp = match parsed {
-        Ok(req) => state.lock().handle_request(req),
+        Ok(req) => process_request(&state, req),
         Err(e) => IpcResponse::Err {
             error: format!("Invalid IPC request: {}", e),
         },
@@ -886,21 +868,128 @@ pub fn run_daemon() -> Result<(), String> {
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600));
     }
-    log::info!("ESP-Vault daemon listening on {} (mode 0600, SO_PEERCRED enforced)", sock.display());
+    log::info!(
+        "ESP-Vault daemon listening on {} (mode 0600, SO_PEERCRED enforced)",
+        sock.display()
+    );
 
     let state = Arc::new(Mutex::new(DaemonState::new()));
 
-    // Background polling loop for USB hotplug & session timeout
-    // Scans rapidly (300ms) while disconnected for instant plug-in detection.
+    // Background polling loop: NEVER holds `DaemonState` mutex while probing serial ports!
     let poll_state = Arc::clone(&state);
-    std::thread::spawn(move || loop {
-        let connected = {
-            let mut st = poll_state.lock();
-            st.tick();
-            st.resolved_port.is_some()
-        };
-        let sleep_ms = if connected { 500 } else { 300 };
-        std::thread::sleep(Duration::from_millis(sleep_ms));
+    std::thread::spawn(move || {
+        let mut port_cache = PortCache::new(poll_state.lock().cached_port.clone());
+
+        loop {
+            // Step 1: Fast state check under brief lock (<0.05ms)
+            let (connected_port, expired_client, missing_status_client, port_mode, cached) = {
+                let mut st = poll_state.lock();
+                let expired = if let Some(exp) = st.session_expires_at {
+                    if Instant::now() >= exp {
+                        st.log("Session timeout reached — locking vault (FUSE gatekeeper remains armed).");
+                        if let Some(ref m) = st.mounted {
+                            m.mark_locked();
+                        }
+                        st.session_expires_at = None;
+                        st.client.clone()
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let missing_st = if st.client.is_some() && st.device_status.is_none() {
+                    st.client.clone()
+                } else {
+                    None
+                };
+
+                (
+                    st.resolved_port.clone(),
+                    expired,
+                    missing_st,
+                    st.config.port_mode.clone(),
+                    st.cached_port.clone(),
+                )
+            };
+
+            // Step 2: Handle session timeout lock outside `DaemonState` mutex
+            if let Some(c) = expired_client {
+                let _ = c.lock().lock();
+                if let Some((dev_st, entries)) = query_device(&c) {
+                    let mut st = poll_state.lock();
+                    st.device_status = Some(dev_st);
+                    st.entries = entries;
+                }
+            }
+
+            // Step 3: If connected, check physical unplug or missing initial status
+            if let Some(port) = connected_port {
+                let ports = list_serial_ports();
+                if !ports.contains(&port) {
+                    let mut st = poll_state.lock();
+                    st.log(format!("Device on {} disconnected.", port));
+                    st.disconnect_internal(false);
+                    let _ = port_cache.scan_diff();
+                    std::thread::sleep(Duration::from_millis(250));
+                    continue;
+                }
+
+                if let Some(c) = missing_status_client {
+                    if let Some((dev_st, entries)) = query_device(&c) {
+                        let mut st = poll_state.lock();
+                        st.device_status = Some(dev_st);
+                        st.entries = entries;
+                        st.sync_fs_usage();
+                    }
+                }
+
+                {
+                    let mut st = poll_state.lock();
+                    if !st.prompted_for_current_connection
+                        && st.device_status.as_ref().map(|s| s.state) == Some(VaultState::Locked)
+                    {
+                        if st.config.configured_mount_point().is_some() {
+                            let _ = st.ensure_fuse_mounted(false);
+                        }
+                        if st.config.auto_mount_on_connect {
+                            st.prompted_for_current_connection = true;
+                            if try_spawn_unlock_prompt(Arc::clone(&st.prompt_gate), false) {
+                                st.log("Launching password unlock prompt...");
+                            }
+                        }
+                    }
+                }
+
+                std::thread::sleep(Duration::from_millis(450));
+                continue;
+            }
+
+            // Step 4: Disconnected — discover ESP-Vault completely outside `DaemonState` mutex!
+            port_cache.set_cached_vault_port(cached);
+            let discovered = match port_mode {
+                PortMode::Auto => port_cache.discover_esp_vault(false),
+                PortMode::Manual(p) => {
+                    let diff = port_cache.scan_diff();
+                    if diff.all.contains(&p) {
+                        VaultClient::open_fast(&p).ok()
+                    } else {
+                        None
+                    }
+                }
+            };
+
+            if let Some((client, info)) = discovered {
+                let (client, dev_st, entries) = prepare_client(client);
+                let mut st = poll_state.lock();
+                if st.client.is_none() {
+                    st.attach_discovered(client, info, dev_st, entries);
+                }
+            }
+
+            std::thread::sleep(Duration::from_millis(300));
+        }
     });
 
     for conn in listener.incoming() {

@@ -1,6 +1,4 @@
-use crate::ui_kit::{
-    brand_logo, button, configure_theme, divider, icon_text, theme, BtnStyle, Icon,
-};
+use crate::ui_kit::{brand_logo, button, configure_theme, divider, theme, BtnStyle};
 use eframe::egui::{self, Align, CornerRadius, Layout, Margin, Stroke};
 use esp_vault_core::{send_ipc, DaemonSnapshot, IpcRequest, IpcResponse, VaultConfig, VaultState};
 use std::path::Path;
@@ -12,7 +10,7 @@ enum PromptBg {
     Unlocked,
     Failed(String),
     ShouldClose,
-    PollOk,
+    PollOk(DaemonSnapshot),
     PollErr,
 }
 
@@ -92,7 +90,7 @@ impl UnlockPromptApp {
                 mount_point: Some(mp),
             };
             pw.zeroize();
-            let res = match send_ipc(&req, 20) {
+            let res = match send_ipc(&req, 30) {
                 Ok(IpcResponse::Ok { .. }) => PromptBg::Unlocked,
                 Ok(IpcResponse::Err { error }) => PromptBg::Failed(error),
                 Err(e) => PromptBg::Failed(e.to_string()),
@@ -121,9 +119,10 @@ impl eframe::App for UnlockPromptApp {
                     self.error = Some(err);
                     self.auto_focus_done = false;
                 }
-                PromptBg::PollOk => {
+                PromptBg::PollOk(snap) => {
                     self.watch_in_flight = false;
                     self.consecutive_ipc_errors = 0;
+                    self.snapshot = Some(snap);
                 }
                 PromptBg::PollErr => {
                     self.watch_in_flight = false;
@@ -164,7 +163,7 @@ impl eframe::App for UnlockPromptApp {
                         if gone_or_unlocked {
                             PromptBg::ShouldClose
                         } else {
-                            PromptBg::PollOk
+                            PromptBg::PollOk(snapshot)
                         }
                     }
                     _ => PromptBg::PollErr,
@@ -182,6 +181,9 @@ impl eframe::App for UnlockPromptApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(theme::BG_CANVAS).inner_margin(20.0))
             .show(ctx, |ui| {
+                let panel_w = ui.available_width();
+                ui.set_max_width(panel_w);
+
                 ui.horizontal(|ui| {
                     brand_logo(ui, 38.0);
                     ui.add_space(4.0);
@@ -330,7 +332,14 @@ impl eframe::App for UnlockPromptApp {
                 ui.checkbox(&mut self.show_password, "Show password");
 
                 if let Some(ref err) = self.error {
-                    icon_text(ui, Icon::Alert, theme::DANGER_FG, err);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(err)
+                                .size(12.5)
+                                .color(theme::DANGER_FG),
+                        )
+                        .wrap(),
+                    );
                 }
 
                 divider(ui);

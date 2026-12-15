@@ -1,5 +1,6 @@
 #pragma once
 #include <Arduino.h>
+#include "ws2812.h"
 
 // ESP32-CAM AI-Thinker built-in red status LED is on GPIO 33 (active LOW).
 // Note: GPIO 4 is the high-power white flash LED; we keep it OFF by using 1-bit SDMMC mode.
@@ -13,6 +14,7 @@ public:
         off();
         pinMode(PIN_FLASH_LED, OUTPUT);
         digitalWrite(PIN_FLASH_LED, LOW);
+        Ws2812Strip::init();
     }
 
     static inline void on() {
@@ -49,6 +51,7 @@ public:
     }
 
     static void tick() {
+        Ws2812Strip::tick();
         LedState& s = state();
         if (s.remaining_edges == 0) return;
         uint32_t now = millis();
@@ -86,10 +89,11 @@ private:
     }
 };
 
-// Non-blocking RAII guard: triggers the built-in LED without blocking SD transfers.
+// Non-blocking RAII guard: triggers the built-in LED & WS2812B shimmer without blocking SD transfers.
 class SdActivityLed {
 public:
     explicit SdActivityLed(uint16_t pulse_ms = 25) {
         StatusLed::pulse_async(pulse_ms);
+        Ws2812Strip::pulse_activity();
     }
 };

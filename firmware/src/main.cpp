@@ -9,10 +9,23 @@ static VaultStorage vault;
 static proto::Frame rx_frame;
 static uint8_t tx_buf[proto::MAX_PAYLOAD];
 
-static const char* FW_VERSION = "1.1.0";
+static const char* FW_VERSION = "1.2.0";
 static const char* BOARD_NAME = "ESP32-CAM-AI-Thinker";
 
+static constexpr uint32_t HOST_LINK_TIMEOUT_MS = 10000;
+static bool host_connected = false;
+static uint32_t last_host_frame_ms = 0;
+
 static void handle_frame(const proto::Frame& f) {
+    last_host_frame_ms = millis();
+    if (!host_connected) {
+        host_connected = true;
+        Ws2812Strip::set_host_state(HostLinkState::Connected);
+    }
+    if (f.cmd != proto::CMD_PING && f.cmd != proto::CMD_GET_STATUS) {
+        Ws2812Strip::pulse_activity();
+    }
+
     uint16_t tx_used = 0;
 
     switch (f.cmd) {
@@ -289,6 +302,10 @@ void setup() {
 
 void loop() {
     StatusLed::tick();
+    if (host_connected && (millis() - last_host_frame_ms > HOST_LINK_TIMEOUT_MS)) {
+        host_connected = false;
+        Ws2812Strip::set_host_state(HostLinkState::Disconnected);
+    }
     if (proto::read_frame(rx_frame, 350)) {
         handle_frame(rx_frame);
     } else {

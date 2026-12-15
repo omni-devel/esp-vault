@@ -108,6 +108,7 @@ bool VaultStorage::init_sd() {
     if (!mounted || SD_MMC.cardType() == CARD_NONE) {
         sd_mounted_ = false;
         state_ = proto::STATE_NO_SD;
+        Ws2812Strip::set_vault_state(VaultLedState::NoSd);
         return false;
     }
 
@@ -117,8 +118,10 @@ bool VaultStorage::init_sd() {
     crypto::VaultHeader hdr;
     if (SD_MMC.exists(PATH_HEADER) && read_vault_header(hdr)) {
         state_ = proto::STATE_LOCKED;
+        Ws2812Strip::set_vault_state(VaultLedState::Locked);
     } else {
         state_ = proto::STATE_UNINITIALIZED;
+        Ws2812Strip::set_vault_state(VaultLedState::Uninitialized);
     }
     return true;
 }
@@ -359,6 +362,7 @@ proto::Status VaultStorage::init_vault(const uint8_t* pw, size_t pw_len) {
     }
 
     crypto::random_bytes(dek_, sizeof(dek_));
+    Ws2812Strip::set_vault_state(VaultLedState::Unlocking);
 
     crypto::VaultHeader hdr{};
     bool ok = crypto::create_vault_header(pw, pw_len, pepper, dek_, hdr);
@@ -366,6 +370,7 @@ proto::Status VaultStorage::init_vault(const uint8_t* pw, size_t pw_len) {
     if (!ok || !gcm_.set_key(dek_)) {
         gcm_.clear();
         crypto::zeroize(dek_, sizeof(dek_));
+        Ws2812Strip::set_vault_state(VaultLedState::Uninitialized);
         return proto::STATUS_ERR_CRYPTO;
     }
 
@@ -378,6 +383,7 @@ proto::Status VaultStorage::init_vault(const uint8_t* pw, size_t pw_len) {
     if (!write_vault_header(hdr)) {
         gcm_.clear();
         crypto::zeroize(dek_, sizeof(dek_));
+        Ws2812Strip::set_vault_state(VaultLedState::Uninitialized);
         return proto::STATUS_ERR_IO;
     }
 
@@ -386,6 +392,7 @@ proto::Status VaultStorage::init_vault(const uint8_t* pw, size_t pw_len) {
     if (!save_index()) {
         gcm_.clear();
         crypto::zeroize(dek_, sizeof(dek_));
+        Ws2812Strip::set_vault_state(VaultLedState::Uninitialized);
         return proto::STATUS_ERR_IO;
     }
 
@@ -394,6 +401,7 @@ proto::Status VaultStorage::init_vault(const uint8_t* pw, size_t pw_len) {
         crypto::save_failed_attempts(0);
     }
     state_ = proto::STATE_UNLOCKED;
+    Ws2812Strip::set_vault_state(VaultLedState::Unlocked);
     StatusLed::blink(2, 55, 55);
     return proto::STATUS_OK;
 }
@@ -420,6 +428,7 @@ proto::Status VaultStorage::unlock(const uint8_t* pw, size_t pw_len) {
     }
 
     uint8_t candidate_dek[crypto::KEY_LEN];
+    Ws2812Strip::set_vault_state(VaultLedState::Unlocking);
     bool ok = crypto::unwrap_dek(hdr, pw, pw_len, pepper, candidate_dek);
     crypto::zeroize(pepper, sizeof(pepper));
 
@@ -427,6 +436,7 @@ proto::Status VaultStorage::unlock(const uint8_t* pw, size_t pw_len) {
         crypto::zeroize(candidate_dek, sizeof(candidate_dek));
         failed_attempts_++;
         crypto::save_failed_attempts(failed_attempts_);
+        Ws2812Strip::set_vault_state(VaultLedState::AuthError);
         // Capped persistent anti-bruteforce penalty (max 2.5s so UART never hits host timeout)
         uint32_t backoff = min<uint32_t>(failed_attempts_ * 400, 2500);
         backoff_sleep(backoff);
@@ -439,6 +449,7 @@ proto::Status VaultStorage::unlock(const uint8_t* pw, size_t pw_len) {
     if (!gcm_.set_key(dek_) || !load_index()) {
         gcm_.clear();
         crypto::zeroize(dek_, sizeof(dek_));
+        Ws2812Strip::set_vault_state(VaultLedState::Locked);
         return proto::STATUS_ERR_CRYPTO;
     }
 
@@ -448,6 +459,7 @@ proto::Status VaultStorage::unlock(const uint8_t* pw, size_t pw_len) {
         crypto::save_failed_attempts(0);
     }
     state_ = proto::STATE_UNLOCKED;
+    Ws2812Strip::set_vault_state(VaultLedState::Unlocked);
     StatusLed::blink(2, 45, 45);
     return proto::STATUS_OK;
 }
@@ -463,6 +475,7 @@ proto::Status VaultStorage::lock() {
     next_id_ = 1;
     if (sd_mounted_ && state_ == proto::STATE_UNLOCKED) {
         state_ = proto::STATE_LOCKED;
+        Ws2812Strip::set_vault_state(VaultLedState::Locked);
     }
     StatusLed::blink(1, 80, 0);
     return proto::STATUS_OK;
@@ -605,6 +618,9 @@ proto::Status VaultStorage::format_sd(bool regen_pepper) {
     }
 
     state_ = sd_mounted_ ? proto::STATE_UNINITIALIZED : proto::STATE_NO_SD;
+    Ws2812Strip::set_vault_state(
+        sd_mounted_ ? VaultLedState::Uninitialized : VaultLedState::NoSd
+    );
     StatusLed::blink(3, 60, 50);
     return sd_mounted_ ? proto::STATUS_OK : proto::STATUS_ERR_IO;
 }

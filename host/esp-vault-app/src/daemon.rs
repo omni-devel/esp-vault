@@ -883,10 +883,11 @@ pub fn run_daemon() -> Result<(), String> {
     let poll_state = Arc::clone(&state);
     std::thread::spawn(move || {
         let mut port_cache = PortCache::new(poll_state.lock().cached_port.clone());
+        let mut last_heartbeat = Instant::now();
 
         loop {
             // Step 1: Fast state check under brief lock (<0.05ms)
-            let (connected_port, expired_client, missing_status_client, port_mode, cached) = {
+            let (connected_port, connected_client, expired_client, missing_status_client, port_mode, cached) = {
                 let mut st = poll_state.lock();
                 let expired = if let Some(exp) = st.session_expires_at {
                     if Instant::now() >= exp {
@@ -911,6 +912,7 @@ pub fn run_daemon() -> Result<(), String> {
 
                 (
                     st.resolved_port.clone(),
+                    st.client.clone(),
                     expired,
                     missing_st,
                     st.config.port_mode.clone(),
@@ -962,6 +964,17 @@ pub fn run_daemon() -> Result<(), String> {
                             if try_spawn_unlock_prompt(Arc::clone(&st.prompt_gate), false) {
                                 st.log("Launching password unlock prompt...");
                             }
+                        }
+                    }
+                }
+
+                // Lightweight non-blocking heartbeat every 4s so ESP32 WS2812B LED 0
+                // accurately reflects an active PC daemon connection without contending with FUSE.
+                if last_heartbeat.elapsed() >= Duration::from_secs(4) {
+                    last_heartbeat = Instant::now();
+                    if let Some(ref c) = connected_client {
+                        if let Some(mut guard) = c.try_lock() {
+                            let _ = guard.ping();
                         }
                     }
                 }

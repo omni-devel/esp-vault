@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <!-- macOS Dark Monochrome Graphite Squircle Gradient -->
+    <linearGradient id="macBg" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#2E2E32"/>
+      <stop offset="55%" stop-color="#1C1C1F"/>
+      <stop offset="100%" stop-color="#121214"/>
+    </linearGradient>
+    <!-- Subtle Specular Top Rim -->
+    <linearGradient id="rimGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.22"/>
+      <stop offset="40%" stop-color="#FFFFFF" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.35"/>
+    </linearGradient>
+    <!-- Brushed Silver Accent for ESP32 Shield -->
+    <linearGradient id="silverGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#F4F4F6"/>
+      <stop offset="100%" stop-color="#C8C8CE"/>
+    </linearGradient>
+    <linearGradient id="pcbGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#3A3A40"/>
+      <stop offset="100%" stop-color="#26262B"/>
+    </linearGradient>
+  </defs>
+
+  <!-- macOS Squircle Base -->
+  <rect x="14" y="14" width="228" height="228" rx="54" fill="url(#macBg)"/>
+  <rect x="15.5" y="15.5" width="225" height="225" rx="52.5" fill="none" stroke="url(#rimGrad)" stroke-width="3"/>
+
+  <!-- ESP32 Module PCB Body -->
+  <rect x="78" y="42" width="100" height="114" rx="12" fill="url(#pcbGrad)" stroke="#E4E4E7" stroke-width="3.5"/>
+
+  <!-- Iconic ESP32 Top Meander PCB Antenna -->
+  <path d="M 98 62 L 98 52 L 108 52 L 108 62 L 118 62 L 118 52 L 128 52 L 128 62 L 138 62 L 138 52 L 148 52 L 148 62 L 158 62"
+        fill="none" stroke="#A1A1AA" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <!-- Side Header Pin Pads (Left & Right) -->
+  <g fill="#D4D4D8">
+    <circle cx="88" cy="80" r="2.6"/>
+    <circle cx="88" cy="94" r="2.6"/>
+    <circle cx="88" cy="108" r="2.6"/>
+    <circle cx="88" cy="122" r="2.6"/>
+    <circle cx="88" cy="136" r="2.6"/>
+
+    <circle cx="168" cy="80" r="2.6"/>
+    <circle cx="168" cy="94" r="2.6"/>
+    <circle cx="168" cy="108" r="2.6"/>
+    <circle cx="168" cy="122" r="2.6"/>
+    <circle cx="168" cy="136" r="2.6"/>
+  </g>
+
+  <!-- ESP32 RF Metal Shield Can -->
+  <rect x="98" y="74" width="60" height="64" rx="8" fill="url(#silverGrad)"/>
+
+  <!-- Minimalist Keyhole Cutout on RF Shield -->
+  <circle cx="128" cy="101" r="7.5" fill="#1C1C1F"/>
+  <path d="M 124.5 105 L 131.5 105 L 133 121 L 123 121 Z" fill="#1C1C1F"/>
+
+  <!-- Bottom USB Connector Port -->
+  <rect x="114" y="150" width="28" height="12" rx="3" fill="#E4E4E7"/>
+
+  <!-- Branching Monochrome USB Wires (USB Trident Motif) -->
+  <g fill="none" stroke="#E4E4E7" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round">
+    <!-- Center main wire -->
+    <line x1="128" y1="162" x2="128" y2="208"/>
+    <!-- Left branching wire -->
+    <path d="M 128 176 C 128 188, 96 184, 88 200"/>
+    <!-- Right branching wire -->
+    <path d="M 128 176 C 128 188, 160 184, 168 200"/>
+  </g>
+
+  <!-- USB Wire Terminals -->
+  <!-- Center USB Arrowhead -->
+  <polygon points="128,218 120,205 136,205" fill="#F4F4F6"/>
+  <!-- Left USB Circle Node -->
+  <circle cx="86" cy="203" r="6" fill="#F4F4F6"/>
+  <!-- Right USB Square Node -->
+  <rect x="163" y="197" width="11" height="11" rx="2.5" fill="#F4F4F6"/>
+</svg>

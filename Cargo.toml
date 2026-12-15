@@ -1,0 +1,14 @@
+[workspace]
+resolver = "2"
+members = [
+    "host/esp-vault-core",
+    "host/esp-vault-fuse",
+    "host/esp-vault-app",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+authors = ["esp-vault contributors"]
+repository = "https://github.com/omni-devel/esp-vault"

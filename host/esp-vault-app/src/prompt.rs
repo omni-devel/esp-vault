@@ -1,0 +1,237 @@
+use crate::ui_kit::{
+    brand_logo, button, configure_theme, divider, icon_text, theme, BtnStyle, Icon,
+};
+use eframe::egui::{self, Align, CornerRadius, Layout, Margin, Stroke};
+use esp_vault_core::{send_ipc, DaemonSnapshot, IpcRequest, IpcResponse, VaultConfig};
+use std::sync::mpsc::{self, Receiver, Sender};
+use zeroize::Zeroize;
+
+enum PromptBg {
+    Unlocked,
+    Failed(String),
+}
+
+struct UnlockPromptApp {
+    snapshot: Option<DaemonSnapshot>,
+    config: VaultConfig,
+    password: String,
+    show_password: bool,
+    auto_focus_done: bool,
+    busy: bool,
+    error: Option<String>,
+    tx: Sender<PromptBg>,
+    rx: Receiver<PromptBg>,
+}
+
+impl UnlockPromptApp {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        configure_theme(&cc.egui_ctx);
+
+        let snapshot = match send_ipc(&IpcRequest::GetState, 3) {
+            Ok(IpcResponse::Ok { snapshot, .. }) => Some(snapshot),
+            _ => None,
+        };
+        let config = VaultConfig::load();
+        let (tx, rx) = mpsc::channel();
+        Self {
+            snapshot,
+            config,
+            password: String::new(),
+            show_password: false,
+            auto_focus_done: false,
+            busy: false,
+            error: None,
+            tx,
+            rx,
+        }
+    }
+
+    fn submit(&mut self, ctx: &egui::Context) {
+        if self.password.is_empty() || self.busy {
+            return;
+        }
+        self.error = None;
+        self.busy = true;
+        let mut pw = std::mem::take(&mut self.password);
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+
+        std::thread::spawn(move || {
+            let req = IpcRequest::UnlockAndMount {
+                password: pw.clone(),
+                mount: true,
+            };
+            pw.zeroize();
+            let res = match send_ipc(&req, 20) {
+                Ok(IpcResponse::Ok { .. }) => PromptBg::Unlocked,
+                Ok(IpcResponse::Err { error }) => PromptBg::Failed(error),
+                Err(e) => PromptBg::Failed(e.to_string()),
+            };
+            let _ = tx.send(res);
+            ctx.request_repaint();
+        });
+    }
+}
+
+impl eframe::App for UnlockPromptApp {
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.password.zeroize();
+    }
+
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        while let Ok(msg) = self.rx.try_recv() {
+            self.busy = false;
+            match msg {
+                PromptBg::Unlocked => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                PromptBg::Failed(err) => {
+                    self.error = Some(err);
+                    self.auto_focus_done = false;
+                }
+            }
+        }
+
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(theme::BG_CANVAS).inner_margin(20.0))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    brand_logo(ui, 38.0);
+                    ui.add_space(4.0);
+                    ui.vertical(|ui| {
+                        ui.label(
+                            egui::RichText::new("Unlock ESP-Vault")
+                                .size(17.5)
+                                .strong()
+                                .color(theme::TEXT_PRIMARY),
+                        );
+                        let subtitle = if let Some(ref snap) = self.snapshot {
+                            let port = snap.resolved_port.as_deref().unwrap_or("Unknown port");
+                            let board = snap
+                                .device_info
+                                .as_ref()
+                                .map(|i| i.board_name.as_str())
+                                .unwrap_or("ESP32-CAM");
+                            format!("{}  •  {}", board, port)
+                        } else {
+                            "Hardware encrypted storage module".into()
+                        };
+                        ui.label(
+                            egui::RichText::new(subtitle)
+                                .size(12.0)
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                    });
+                });
+
+                ui.add_space(10.0);
+
+                egui::Frame::new()
+                    .fill(theme::BG_CARD)
+                    .stroke(Stroke::new(1.0_f32, theme::BORDER))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        egui::Grid::new("prompt_info_grid")
+                            .num_columns(2)
+                            .spacing([14.0, 4.0])
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new("Mount Point")
+                                        .size(12.0)
+                                        .color(theme::TEXT_SECONDARY),
+                                );
+                                ui.monospace(&self.config.mount_point);
+                                ui.end_row();
+
+                                ui.label(
+                                    egui::RichText::new("Session")
+                                        .size(12.0)
+                                        .color(theme::TEXT_SECONDARY),
+                                );
+                                let dur = if self.config.session_timeout_minutes == 0 {
+                                    "Unlimited".to_string()
+                                } else {
+                                    format!("{} minutes", self.config.session_timeout_minutes)
+                                };
+                                ui.label(
+                                    egui::RichText::new(dur)
+                                        .size(12.5)
+                                        .strong()
+                                        .color(theme::ACCENT_SOFT_FG),
+                                );
+                                ui.end_row();
+                            });
+                    });
+
+                ui.add_space(10.0);
+                ui.label(
+                    egui::RichText::new("Master password")
+                        .size(12.5)
+                        .color(theme::TEXT_SECONDARY),
+                );
+                let resp = ui.add(
+                    egui::TextEdit::singleline(&mut self.password)
+                        .password(!self.show_password)
+                        .desired_width(ui.available_width())
+                        .hint_text("Enter master password..."),
+                );
+                if !self.auto_focus_done {
+                    resp.request_focus();
+                    self.auto_focus_done = true;
+                }
+                if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    self.submit(ctx);
+                }
+
+                ui.checkbox(&mut self.show_password, "Show password");
+
+                if let Some(ref err) = self.error {
+                    icon_text(ui, Icon::Alert, theme::DANGER_FG, err);
+                }
+
+                divider(ui);
+                ui.horizontal(|ui| {
+                    if button(ui, !self.busy, BtnStyle::Secondary, "Cancel").clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    if self.busy {
+                        ui.spinner();
+                        ui.label(
+                            egui::RichText::new("Verifying...")
+                                .size(12.5)
+                                .color(theme::ACCENT_SOFT_FG),
+                        );
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if button(ui, !self.busy, BtnStyle::Primary, "Unlock & Mount").clicked() {
+                            self.submit(ctx);
+                        }
+                    });
+                });
+            });
+    }
+}
+
+pub fn run_unlock_prompt() -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_app_id("esp-vault")
+            .with_icon(crate::ui_kit::build_window_icon())
+            .with_inner_size([440.0, 330.0])
+            .with_resizable(false)
+            .with_always_on_top()
+            .with_title("Unlock ESP-Vault"),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "Unlock ESP-Vault",
+        options,
+        Box::new(|cc| Ok(Box::new(UnlockPromptApp::new(cc)))),
+    )
+}

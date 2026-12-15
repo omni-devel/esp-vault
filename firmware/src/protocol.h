@@ -1,0 +1,104 @@
+#pragma once
+#include <Arduino.h>
+#include <stdint.h>
+#include <stddef.h>
+
+namespace proto {
+
+constexpr uint8_t SYNC_0 = 0xAA;
+constexpr uint8_t SYNC_1 = 0x55;
+constexpr uint8_t PROTOCOL_VERSION = 1;
+constexpr uint16_t MAX_PAYLOAD = 8400;
+constexpr uint16_t CHUNK_SIZE = 8192;
+
+enum Cmd : uint8_t {
+    CMD_PING            = 0x01,
+    CMD_GET_STATUS      = 0x02,
+
+    CMD_INIT_VAULT      = 0x10,
+    CMD_UNLOCK          = 0x11,
+    CMD_LOCK            = 0x12,
+    CMD_CHANGE_PASSWORD = 0x13,
+    CMD_FORMAT_SD       = 0x14,
+
+    CMD_LIST_INDEX      = 0x20,
+    CMD_READ_CHUNK      = 0x21,
+    CMD_WRITE_BEGIN     = 0x22,
+    CMD_WRITE_CHUNK     = 0x23,
+    CMD_WRITE_END       = 0x24,
+    CMD_MKDIR           = 0x25,
+    CMD_DELETE          = 0x26,
+    CMD_RENAME          = 0x27,
+    CMD_SETATTR         = 0x28,
+};
+
+enum Status : uint8_t {
+    STATUS_OK                  = 0x00,
+    STATUS_ERR_UNKNOWN_CMD     = 0x01,
+    STATUS_ERR_INVALID_ARGS    = 0x02,
+    STATUS_ERR_NO_SD           = 0x03,
+    STATUS_ERR_NOT_INITIALIZED = 0x04,
+    STATUS_ERR_ALREADY_INIT    = 0x05,
+    STATUS_ERR_LOCKED          = 0x06,
+    STATUS_ERR_AUTH_FAILED     = 0x07,
+    STATUS_ERR_IO              = 0x08,
+    STATUS_ERR_NOT_FOUND       = 0x09,
+    STATUS_ERR_ALREADY_EXISTS  = 0x0A,
+    STATUS_ERR_NOT_EMPTY       = 0x0B,
+    STATUS_ERR_CRYPTO          = 0x0C,
+    STATUS_ERR_CRC             = 0x0D,
+};
+
+enum VaultState : uint8_t {
+    STATE_NO_SD         = 0,
+    STATE_UNINITIALIZED = 1,
+    STATE_LOCKED        = 2,
+    STATE_UNLOCKED      = 3,
+};
+
+struct Frame {
+    uint8_t cmd;
+    uint8_t seq;
+    uint16_t len;
+    uint8_t payload[MAX_PAYLOAD];
+};
+
+uint32_t crc32_calc(const uint8_t* data, size_t len);
+uint32_t crc32_frame(uint8_t code, uint8_t seq, uint16_t len, const uint8_t* payload);
+
+// Reads a complete valid frame from Serial. Returns true if a frame was received.
+bool read_frame(Frame& out, uint32_t timeout_ms = 2000);
+
+// Sends a response frame over Serial.
+void send_response(uint8_t status, uint8_t seq, const uint8_t* payload = nullptr, uint16_t len = 0);
+
+// Little-endian helpers
+inline uint16_t read_u16_le(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);
+}
+inline uint32_t read_u32_le(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0])
+         | (static_cast<uint32_t>(p[1]) << 8)
+         | (static_cast<uint32_t>(p[2]) << 16)
+         | (static_cast<uint32_t>(p[3]) << 24);
+}
+inline uint64_t read_u64_le(const uint8_t* p) {
+    return static_cast<uint64_t>(read_u32_le(p))
+         | (static_cast<uint64_t>(read_u32_le(p + 4)) << 32);
+}
+inline void write_u16_le(uint8_t* p, uint16_t v) {
+    p[0] = v & 0xFF;
+    p[1] = (v >> 8) & 0xFF;
+}
+inline void write_u32_le(uint8_t* p, uint32_t v) {
+    p[0] = v & 0xFF;
+    p[1] = (v >> 8) & 0xFF;
+    p[2] = (v >> 16) & 0xFF;
+    p[3] = (v >> 24) & 0xFF;
+}
+inline void write_u64_le(uint8_t* p, uint64_t v) {
+    write_u32_le(p, static_cast<uint32_t>(v & 0xFFFFFFFFULL));
+    write_u32_le(p + 4, static_cast<uint32_t>((v >> 32) & 0xFFFFFFFFULL));
+}
+
+} // namespace proto

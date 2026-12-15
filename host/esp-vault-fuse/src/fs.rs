@@ -1,0 +1,817 @@
+use esp_vault_core::{VaultClient, VaultEntry, VaultError};
+use fuser::{
+    FileAttr, FileType, Filesystem, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty,
+    ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow, FUSE_ROOT_ID,
+};
+use libc::{EACCES, EEXIST, EINVAL, EIO, ENOENT, ENOTDIR, ENOTEMPTY};
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::ffi::OsStr;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use zeroize::Zeroize;
+
+const TTL: Duration = Duration::from_secs(1);
+
+struct Node {
+    ino: u64,
+    parent: u64,
+    name: String,
+    rel_path: String, // e.g. "id_ed25519" or "work/id_rsa", "" for root
+    device_id: u32,
+    is_dir: bool,
+    mode: u32,
+    size: u32,
+    mtime: u64,
+    data: Option<Vec<u8>>, // decrypted cache in RAM (zeroized on Drop)
+    dirty: bool,
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        if let Some(ref mut d) = self.data {
+            d.zeroize();
+        }
+    }
+}
+
+pub struct EspVaultFs {
+    client: Arc<Mutex<VaultClient>>,
+    uid: u32,
+    gid: u32,
+    next_ino: u64,
+    nodes: HashMap<u64, Node>,
+    path_to_ino: HashMap<String, u64>,
+}
+
+impl EspVaultFs {
+    pub fn new(client: Arc<Mutex<VaultClient>>) -> Result<Self, VaultError> {
+        let uid = unsafe { libc::geteuid() };
+        let gid = unsafe { libc::getegid() };
+        let entries = {
+            let mut c = client.lock();
+            c.list_index()?
+        };
+
+        let mut fs = Self {
+            client,
+            uid,
+            gid,
+            next_ino: 2,
+            nodes: HashMap::new(),
+            path_to_ino: HashMap::new(),
+        };
+
+        let now = now_unix();
+        fs.nodes.insert(
+            FUSE_ROOT_ID,
+            Node {
+                ino: FUSE_ROOT_ID,
+                parent: FUSE_ROOT_ID,
+                name: String::new(),
+                rel_path: String::new(),
+                device_id: 0,
+                is_dir: true,
+                mode: 0o700,
+                size: 0,
+                mtime: now,
+                data: None,
+                dirty: false,
+            },
+        );
+        fs.path_to_ino.insert(String::new(), FUSE_ROOT_ID);
+
+        // Sort so parent directories are inserted before children
+        let mut sorted = entries;
+        sorted.sort_by_key(|e| e.path.matches('/').count());
+        for e in sorted {
+            fs.insert_entry(e);
+        }
+
+        Ok(fs)
+    }
+
+    fn insert_entry(&mut self, e: VaultEntry) {
+        let rel = e.path.trim_matches('/').to_string();
+        if rel.is_empty() {
+            return;
+        }
+        let (parent_path, name) = split_parent_name(&rel);
+        let parent_ino = self.ensure_parent_dirs(&parent_path);
+
+        let ino = self.next_ino;
+        self.next_ino += 1;
+
+        self.path_to_ino.insert(rel.clone(), ino);
+        self.nodes.insert(
+            ino,
+            Node {
+                ino,
+                parent: parent_ino,
+                name,
+                rel_path: rel,
+                device_id: e.id,
+                is_dir: e.is_dir,
+                mode: if e.mode == 0 {
+                    if e.is_dir {
+                        0o700
+                    } else {
+                        0o600
+                    }
+                } else {
+                    e.mode & 0o7777
+                },
+                size: e.size,
+                mtime: e.mtime,
+                data: None,
+                dirty: false,
+            },
+        );
+    }
+
+    fn ensure_parent_dirs(&mut self, dir_path: &str) -> u64 {
+        if dir_path.is_empty() {
+            return FUSE_ROOT_ID;
+        }
+        if let Some(&ino) = self.path_to_ino.get(dir_path) {
+            return ino;
+        }
+        let (grandparent, name) = split_parent_name(dir_path);
+        let parent_ino = self.ensure_parent_dirs(&grandparent);
+        let ino = self.next_ino;
+        self.next_ino += 1;
+        let rel = dir_path.to_string();
+        self.path_to_ino.insert(rel.clone(), ino);
+        self.nodes.insert(
+            ino,
+            Node {
+                ino,
+                parent: parent_ino,
+                name,
+                rel_path: rel,
+                device_id: 0,
+                is_dir: true,
+                mode: 0o700,
+                size: 0,
+                mtime: now_unix(),
+                data: None,
+                dirty: false,
+            },
+        );
+        ino
+    }
+
+    fn node_attr(&self, n: &Node) -> FileAttr {
+        let ts = UNIX_EPOCH + Duration::from_secs(n.mtime);
+        let kind = if n.is_dir {
+            FileType::Directory
+        } else {
+            FileType::RegularFile
+        };
+        let size = n.data.as_ref().map(|d| d.len() as u64).unwrap_or(n.size as u64);
+        FileAttr {
+            ino: n.ino,
+            size,
+            blocks: (size + 511) / 512,
+            atime: ts,
+            mtime: ts,
+            ctime: ts,
+            crtime: ts,
+            kind,
+            perm: (n.mode & 0o7777) as u16,
+            nlink: if n.is_dir { 2 } else { 1 },
+            uid: self.uid,
+            gid: self.gid,
+            rdev: 0,
+            blksize: 4096,
+            flags: 0,
+        }
+    }
+
+    fn ensure_loaded(&mut self, ino: u64) -> Result<(), i32> {
+        let (is_dir, already_loaded, dev_id) = {
+            let n = self.nodes.get(&ino).ok_or(ENOENT)?;
+            (n.is_dir, n.data.is_some(), n.device_id)
+        };
+        if is_dir {
+            return Err(EINVAL);
+        }
+        if already_loaded {
+            return Ok(());
+        }
+        if dev_id == 0 {
+            if let Some(n) = self.nodes.get_mut(&ino) {
+                n.data = Some(Vec::new());
+            }
+            return Ok(());
+        }
+        let bytes = {
+            let mut c = self.client.lock();
+            c.read_file(dev_id).map_err(err_to_errno)?
+        };
+        if let Some(n) = self.nodes.get_mut(&ino) {
+            n.size = bytes.len() as u32;
+            n.data = Some(bytes);
+        }
+        Ok(())
+    }
+
+    fn flush_node(&mut self, ino: u64) -> Result<(), i32> {
+        let (dirty, rel_path, mode, mtime, payload) = {
+            let n = self.nodes.get(&ino).ok_or(ENOENT)?;
+            if !n.dirty || n.is_dir {
+                return Ok(());
+            }
+            let buf = n.data.clone().unwrap_or_default();
+            (n.dirty, n.rel_path.clone(), n.mode, n.mtime, buf)
+        };
+        if !dirty {
+            return Ok(());
+        }
+        let dev_id = {
+            let mut c = self.client.lock();
+            c.write_file(&rel_path, mode, mtime, &payload)
+                .map_err(err_to_errno)?
+        };
+        if let Some(n) = self.nodes.get_mut(&ino) {
+            n.device_id = dev_id;
+            n.size = payload.len() as u32;
+            n.dirty = false;
+        }
+        Ok(())
+    }
+
+    fn find_child(&self, parent: u64, name: &str) -> Option<u64> {
+        let parent_node = self.nodes.get(&parent)?;
+        let child_path = join_rel(&parent_node.rel_path, name);
+        self.path_to_ino.get(&child_path).copied()
+    }
+}
+
+impl Filesystem for EspVaultFs {
+    fn lookup(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
+        let Some(name_str) = name.to_str() else {
+            reply.error(ENOENT);
+            return;
+        };
+        if let Some(ino) = self.find_child(parent, name_str) {
+            if let Some(n) = self.nodes.get(&ino) {
+                reply.entry(&TTL, &self.node_attr(n), 0);
+                return;
+            }
+        }
+        reply.error(ENOENT);
+    }
+
+    fn getattr(&mut self, _req: &Request<'_>, ino: u64, _fh: Option<u64>, reply: ReplyAttr) {
+        if let Some(n) = self.nodes.get(&ino) {
+            reply.attr(&TTL, &self.node_attr(n));
+        } else {
+            reply.error(ENOENT);
+        }
+    }
+
+    fn setattr(
+        &mut self,
+        _req: &Request<'_>,
+        ino: u64,
+        mode: Option<u32>,
+        _uid: Option<u32>,
+        _gid: Option<u32>,
+        size: Option<u64>,
+        _atime: Option<TimeOrNow>,
+        mtime: Option<TimeOrNow>,
+        _ctime: Option<SystemTime>,
+        fh: Option<u64>,
+        _crtime: Option<SystemTime>,
+        _chgtime: Option<SystemTime>,
+        _bkuptime: Option<SystemTime>,
+        _flags: Option<u32>,
+        reply: ReplyAttr,
+    ) {
+        if ino == FUSE_ROOT_ID {
+            if let Some(n) = self.nodes.get(&ino) {
+                reply.attr(&TTL, &self.node_attr(n));
+            }
+            return;
+        }
+
+        if size.is_some() {
+            if let Err(e) = self.ensure_loaded(ino) {
+                reply.error(e);
+                return;
+            }
+        }
+
+        let mut meta_changed = false;
+        let mut need_flush = false;
+        let (rel_path, new_mode, new_mtime) = {
+            let Some(n) = self.nodes.get_mut(&ino) else {
+                reply.error(ENOENT);
+                return;
+            };
+            if let Some(m) = mode {
+                n.mode = m & 0o7777;
+                meta_changed = true;
+            }
+            if let Some(mt) = mtime {
+                n.mtime = match mt {
+                    TimeOrNow::SpecificTime(t) => t
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or_else(|_| now_unix()),
+                    TimeOrNow::Now => now_unix(),
+                };
+                meta_changed = true;
+            }
+            if let Some(new_sz) = size {
+                if !n.is_dir {
+                    let data = n.data.get_or_insert_with(Vec::new);
+                    data.resize(new_sz as usize, 0);
+                    n.size = new_sz as u32;
+                    n.mtime = now_unix();
+                    n.dirty = true;
+                    // Only flush immediately for path-based truncate(); ftruncate(fd) flushes on close.
+                    if fh.is_none() {
+                        need_flush = true;
+                    }
+                }
+            }
+            (n.rel_path.clone(), n.mode, n.mtime)
+        };
+
+        if need_flush {
+            if let Err(e) = self.flush_node(ino) {
+                reply.error(e);
+                return;
+            }
+        } else if meta_changed {
+            let mut c = self.client.lock();
+            if let Err(e) = c.setattr(&rel_path, new_mode, new_mtime) {
+                reply.error(err_to_errno(e));
+                return;
+            }
+        }
+
+        if let Some(n) = self.nodes.get(&ino) {
+            reply.attr(&TTL, &self.node_attr(n));
+        } else {
+            reply.error(ENOENT);
+        }
+    }
+
+    fn readdir(
+        &mut self,
+        _req: &Request<'_>,
+        ino: u64,
+        _fh: u64,
+        offset: i64,
+        mut reply: ReplyDirectory,
+    ) {
+        let Some(dir) = self.nodes.get(&ino) else {
+            reply.error(ENOENT);
+            return;
+        };
+        if !dir.is_dir {
+            reply.error(ENOTDIR);
+            return;
+        }
+
+        let mut entries: Vec<(u64, FileType, String)> = vec![
+            (ino, FileType::Directory, ".".to_string()),
+            (dir.parent, FileType::Directory, "..".to_string()),
+        ];
+
+        for n in self.nodes.values() {
+            if n.ino != FUSE_ROOT_ID && n.parent == ino {
+                let kind = if n.is_dir {
+                    FileType::Directory
+                } else {
+                    FileType::RegularFile
+                };
+                entries.push((n.ino, kind, n.name.clone()));
+            }
+        }
+
+        for (idx, (child_ino, kind, name)) in entries.into_iter().enumerate().skip(offset as usize) {
+            if reply.add(child_ino, (idx + 1) as i64, kind, name) {
+                break;
+            }
+        }
+        reply.ok();
+    }
+
+    fn mkdir(
+        &mut self,
+        _req: &Request<'_>,
+        parent: u64,
+        name: &OsStr,
+        mode: u32,
+        _umask: u32,
+        reply: ReplyEntry,
+    ) {
+        let Some(name_str) = name.to_str() else {
+            reply.error(EINVAL);
+            return;
+        };
+        let Some(parent_node) = self.nodes.get(&parent) else {
+            reply.error(ENOENT);
+            return;
+        };
+        let rel = join_rel(&parent_node.rel_path, name_str);
+        if self.path_to_ino.contains_key(&rel) {
+            reply.error(EEXIST);
+            return;
+        }
+        let perm = if mode == 0 { 0o700 } else { mode & 0o7777 };
+        let mtime = now_unix();
+        {
+            let mut c = self.client.lock();
+            if let Err(e) = c.mkdir(&rel, perm, mtime) {
+                reply.error(err_to_errno(e));
+                return;
+            }
+        }
+
+        let ino = self.next_ino;
+        self.next_ino += 1;
+        let node = Node {
+            ino,
+            parent,
+            name: name_str.to_string(),
+            rel_path: rel.clone(),
+            device_id: 0,
+            is_dir: true,
+            mode: perm,
+            size: 0,
+            mtime,
+            data: None,
+            dirty: false,
+        };
+        let attr = self.node_attr(&node);
+        self.path_to_ino.insert(rel, ino);
+        self.nodes.insert(ino, node);
+        reply.entry(&TTL, &attr, 0);
+    }
+
+    fn create(
+        &mut self,
+        _req: &Request<'_>,
+        parent: u64,
+        name: &OsStr,
+        mode: u32,
+        _umask: u32,
+        _flags: i32,
+        reply: ReplyCreate,
+    ) {
+        let Some(name_str) = name.to_str() else {
+            reply.error(EINVAL);
+            return;
+        };
+        let Some(parent_node) = self.nodes.get(&parent) else {
+            reply.error(ENOENT);
+            return;
+        };
+        let rel = join_rel(&parent_node.rel_path, name_str);
+        if self.path_to_ino.contains_key(&rel) {
+            reply.error(EEXIST);
+            return;
+        }
+
+        let perm = if mode == 0 { 0o600 } else { mode & 0o7777 };
+        let mtime = now_unix();
+        let dev_id = {
+            let mut c = self.client.lock();
+            match c.write_file(&rel, perm, mtime, &[]) {
+                Ok(id) => id,
+                Err(e) => {
+                    reply.error(err_to_errno(e));
+                    return;
+                }
+            }
+        };
+
+        let ino = self.next_ino;
+        self.next_ino += 1;
+        let node = Node {
+            ino,
+            parent,
+            name: name_str.to_string(),
+            rel_path: rel.clone(),
+            device_id: dev_id,
+            is_dir: false,
+            mode: perm,
+            size: 0,
+            mtime,
+            data: Some(Vec::new()),
+            dirty: false,
+        };
+        let attr = self.node_attr(&node);
+        self.path_to_ino.insert(rel, ino);
+        self.nodes.insert(ino, node);
+        reply.created(&TTL, &attr, 0, ino, 0);
+    }
+
+    fn open(&mut self, _req: &Request<'_>, ino: u64, _flags: i32, reply: ReplyOpen) {
+        if let Err(e) = self.ensure_loaded(ino) {
+            reply.error(e);
+            return;
+        }
+        reply.opened(ino, 0);
+    }
+
+    fn read(
+        &mut self,
+        _req: &Request<'_>,
+        ino: u64,
+        _fh: u64,
+        offset: i64,
+        size: u32,
+        _flags: i32,
+        _lock_owner: Option<u64>,
+        reply: ReplyData,
+    ) {
+        if let Err(e) = self.ensure_loaded(ino) {
+            reply.error(e);
+            return;
+        }
+        let Some(n) = self.nodes.get(&ino) else {
+            reply.error(ENOENT);
+            return;
+        };
+        let data = n.data.as_deref().unwrap_or(&[]);
+        let start = (offset.max(0) as usize).min(data.len());
+        let end = (start + size as usize).min(data.len());
+        reply.data(&data[start..end]);
+    }
+
+    fn write(
+        &mut self,
+        _req: &Request<'_>,
+        ino: u64,
+        _fh: u64,
+        offset: i64,
+        data: &[u8],
+        _write_flags: u32,
+        _flags: i32,
+        _lock_owner: Option<u64>,
+        reply: ReplyWrite,
+    ) {
+        if let Err(e) = self.ensure_loaded(ino) {
+            reply.error(e);
+            return;
+        }
+        let Some(n) = self.nodes.get_mut(&ino) else {
+            reply.error(ENOENT);
+            return;
+        };
+        let buf = n.data.get_or_insert_with(Vec::new);
+        let start = offset.max(0) as usize;
+        let end = start + data.len();
+        if end > buf.len() {
+            buf.resize(end, 0);
+        }
+        buf[start..end].copy_from_slice(data);
+        n.size = buf.len() as u32;
+        n.mtime = now_unix();
+        n.dirty = true;
+        reply.written(data.len() as u32);
+    }
+
+    fn flush(
+        &mut self,
+        _req: &Request<'_>,
+        ino: u64,
+        _fh: u64,
+        _lock_owner: u64,
+        reply: ReplyEmpty,
+    ) {
+        match self.flush_node(ino) {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(e),
+        }
+    }
+
+    fn release(
+        &mut self,
+        _req: &Request<'_>,
+        ino: u64,
+        _fh: u64,
+        _flags: i32,
+        _lock_owner: Option<u64>,
+        _flush: bool,
+        reply: ReplyEmpty,
+    ) {
+        match self.flush_node(ino) {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(e),
+        }
+    }
+
+    fn fsync(
+        &mut self,
+        _req: &Request<'_>,
+        ino: u64,
+        _fh: u64,
+        _datasync: bool,
+        reply: ReplyEmpty,
+    ) {
+        match self.flush_node(ino) {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(e),
+        }
+    }
+
+    fn unlink(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        let Some(name_str) = name.to_str() else {
+            reply.error(ENOENT);
+            return;
+        };
+        let Some(ino) = self.find_child(parent, name_str) else {
+            reply.error(ENOENT);
+            return;
+        };
+        let rel = match self.nodes.get(&ino) {
+            Some(n) if !n.is_dir => n.rel_path.clone(),
+            Some(_) => {
+                reply.error(EACCES);
+                return;
+            }
+            None => {
+                reply.error(ENOENT);
+                return;
+            }
+        };
+        {
+            let mut c = self.client.lock();
+            if let Err(e) = c.delete(&rel) {
+                reply.error(err_to_errno(e));
+                return;
+            }
+        }
+        self.path_to_ino.remove(&rel);
+        self.nodes.remove(&ino);
+        reply.ok();
+    }
+
+    fn rmdir(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        let Some(name_str) = name.to_str() else {
+            reply.error(ENOENT);
+            return;
+        };
+        let Some(ino) = self.find_child(parent, name_str) else {
+            reply.error(ENOENT);
+            return;
+        };
+        let rel = match self.nodes.get(&ino) {
+            Some(n) if n.is_dir => n.rel_path.clone(),
+            Some(_) => {
+                reply.error(ENOTDIR);
+                return;
+            }
+            None => {
+                reply.error(ENOENT);
+                return;
+            }
+        };
+        if self.nodes.values().any(|n| n.ino != FUSE_ROOT_ID && n.parent == ino) {
+            reply.error(ENOTEMPTY);
+            return;
+        }
+        {
+            let mut c = self.client.lock();
+            if let Err(e) = c.delete(&rel) {
+                reply.error(err_to_errno(e));
+                return;
+            }
+        }
+        self.path_to_ino.remove(&rel);
+        self.nodes.remove(&ino);
+        reply.ok();
+    }
+
+    fn rename(
+        &mut self,
+        _req: &Request<'_>,
+        parent: u64,
+        name: &OsStr,
+        newparent: u64,
+        newname: &OsStr,
+        _flags: u32,
+        reply: ReplyEmpty,
+    ) {
+        let (Some(old_name), Some(new_name)) = (name.to_str(), newname.to_str()) else {
+            reply.error(EINVAL);
+            return;
+        };
+        let Some(src_ino) = self.find_child(parent, old_name) else {
+            reply.error(ENOENT);
+            return;
+        };
+        let Some(new_parent_node) = self.nodes.get(&newparent) else {
+            reply.error(ENOENT);
+            return;
+        };
+        let old_rel = self.nodes[&src_ino].rel_path.clone();
+        let new_rel = join_rel(&new_parent_node.rel_path, new_name);
+
+        // Flush pending writes before renaming
+        let _ = self.flush_node(src_ino);
+
+        {
+            let mut c = self.client.lock();
+            if let Err(e) = c.rename(&old_rel, &new_rel) {
+                reply.error(err_to_errno(e));
+                return;
+            }
+        }
+
+        // Remove overwritten target if present
+        if let Some(existing_ino) = self.path_to_ino.remove(&new_rel) {
+            if existing_ino != src_ino {
+                self.nodes.remove(&existing_ino);
+            }
+        }
+
+        let is_dir = self.nodes[&src_ino].is_dir;
+        self.path_to_ino.remove(&old_rel);
+        self.path_to_ino.insert(new_rel.clone(), src_ino);
+        if let Some(n) = self.nodes.get_mut(&src_ino) {
+            n.parent = newparent;
+            n.name = new_name.to_string();
+            n.rel_path = new_rel.clone();
+        }
+
+        if is_dir {
+            let old_prefix = format!("{}/", old_rel);
+            let new_prefix = format!("{}/", new_rel);
+            let updates: Vec<(u64, String, String)> = self
+                .nodes
+                .values()
+                .filter(|n| n.rel_path.starts_with(&old_prefix))
+                .map(|n| {
+                    let updated = format!("{}{}", new_prefix, &n.rel_path[old_prefix.len()..]);
+                    (n.ino, n.rel_path.clone(), updated)
+                })
+                .collect();
+            for (ino, old_p, new_p) in updates {
+                self.path_to_ino.remove(&old_p);
+                self.path_to_ino.insert(new_p.clone(), ino);
+                if let Some(n) = self.nodes.get_mut(&ino) {
+                    n.rel_path = new_p;
+                }
+            }
+        }
+
+        reply.ok();
+    }
+
+    fn statfs(&mut self, _req: &Request<'_>, _ino: u64, reply: ReplyStatfs) {
+        let bsize = 4096u32;
+        let (total, free) = {
+            let mut c = self.client.lock();
+            match c.get_status() {
+                Ok(st) => {
+                    let total_blocks = st.sd_total_bytes / bsize as u64;
+                    let used_blocks = st.sd_used_bytes / bsize as u64;
+                    (total_blocks, total_blocks.saturating_sub(used_blocks))
+                }
+                Err(_) => (1024, 1024),
+            }
+        };
+        reply.statfs(total, free, free, 100_000, 99_000, bsize, 255, bsize);
+    }
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn split_parent_name(rel: &str) -> (String, String) {
+    match rel.rsplit_once('/') {
+        Some((p, n)) => (p.to_string(), n.to_string()),
+        None => (String::new(), rel.to_string()),
+    }
+}
+
+fn join_rel(parent: &str, name: &str) -> String {
+    if parent.is_empty() {
+        name.to_string()
+    } else {
+        format!("{}/{}", parent, name)
+    }
+}
+
+fn err_to_errno(e: VaultError) -> i32 {
+    match e {
+        VaultError::NotFound => ENOENT,
+        VaultError::AlreadyExists => EEXIST,
+        VaultError::NotEmpty => ENOTEMPTY,
+        VaultError::Locked | VaultError::AuthFailed => EACCES,
+        VaultError::InvalidArgs => EINVAL,
+        _ => EIO,
+    }
+}

@@ -1,0 +1,13 @@
+[package]
+name = "esp-vault-fuse"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+esp-vault-core = { path = "../esp-vault-core" }
+fuser = { version = "0.15", default-features = false, features = ["abi-7-28"] }
+libc = "0.2"
+log = "0.4"
+parking_lot = "0.12"
+zeroize = "1.8"

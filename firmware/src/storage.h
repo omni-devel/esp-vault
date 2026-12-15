@@ -1,0 +1,104 @@
+#pragma once
+#include "crypto.h"
+#include "protocol.h"
+#include <FS.h>
+#include <stdint.h>
+#include <string>
+#include <vector>
+
+struct VaultEntry {
+    uint32_t id;
+    bool     is_dir;
+    uint32_t mode;
+    uint32_t size;
+    uint64_t mtime;
+    std::string path;
+};
+
+struct StorageStatus {
+    bool sd_present;
+    uint64_t sd_total_bytes;
+    uint64_t sd_used_bytes;
+    proto::VaultState state;
+    uint32_t failed_attempts;
+    uint32_t file_count;
+};
+
+class VaultStorage {
+public:
+    VaultStorage();
+
+    bool init_sd();
+    StorageStatus get_status();
+
+    proto::Status init_vault(const uint8_t* pw, size_t pw_len);
+    proto::Status unlock(const uint8_t* pw, size_t pw_len);
+    proto::Status lock();
+    proto::Status change_password(const uint8_t* old_pw, size_t old_len,
+                                  const uint8_t* new_pw, size_t new_len);
+    proto::Status format_sd(bool regen_pepper);
+
+    // Index & file operations (require UNLOCKED)
+    proto::Status serialize_index_slice(uint32_t offset, uint8_t* out_buf,
+                                        uint16_t max_len, uint16_t& out_len,
+                                        uint32_t& out_total, uint8_t& out_more);
+
+    proto::Status read_chunk(uint32_t file_id, uint32_t chunk_idx,
+                             uint8_t* out_data, uint16_t& out_data_len,
+                             uint32_t& out_total_size, uint8_t& out_is_last);
+
+    proto::Status write_begin(const std::string& path, uint32_t mode, uint64_t mtime,
+                              uint32_t& out_file_id);
+    proto::Status write_chunk(uint32_t file_id, uint32_t chunk_idx,
+                              const uint8_t* data, uint16_t len);
+    proto::Status write_end(uint32_t file_id, uint32_t total_size);
+
+    proto::Status mkdir_entry(const std::string& path, uint32_t mode, uint64_t mtime);
+    proto::Status delete_entry(const std::string& path);
+    proto::Status rename_entry(const std::string& old_path, const std::string& new_path);
+    proto::Status setattr_entry(const std::string& path, uint32_t mode, uint64_t mtime);
+
+private:
+    bool sd_mounted_;
+    proto::VaultState state_;
+    uint8_t dek_[crypto::KEY_LEN];
+    uint32_t failed_attempts_;
+
+    uint32_t next_id_;
+    std::vector<VaultEntry> index_;
+
+    // Active streaming write state
+    bool write_active_;
+    uint32_t write_file_id_;
+    std::string write_path_;
+    uint32_t write_mode_;
+    uint64_t write_mtime_;
+    uint8_t write_base_nonce_[crypto::NONCE_LEN];
+    uint32_t write_expected_chunk_;
+    uint32_t write_total_bytes_;
+    File write_file_;
+
+    // Cached read handle for fast sequential chunk reads
+    bool read_active_;
+    uint32_t read_file_id_;
+    uint8_t read_base_nonce_[crypto::NONCE_LEN];
+    File read_file_;
+
+    void abort_active_write();
+    void close_read_cache();
+    bool read_vault_header(crypto::VaultHeader& out_hdr);
+    bool write_vault_header(const crypto::VaultHeader& hdr);
+    bool load_index();
+    bool save_index();
+    std::vector<uint8_t> serialize_index_plain() const;
+    bool deserialize_index_plain(const uint8_t* buf, size_t len);
+
+    int find_entry_by_path(const std::string& path) const;
+    int find_entry_by_id(uint32_t id) const;
+    static std::string data_file_path(uint32_t id, bool tmp = false);
+    static void make_chunk_nonce(const uint8_t base[crypto::NONCE_LEN],
+                                 uint32_t chunk_idx,
+                                 uint8_t out[crypto::NONCE_LEN]);
+    static void make_chunk_aad(uint32_t file_id, uint32_t chunk_idx, uint8_t out[8]);
+    static bool wipe_dir_recursive(const char* dir_path, bool remove_self);
+};

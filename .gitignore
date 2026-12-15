@@ -1,0 +1,16 @@
+# Rust
+/target
+**/*.rs.bk
+
+# PlatformIO
+firmware/.pio
+firmware/.vscode/.browse.c_cpp.db*
+firmware/.vscode/c_cpp_properties.json
+firmware/.vscode/launch.json
+firmware/.vscode/ipch
+
+# IDE & OS
+.DS_Store
+*.swp
+*.swo
+.idea/

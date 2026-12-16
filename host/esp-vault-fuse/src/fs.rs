@@ -6,7 +6,7 @@ use fuser::{
 };
 use libc::{EACCES, EEXIST, EINVAL, EIO, ENOENT, ENOTDIR, ENOTEMPTY};
 use parking_lot::{Condvar, Mutex};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -147,15 +147,69 @@ impl Drop for ActiveStreamWrite {
     }
 }
 
-struct ReadChunkCache {
-    ino: u64,
-    chunk_idx: u32,
-    data: Vec<u8>,
+/// Bounded multi-chunk RAM cache (up to 2048 x 8 KB = 16 MB) so seeking/re-opening
+/// media files (MP3/PDF/video in GStreamer/Decibels) never re-reads the same UART chunks.
+/// All buffers are securely zeroized on eviction, invalidation, lock, or drop.
+struct ChunkCache {
+    map: HashMap<(u64, u32), Vec<u8>>,
+    order: VecDeque<(u64, u32)>,
+    max_chunks: usize,
 }
 
-impl Drop for ReadChunkCache {
+impl ChunkCache {
+    fn new(max_chunks: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            max_chunks,
+        }
+    }
+
+    fn get(&self, ino: u64, chunk_idx: u32) -> Option<&[u8]> {
+        self.map.get(&(ino, chunk_idx)).map(|v| v.as_slice())
+    }
+
+    fn insert(&mut self, ino: u64, chunk_idx: u32, data: Vec<u8>) {
+        let key = (ino, chunk_idx);
+        if let Some(mut old) = self.map.insert(key, data) {
+            old.zeroize();
+            return;
+        }
+        self.order.push_back(key);
+        while self.map.len() > self.max_chunks {
+            if let Some(evict_key) = self.order.pop_front() {
+                if let Some(mut buf) = self.map.remove(&evict_key) {
+                    buf.zeroize();
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn invalidate_ino(&mut self, ino: u64) {
+        self.map.retain(|&(k_ino, _), buf| {
+            if k_ino == ino {
+                buf.zeroize();
+                false
+            } else {
+                true
+            }
+        });
+        self.order.retain(|&(k_ino, _)| k_ino != ino);
+    }
+
+    fn clear(&mut self) {
+        for (_, mut buf) in self.map.drain() {
+            buf.zeroize();
+        }
+        self.order.clear();
+    }
+}
+
+impl Drop for ChunkCache {
     fn drop(&mut self) {
-        self.data.zeroize();
+        self.clear();
     }
 }
 
@@ -170,7 +224,7 @@ pub struct EspVaultFs {
     path_to_ino: HashMap<String, u64>,
     index_loaded: bool,
     active_write: Option<ActiveStreamWrite>,
-    read_cache: Option<ReadChunkCache>,
+    chunk_cache: ChunkCache,
 }
 
 impl EspVaultFs {
@@ -193,7 +247,7 @@ impl EspVaultFs {
             path_to_ino: HashMap::new(),
             index_loaded: false,
             active_write: None,
-            read_cache: None,
+            chunk_cache: ChunkCache::new(2048), // 16 MB zeroized chunk cache
         };
 
         fs.reset_to_root();
@@ -206,7 +260,7 @@ impl EspVaultFs {
     fn reset_to_root(&mut self) {
         // Dropping nodes, stream buffers & chunk cache zeroizes all decrypted RAM buffers.
         self.active_write = None;
-        self.read_cache = None;
+        self.chunk_cache.clear();
         self.nodes.clear();
         self.path_to_ino.clear();
         self.next_ino = 2;
@@ -415,6 +469,8 @@ impl EspVaultFs {
             if !w.pending.is_empty() {
                 c.write_chunk(w.file_id, w.chunks_sent, &w.pending)
                     .map_err(err_to_errno)?;
+                self.chunk_cache
+                    .insert(w.ino, w.chunks_sent, w.pending.clone());
                 w.bytes_sent += w.pending.len();
                 w.chunks_sent += 1;
                 w.pending.zeroize();
@@ -427,14 +483,6 @@ impl EspVaultFs {
             n.device_id = w.file_id;
             n.size = w.bytes_sent as u32;
             n.dirty = false;
-        }
-        if self
-            .read_cache
-            .as_ref()
-            .map(|rc| rc.ino == w.ino)
-            .unwrap_or(false)
-        {
-            self.read_cache = None;
         }
         Ok(())
     }
@@ -471,14 +519,7 @@ impl EspVaultFs {
             n.size = payload.len() as u32;
             n.dirty = false;
         }
-        if self
-            .read_cache
-            .as_ref()
-            .map(|rc| rc.ino == ino)
-            .unwrap_or(false)
-        {
-            self.read_cache = None;
-        }
+        self.chunk_cache.invalidate_ino(ino);
         Ok(())
     }
 
@@ -588,14 +629,7 @@ impl Filesystem for EspVaultFs {
             {
                 let _ = self.finish_active_write();
             }
-            if self
-                .read_cache
-                .as_ref()
-                .map(|rc| rc.ino == ino)
-                .unwrap_or(false)
-            {
-                self.read_cache = None;
-            }
+            self.chunk_cache.invalidate_ino(ino);
             if new_sz > 0 {
                 if let Err(e) = self.ensure_loaded(ino) {
                     reply.error(e);
@@ -830,7 +864,15 @@ impl Filesystem for EspVaultFs {
             return;
         }
         match self.nodes.get(&ino) {
-            Some(n) if !n.is_dir => reply.opened(ino, 0),
+            Some(n) if !n.is_dir => {
+                // Keep Linux kernel page cache across re-opens (e.g. GStreamer discoverer -> player)
+                let open_flags = if !n.dirty {
+                    fuser::consts::FOPEN_KEEP_CACHE
+                } else {
+                    0
+                };
+                reply.opened(ino, open_flags);
+            }
             Some(_) => reply.error(EINVAL),
             None => reply.error(ENOENT),
         }
@@ -898,21 +940,16 @@ impl Filesystem for EspVaultFs {
             return;
         }
 
-        // Stream only the exact 8 KB chunk(s) covering [start..end] so file managers
-        // display smooth real-time progress when copying files FROM ESP-Vault!
+        // Stream only the exact 8 KB chunk(s) covering [start..end], caching them in the
+        // 16 MB zeroized ChunkCache so media players (Decibels/GStreamer) seeking across
+        // headers/ID3 tags/frames never re-read the same UART chunks!
         let mut out = Vec::with_capacity(end - start);
         let mut pos = start;
         while pos < end {
             let chunk_idx = (pos / CHUNK_SIZE) as u32;
             let in_chunk_off = pos % CHUNK_SIZE;
 
-            let cache_hit = self
-                .read_cache
-                .as_ref()
-                .map(|rc| rc.ino == ino && rc.chunk_idx == chunk_idx)
-                .unwrap_or(false);
-
-            if !cache_hit {
+            if self.chunk_cache.get(ino, chunk_idx).is_none() {
                 let (chunk_data, total_sz, is_last) = {
                     let mut c = self.client.lock();
                     match c.read_chunk(dev_id, chunk_idx) {
@@ -931,22 +968,18 @@ impl Filesystem for EspVaultFs {
                         n.data = Some(chunk_data.clone());
                     }
                 }
-                self.read_cache = Some(ReadChunkCache {
-                    ino,
-                    chunk_idx,
-                    data: chunk_data,
-                });
+                self.chunk_cache.insert(ino, chunk_idx, chunk_data);
             }
 
-            let Some(ref rc) = self.read_cache else {
+            let Some(chunk_slice) = self.chunk_cache.get(ino, chunk_idx) else {
                 break;
             };
-            if in_chunk_off >= rc.data.len() {
+            if in_chunk_off >= chunk_slice.len() {
                 break;
             }
-            let avail = rc.data.len() - in_chunk_off;
+            let avail = chunk_slice.len() - in_chunk_off;
             let take = (end - pos).min(avail);
-            out.extend_from_slice(&rc.data[in_chunk_off..in_chunk_off + take]);
+            out.extend_from_slice(&chunk_slice[in_chunk_off..in_chunk_off + take]);
             pos += take;
             if take == 0 {
                 break;
@@ -972,14 +1005,6 @@ impl Filesystem for EspVaultFs {
         if let Err(e) = self.ensure_unlocked() {
             reply.error(e);
             return;
-        }
-        if self
-            .read_cache
-            .as_ref()
-            .map(|rc| rc.ino == ino)
-            .unwrap_or(false)
-        {
-            self.read_cache = None;
         }
 
         let start = offset.max(0) as usize;
@@ -1029,6 +1054,7 @@ impl Filesystem for EspVaultFs {
                     n.mtime = mtime;
                     n.dirty = true;
                 }
+                self.chunk_cache.invalidate_ino(ino);
                 self.active_write = Some(ActiveStreamWrite {
                     ino,
                     file_id: fid,
@@ -1051,6 +1077,7 @@ impl Filesystem for EspVaultFs {
                             reply.error(err_to_errno(e));
                             return;
                         }
+                        self.chunk_cache.insert(ino, w.chunks_sent, chunk.to_vec());
                         w.chunks_sent += 1;
                         w.bytes_sent += CHUNK_SIZE;
                         offset_in_pending += CHUNK_SIZE;
@@ -1192,14 +1219,7 @@ impl Filesystem for EspVaultFs {
         {
             self.active_write = None;
         }
-        if self
-            .read_cache
-            .as_ref()
-            .map(|rc| rc.ino == ino)
-            .unwrap_or(false)
-        {
-            self.read_cache = None;
-        }
+        self.chunk_cache.invalidate_ino(ino);
         {
             let mut c = self.client.lock();
             if let Err(e) = c.delete(&rel) {
@@ -1252,14 +1272,7 @@ impl Filesystem for EspVaultFs {
         {
             self.active_write = None;
         }
-        if self
-            .read_cache
-            .as_ref()
-            .map(|rc| rc.ino == ino)
-            .unwrap_or(false)
-        {
-            self.read_cache = None;
-        }
+        self.chunk_cache.invalidate_ino(ino);
         {
             let mut c = self.client.lock();
             if let Err(e) = c.delete(&rel) {

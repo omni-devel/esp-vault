@@ -48,6 +48,7 @@ public:
     // sees DAT3=HIGH during CMD0 and initializes the microSD card in SD mode (not SPI).
     static void suspend_for_sd_init() {
         StripState& s = state();
+        s.suspended = true;
         if (s.initialized && s.rmt != nullptr) {
             rmtDeinit(s.rmt);
             s.rmt = nullptr;
@@ -57,6 +58,7 @@ public:
     }
 
     static void resume_after_sd_init() {
+        state().suspended = false;
         init();
     }
 
@@ -84,9 +86,18 @@ public:
     // Non-blocking 60 FPS animation tick — safe to call from loop(), PBKDF2, and UART waits
     static void tick() {
         StripState& s = state();
-        if (!s.initialized) return;
-
         uint32_t now = millis();
+
+        if (!s.initialized) {
+            // Self-healing: if RMT init failed or was never run (e.g. SD init path
+            // changed), retry every 500 ms so the strip always comes up on its own.
+            if (!s.suspended && (now - s.last_init_try_ms) >= 500) {
+                s.last_init_try_ms = now;
+                init();
+            }
+            return;
+        }
+
         uint32_t elapsed = now - s.last_frame_ms;
         if (elapsed < 16) return; // ~60 FPS cap (well above WS2812B 50us latch time)
         s.last_frame_ms = now;
@@ -124,6 +135,8 @@ private:
         float activity_boost;
         LedChannel leds[WS2812B_COUNT];
         rmt_data_t rmt_buf[WS2812B_COUNT * 24];
+        bool suspended;
+        uint32_t last_init_try_ms;
     };
 
     // Ultra-low night-friendly brightness cap (~7.5% peak PWM -> ~2-3 mA total for 2 LEDs)

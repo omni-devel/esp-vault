@@ -126,8 +126,8 @@ private:
         rmt_data_t rmt_buf[WS2812B_COUNT * 24];
     };
 
-    // Low-power brightness cap (~16% peak PWM -> ~4-7 mA total for 2 LEDs)
-    static constexpr float GLOBAL_BRIGHTNESS = 0.16f;
+    // Ultra-low night-friendly brightness cap (~7.5% peak PWM -> ~2-3 mA total for 2 LEDs)
+    static constexpr float GLOBAL_BRIGHTNESS = 0.075f;
     static constexpr float TWO_PI_F = 6.2831853f;
 
     static StripState& state() {
@@ -157,10 +157,10 @@ private:
     static void apply_host_target(HostLinkState link) {
         if (link == HostLinkState::Connected) {
             // Crisp electric cyan — calm subtle glow when connected to PC
-            set_target(0, 0.0f, 195.0f, 255.0f, 4.0f, 0.55f, 0.80f);
+            set_target(0, 0.0f, 195.0f, 255.0f, 4.0f, 0.45f, 0.78f);
         } else {
             // Warm amber — soft, pronounced pulse when not connected to PC
-            set_target(0, 255.0f, 110.0f, 0.0f, 2.2f, 0.04f, 0.92f);
+            set_target(0, 255.0f, 110.0f, 0.0f, 2.2f, 0.06f, 0.92f);
         }
     }
 

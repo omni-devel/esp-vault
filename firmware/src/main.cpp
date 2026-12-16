@@ -1,6 +1,8 @@
 #include <Arduino.h>
 #include <esp32-hal-bt.h>
 #include <esp32-hal-cpu.h>
+#include <soc/rtc_cntl_reg.h>
+#include <soc/soc.h>
 #include "button.h"
 #include "led.h"
 #include "protocol.h"
@@ -288,6 +290,10 @@ static void handle_frame(const proto::Frame& f) {
 }
 
 void setup() {
+    // Disable ESP32-CAM's overly sensitive brownout detector so USB plug-in inrush
+    // (especially through NodeMCU v3 VU diode) never halts cold boot.
+    WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, 0);
+
     setCpuFrequencyMhz(240);
     btStop(); // Disable unused Bluetooth radio to save power, heat, and ~30 KB RAM
 
@@ -298,7 +304,12 @@ void setup() {
     // 921600 baud provides rock-solid framing across CH340/CP2102 USB-UART bridges
     Serial.begin(921600);
 
-    vault.init_sd();
+    // Give power rail & microSD card ~150ms to finish power-on reset on cold USB plug-in
+    delay(150);
+    if (!vault.init_sd()) {
+        delay(250);
+        vault.init_sd();
+    }
     StatusLed::blink(2, 40, 50); // Non-blocking!
 }
 

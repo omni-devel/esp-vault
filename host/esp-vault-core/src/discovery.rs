@@ -1,6 +1,7 @@
 use crate::client::{list_serial_ports, VaultClient};
 use crate::protocol::DeviceInfo;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct PortDiff {
@@ -9,13 +10,19 @@ pub struct PortDiff {
     pub removed: Vec<String>,
 }
 
-/// Tracks COM ports with caching so the driver detects newly plugged/unplugged
-/// devices without repeatedly probing unrelated serial peripherals.
+#[derive(Debug, Clone)]
+struct ProbeState {
+    failures: u8,
+    next_retry_at: Instant,
+}
+
+/// Tracks COM ports with caching and smart backoff so the driver detects newly
+/// plugged devices reliably even when `udev` ACLs or cold-boot SD init take ~1-3s.
 #[derive(Debug, Default)]
 pub struct PortCache {
     seen_ports: HashSet<String>,
-    /// Ports probed and confirmed NOT to be ESP-Vault during this plug cycle.
-    ignored_ports: HashSet<String>,
+    /// Ports that failed a recent probe, with retry count and next allowed probe timestamp.
+    probe_backoff: HashMap<String, ProbeState>,
     last_known_vault_port: Option<String>,
 }
 
@@ -23,7 +30,7 @@ impl PortCache {
     pub fn new(initial_cached_port: Option<String>) -> Self {
         Self {
             seen_ports: HashSet::new(),
-            ignored_ports: HashSet::new(),
+            probe_backoff: HashMap::new(),
             last_known_vault_port: initial_cached_port,
         }
     }
@@ -37,7 +44,7 @@ impl PortCache {
     }
 
     pub fn reset_ignored(&mut self) {
-        self.ignored_ports.clear();
+        self.probe_backoff.clear();
     }
 
     /// Scans current `/dev/ttyUSB*` and `/dev/ttyACM*` ports and diffs against cache.
@@ -55,12 +62,12 @@ impl PortCache {
             .cloned()
             .collect();
 
-        // Any removed or newly added port clears its negative cache entry
+        // Any removed or newly added port clears its backoff entry immediately
         for p in &removed {
-            self.ignored_ports.remove(p);
+            self.probe_backoff.remove(p);
         }
         for p in &added {
-            self.ignored_ports.remove(p);
+            self.probe_backoff.remove(p);
         }
 
         self.seen_ports = current_set;
@@ -71,27 +78,41 @@ impl PortCache {
         }
     }
 
+    fn is_ready_to_probe(&self, port: &str, force_all: bool, now: Instant) -> bool {
+        if force_all {
+            return true;
+        }
+        match self.probe_backoff.get(port) {
+            None => true,
+            Some(st) => now >= st.next_retry_at,
+        }
+    }
+
     /// Probes candidate ports in priority order:
     /// 1. Newly added ports (hotplug)
     /// 2. Last known cached ESP-Vault port
-    /// 3. Remaining unignored ports
+    /// 3. Remaining ports whose retry backoff has elapsed
     pub fn discover_esp_vault(&mut self, force_all: bool) -> Option<(VaultClient, DeviceInfo)> {
         if force_all {
-            self.ignored_ports.clear();
+            self.probe_backoff.clear();
         }
         let diff = self.scan_diff();
+        let now = Instant::now();
 
         let mut candidates: Vec<String> = Vec::new();
         for p in &diff.added {
             candidates.push(p.clone());
         }
         if let Some(ref cached) = self.last_known_vault_port {
-            if diff.all.contains(cached) && !candidates.contains(cached) {
+            if diff.all.contains(cached)
+                && !candidates.contains(cached)
+                && self.is_ready_to_probe(cached, force_all, now)
+            {
                 candidates.push(cached.clone());
             }
         }
         for p in &diff.all {
-            if !candidates.contains(p) && !self.ignored_ports.contains(p) {
+            if !candidates.contains(p) && self.is_ready_to_probe(p, force_all, now) {
                 candidates.push(p.clone());
             }
         }
@@ -106,12 +127,45 @@ impl PortCache {
                         info.firmware_version,
                         port
                     );
+                    self.probe_backoff.remove(&port);
                     self.last_known_vault_port = Some(port);
                     return Some((client, info));
                 }
                 Err(e) => {
-                    log::debug!("Port {} is not ESP-Vault ({})", port, e);
-                    self.ignored_ports.insert(port);
+                    let msg = e.to_string();
+                    log::debug!("Port {} probe failed ({})", port, msg);
+
+                    let prev_failures = self
+                        .probe_backoff
+                        .get(&port)
+                        .map(|s| s.failures)
+                        .unwrap_or(0);
+
+                    // If udev hasn't finished applying `uaccess` ACLs yet (PermissionDenied),
+                    // retry quickly (250ms) without counting toward long backoff.
+                    let (failures, delay) = if msg.to_lowercase().contains("permission")
+                        || msg.to_lowercase().contains("access")
+                    {
+                        (prev_failures, Duration::from_millis(250))
+                    } else {
+                        let next_fail = prev_failures.saturating_add(1);
+                        // First 5 attempts retry quickly (600ms) so cold-booting ESP32-CAM
+                        // connects automatically without needing a manual RST or reconnect.
+                        let d = if next_fail <= 5 {
+                            Duration::from_millis(600)
+                        } else {
+                            Duration::from_secs(8)
+                        };
+                        (next_fail, d)
+                    };
+
+                    self.probe_backoff.insert(
+                        port,
+                        ProbeState {
+                            failures,
+                            next_retry_at: Instant::now() + delay,
+                        },
+                    );
                 }
             }
         }

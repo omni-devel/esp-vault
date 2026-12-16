@@ -4,19 +4,20 @@ use fuser::{
     ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow, FUSE_ROOT_ID,
 };
 use libc::{EACCES, EEXIST, EINVAL, EIO, ENOENT, ENOTDIR, ENOTEMPTY};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroize;
 
 const TTL: Duration = Duration::from_secs(10);
 
 pub type UnlockCallback = Arc<dyn Fn() + Send + Sync>;
 
-/// Shared lock & telemetry handle allowing lock-free `statfs` and instant lock/unlock transitions.
+/// Shared lock & telemetry handle allowing lock-free `statfs`, blocking-until-unlock
+/// on locked mountpoint access, and instant lock/unlock transitions.
 pub struct VaultFsControl {
     unlocked: AtomicBool,
     needs_wipe: AtomicBool,
@@ -24,6 +25,8 @@ pub struct VaultFsControl {
     sd_total_bytes: AtomicU64,
     sd_used_bytes: AtomicU64,
     preloaded_entries: Mutex<Option<Vec<VaultEntry>>>,
+    wait_gen: Mutex<u64>,
+    wait_cv: Condvar,
 }
 
 impl VaultFsControl {
@@ -35,6 +38,8 @@ impl VaultFsControl {
             sd_total_bytes: AtomicU64::new(512 * 1024 * 1024),
             sd_used_bytes: AtomicU64::new(0),
             preloaded_entries: Mutex::new(None),
+            wait_gen: Mutex::new(0),
+            wait_cv: Condvar::new(),
         }
     }
 
@@ -57,6 +62,17 @@ impl VaultFsControl {
         self.needs_wipe.store(false, Ordering::Release);
         self.needs_reload.store(true, Ordering::Release);
         self.unlocked.store(true, Ordering::Release);
+        let mut g = self.wait_gen.lock();
+        *g = g.wrapping_add(1);
+        self.wait_cv.notify_all();
+    }
+
+    /// Wakes all frozen FUSE operations immediately (e.g., user cancelled password prompt
+    /// or unplugged ESP32) so they return `EACCES` instead of hanging until timeout.
+    pub fn cancel_waiters(&self) {
+        let mut g = self.wait_gen.lock();
+        *g = g.wrapping_add(1);
+        self.wait_cv.notify_all();
     }
 
     pub fn set_locked(&self) {
@@ -64,6 +80,33 @@ impl VaultFsControl {
         self.needs_reload.store(false, Ordering::Release);
         *self.preloaded_entries.lock() = None;
         self.needs_wipe.store(true, Ordering::Release);
+        self.cancel_waiters();
+    }
+
+    /// Captures the current waiter generation BEFORE invoking the unlock callback.
+    pub fn wait_generation(&self) -> u64 {
+        *self.wait_gen.lock()
+    }
+
+    /// Blocks the calling FUSE operation until the vault is unlocked, cancelled, or `timeout` elapses.
+    pub fn wait_until_unlocked(&self, start_gen: u64, timeout: Duration) -> bool {
+        if self.is_unlocked() {
+            return true;
+        }
+        let deadline = Instant::now() + timeout;
+        let mut g = self.wait_gen.lock();
+        loop {
+            if self.is_unlocked() {
+                return true;
+            }
+            if *g != start_gen {
+                // Cancelled (prompt closed without unlocking, or device disconnected)
+                return false;
+            }
+            if self.wait_cv.wait_until(&mut g, deadline).timed_out() {
+                return self.is_unlocked();
+            }
+        }
     }
 }
 
@@ -177,18 +220,25 @@ impl EspVaultFs {
     }
 
     /// Ensures the vault is unlocked before serving any directory/file access.
-    /// Never blocks the kernel FUSE thread: if locked, triggers the async password dialog
-    /// and immediately returns `EACCES` so file managers (Nautilus/Dolphin) never freeze.
+    /// When locked, triggers the password prompt and freezes this operation cleanly
+    /// on a Condvar until the user unlocks the vault (seamless continuation) or
+    /// cancels the dialog / disconnects the device (immediate `EACCES`).
     fn ensure_unlocked(&mut self) -> Result<(), i32> {
         if self.control.needs_wipe.swap(false, Ordering::AcqRel) {
             self.reset_to_root();
         }
 
         if !self.control.is_unlocked() {
+            let gen = self.control.wait_generation();
             if let Some(ref cb) = self.on_locked_access {
                 cb();
             }
-            return Err(EACCES);
+            if !self
+                .control
+                .wait_until_unlocked(gen, Duration::from_secs(120))
+            {
+                return Err(EACCES);
+            }
         }
 
         if !self.index_loaded || self.control.needs_reload.load(Ordering::Acquire) {

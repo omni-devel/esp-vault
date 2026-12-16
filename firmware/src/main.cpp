@@ -1,19 +1,77 @@
 #include <Arduino.h>
 #include <esp32-hal-bt.h>
 #include <esp32-hal-cpu.h>
+#include <esp32/rom/ets_sys.h>
+#include <esp32/rom/uart.h>
+#include <soc/dport_reg.h>
 #include <soc/rtc_cntl_reg.h>
 #include <soc/soc.h>
+#include <soc/timer_group_reg.h>
+#include <soc/timer_group_struct.h>
 #include "button.h"
 #include "led.h"
 #include "protocol.h"
 #include "storage.h"
 
+extern "C" {
+void UartDwnLdProc(uint8_t* buf);
+}
+
 static VaultStorage vault;
 static proto::Frame rx_frame;
 static uint8_t tx_buf[proto::MAX_PAYLOAD];
 
-static const char* FW_VERSION = "1.3.0";
+static const char* FW_VERSION = "1.4.0";
 static const char* BOARD_NAME = "ESP32-CAM-AI-Thinker";
+
+// Runs on PRO_CPU (Core 0) to cleanly hand ESP32 over to the ROM UART bootloader
+// (`UartDwnLdProc`) so `esptool.py` / PlatformIO can flash without shorting IO0.
+static void rom_download_task(void* /*arg*/) {
+    // 1. Stall APP_CPU (Core 1) so FreeRTOS tasks cannot touch RAM/peripherals
+    DPORT_SET_PERI_REG_MASK(DPORT_APPCPU_CTRL_A_REG, DPORT_APPCPU_RUNSTALL);
+
+    // 2. Disable TIMG0, TIMG1, and RTC watchdogs so flashing never resets mid-write
+    TIMERG0.wdt_wprotect = TIMG_WDT_WKEY_VALUE;
+    TIMERG0.wdt_config0.en = 0;
+    TIMERG0.wdt_wprotect = 0;
+
+    TIMERG1.wdt_wprotect = TIMG_WDT_WKEY_VALUE;
+    TIMERG1.wdt_config0.en = 0;
+    TIMERG1.wdt_wprotect = 0;
+
+    REG_WRITE(RTC_CNTL_WDTWPROTECT_REG, RTC_CNTL_WDT_WKEY_VALUE);
+    REG_CLR_BIT(RTC_CNTL_WDTCONFIG0_REG, RTC_CNTL_WDT_EN);
+    REG_WRITE(RTC_CNTL_WDTWPROTECT_REG, 0);
+
+    // 3. Tear down Arduino/IDF UART0 driver and mask all CPU interrupts
+    Serial.end();
+    ets_isr_mask(0xFFFFFFFFUL);
+
+    // 4. Re-initialize UART0 using ESP32 ROM routines at 115200 baud (80 MHz APB)
+    uartAttach();
+    Uart_Init(0, 80000000UL);
+    uart_div_modify(0, (80000000UL << 4) / 115200UL);
+    ets_isr_unmask(1UL << ETS_UART0_INUM);
+
+    // 5. Enter ESP32 ROM UART download loop (never returns)
+    static uint8_t dl_buf[0x2000];
+    for (;;) {
+        UartDwnLdProc(dl_buf);
+    }
+}
+
+static void enter_flash_mode() {
+    vault.unmount_sd();
+    StatusLed::on();
+    Ws2812Strip::show_flash_mode_solid();
+    delay(40);
+
+    // ROM UART0 ISR maps to PRO_CPU (Core 0)
+    xTaskCreatePinnedToCore(rom_download_task, "rom_dl", 4096, nullptr, configMAX_PRIORITIES - 1, nullptr, 0);
+    for (;;) {
+        delay(1000);
+    }
+}
 
 static constexpr uint32_t HOST_LINK_TIMEOUT_MS = 10000;
 static bool host_connected = false;
@@ -315,14 +373,26 @@ void setup() {
 
 void loop() {
     StatusLed::tick();
-    if (LockButton::poll_pressed()) {
-        if (vault.is_unlocked()) {
-            vault.lock();
-        } else {
-            // Brief visual confirmation that the lock button was pressed while already locked
-            StatusLed::blink(1, 50, 0);
-            Ws2812Strip::pulse_activity();
-        }
+    switch (LockButton::poll()) {
+        case ButtonEvent::Pressed:
+            if (vault.is_unlocked()) {
+                vault.lock();
+            } else {
+                StatusLed::blink(1, 50, 0);
+                Ws2812Strip::pulse_activity();
+            }
+            break;
+        case ButtonEvent::HoldProgress:
+            Ws2812Strip::set_flash_countdown(true);
+            break;
+        case ButtonEvent::ReleasedEarly:
+            Ws2812Strip::set_flash_countdown(false);
+            break;
+        case ButtonEvent::LongHoldFlash:
+            enter_flash_mode();
+            break;
+        case ButtonEvent::None:
+            break;
     }
     if (host_connected && (millis() - last_host_frame_ms > HOST_LINK_TIMEOUT_MS)) {
         host_connected = false;

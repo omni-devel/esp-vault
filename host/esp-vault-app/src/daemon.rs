@@ -74,15 +74,22 @@ struct PromptGate {
     prompt_open: AtomicBool,
 }
 
-fn try_spawn_unlock_prompt(gate_arc: Arc<Mutex<PromptGate>>, respect_cooldown: bool) -> bool {
+/// Launches `unlock-prompt` if not already open.
+/// Returns `true` if a prompt window is now visible (either newly spawned or already open),
+/// or `false` if suppressed by post-cancel cooldown or spawn error.
+fn try_spawn_unlock_prompt(
+    gate_arc: Arc<Mutex<PromptGate>>,
+    respect_cooldown: bool,
+    control: Option<Arc<FsControl>>,
+) -> bool {
     {
         let gate = gate_arc.lock();
         if gate.prompt_open.load(Ordering::Acquire) {
-            return false;
+            return true; // Already open — frozen FUSE callers should wait for it
         }
         if respect_cooldown {
             if let Some(t) = gate.last_closed_at {
-                if t.elapsed() < Duration::from_secs(4) {
+                if t.elapsed() < Duration::from_secs(2) {
                     return false;
                 }
             }
@@ -106,6 +113,14 @@ fn try_spawn_unlock_prompt(gate_arc: Arc<Mutex<PromptGate>>, respect_cooldown: b
                 let mut gate = gate_arc.lock();
                 gate.prompt_open.store(false, Ordering::Release);
                 gate.last_closed_at = Some(Instant::now());
+                drop(gate);
+                // If the user closed/cancelled the dialog without unlocking, wake all frozen
+                // FUSE operations immediately so they return EACCES instead of hanging.
+                if let Some(ctrl) = control {
+                    if !ctrl.is_unlocked() {
+                        ctrl.cancel_waiters();
+                    }
+                }
             });
             true
         }
@@ -264,7 +279,8 @@ impl DaemonState {
                 }
                 if self.config.auto_mount_on_connect {
                     self.prompted_for_current_connection = true;
-                    if try_spawn_unlock_prompt(Arc::clone(&self.prompt_gate), false) {
+                    let ctrl = self.mounted.as_ref().map(|m| Arc::clone(m.control()));
+                    if try_spawn_unlock_prompt(Arc::clone(&self.prompt_gate), false, ctrl) {
                         self.log("Launching password unlock prompt...");
                     }
                 }
@@ -308,11 +324,20 @@ impl DaemonState {
         let cb_control = Arc::clone(&control);
         let cb_gate = Arc::clone(&self.prompt_gate);
 
-        // Non-blocking callback: launches `unlock-prompt` asynchronously in <0.1ms
-        // so FUSE syscalls never stall GNOME Files / Nautilus!
+        // Launches `unlock-prompt` asynchronously; FUSE then blocks cleanly on `control`'s
+        // Condvar until unlocked, cancelled (prompt closed), or device disconnected.
         let on_locked_access: esp_vault_fuse::fs::UnlockCallback = Arc::new(move || {
             if !cb_control.is_unlocked() {
-                try_spawn_unlock_prompt(Arc::clone(&cb_gate), true);
+                let visible = try_spawn_unlock_prompt(
+                    Arc::clone(&cb_gate),
+                    true,
+                    Some(Arc::clone(&cb_control)),
+                );
+                if !visible {
+                    // Prompt suppressed by short post-cancel cooldown or failed to spawn:
+                    // do not freeze the caller without a visible password dialog.
+                    cb_control.cancel_waiters();
+                }
             }
         });
 
@@ -961,7 +986,8 @@ pub fn run_daemon() -> Result<(), String> {
                         }
                         if st.config.auto_mount_on_connect {
                             st.prompted_for_current_connection = true;
-                            if try_spawn_unlock_prompt(Arc::clone(&st.prompt_gate), false) {
+                            let ctrl = st.mounted.as_ref().map(|m| Arc::clone(m.control()));
+                            if try_spawn_unlock_prompt(Arc::clone(&st.prompt_gate), false, ctrl) {
                                 st.log("Launching password unlock prompt...");
                             }
                         }

@@ -29,6 +29,7 @@ public:
     VaultStorage();
 
     bool init_sd();
+    void unmount_sd();
     StorageStatus get_status();
     bool is_unlocked() const { return state_ == proto::STATE_UNLOCKED; }
 

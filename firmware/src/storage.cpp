@@ -139,6 +139,14 @@ bool VaultStorage::init_sd() {
     return true;
 }
 
+void VaultStorage::unmount_sd() {
+    lock();
+    if (sd_mounted_) {
+        SD_MMC.end();
+        sd_mounted_ = false;
+    }
+}
+
 StorageStatus VaultStorage::get_status() {
     StorageStatus st{};
     if (!sd_mounted_) {

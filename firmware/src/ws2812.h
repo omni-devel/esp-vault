@@ -83,6 +83,35 @@ public:
         s.activity_boost = 0.45f;
     }
 
+    // Visual feedback while holding the button toward 5s Flash Mode (fast magenta pulse)
+    static void set_flash_countdown(bool active) {
+        StripState& s = state();
+        if (active) {
+            set_target(0, 230.0f, 40.0f, 255.0f, 0.55f, 0.20f, 1.0f);
+            set_target(1, 230.0f, 40.0f, 255.0f, 0.55f, 0.20f, 1.0f);
+        } else {
+            apply_host_target(s.host_state);
+            apply_vault_target(s.vault_state);
+        }
+    }
+
+    // Immediately pushes a steady distinct white-magenta color to both LEDs before
+    // handing the CPU over to ESP32 ROM UART Download Mode (blocking RMT flush).
+    static void show_flash_mode_solid() {
+        StripState& s = state();
+        if (!s.initialized) {
+            init();
+        }
+        if (!s.initialized || s.rmt == nullptr) return;
+        const uint8_t r = clamp_byte(255.0f * 0.14f);
+        const uint8_t g = clamp_byte(70.0f * 0.14f);
+        const uint8_t b = clamp_byte(255.0f * 0.14f);
+        for (int i = 0; i < WS2812B_COUNT; ++i) {
+            encode_grb(&s.rmt_buf[i * 24], r, g, b);
+        }
+        rmtWriteBlocking(s.rmt, s.rmt_buf, WS2812B_COUNT * 24);
+    }
+
     // Non-blocking 60 FPS animation tick — safe to call from loop(), PBKDF2, and UART waits
     static void tick() {
         StripState& s = state();

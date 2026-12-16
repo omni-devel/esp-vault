@@ -35,26 +35,35 @@ public:
             rmtSetTick(s.rmt, 100.0f);
             s.initialized = true;
             s.last_frame_ms = millis();
-            // Start dark so boot fades in smoothly
             for (int i = 0; i < WS2812B_COUNT; ++i) {
                 s.leds[i] = LedChannel{};
             }
-            set_host_state(HostLinkState::Disconnected);
-            set_vault_state(VaultLedState::NoSd);
+            apply_host_target(s.host_state);
+            apply_vault_target(s.vault_state);
             render(0.016f);
         }
+    }
+
+    // Temporarily releases GPIO 13 (SD DAT3/CS) as INPUT_PULLUP so SD_MMC.begin()
+    // sees DAT3=HIGH during CMD0 and initializes the microSD card in SD mode (not SPI).
+    static void suspend_for_sd_init() {
+        StripState& s = state();
+        if (s.initialized && s.rmt != nullptr) {
+            rmtDeinit(s.rmt);
+            s.rmt = nullptr;
+            s.initialized = false;
+        }
+        pinMode(PIN_WS2812B, INPUT_PULLUP);
+    }
+
+    static void resume_after_sd_init() {
+        init();
     }
 
     static void set_host_state(HostLinkState link) {
         StripState& s = state();
         s.host_state = link;
-        if (link == HostLinkState::Connected) {
-            // Crisp electric cyan — calm subtle glow when connected to PC
-            set_target(0, 0.0f, 195.0f, 255.0f, 4.0f, 0.55f, 0.80f);
-        } else {
-            // Warm amber — soft, pronounced pulse when not connected to PC
-            set_target(0, 255.0f, 110.0f, 0.0f, 2.2f, 0.04f, 0.92f);
-        }
+        apply_host_target(link);
     }
 
     static void set_vault_state(VaultLedState vst) {
@@ -143,6 +152,16 @@ private:
         ch.tgt_period = period_sec;
         ch.min_bri = min_bri;
         ch.max_bri = max_bri;
+    }
+
+    static void apply_host_target(HostLinkState link) {
+        if (link == HostLinkState::Connected) {
+            // Crisp electric cyan — calm subtle glow when connected to PC
+            set_target(0, 0.0f, 195.0f, 255.0f, 4.0f, 0.55f, 0.80f);
+        } else {
+            // Warm amber — soft, pronounced pulse when not connected to PC
+            set_target(0, 255.0f, 110.0f, 0.0f, 2.2f, 0.04f, 0.92f);
+        }
     }
 
     static void apply_vault_target(VaultLedState vst) {

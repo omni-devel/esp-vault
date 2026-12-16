@@ -99,16 +99,26 @@ bool VaultStorage::init_sd() {
     sd_total_bytes_ = 0;
     sd_used_bytes_ = 0;
 
-    // 1-bit SDMMC mode frees GPIO 4 (white flash LED).
-    // Try 40 MHz High-Speed clock first (~2x faster SD throughput), falling back to 20 MHz default.
+    // Ensure GPIO 13 (SD DAT3/CS) is released HIGH before SD_MMC.begin() so the microSD
+    // card enters SD mode instead of SPI mode!
+    Ws2812Strip::suspend_for_sd_init();
+    delay(10);
+
+    // 1-bit SDMMC mode frees GPIO 4 (white flash LED) and GPIO 13 after card init.
+    // Try 40 MHz High-Speed clock first (~2x faster SD throughput), cleanly calling SD_MMC.end()
+    // before falling back to 20 MHz default if needed.
     bool mounted = SD_MMC.begin("/sdcard", true, false, SDMMC_FREQ_HIGHSPEED, 8);
     if (!mounted) {
+        SD_MMC.end();
+        delay(20);
         mounted = SD_MMC.begin("/sdcard", true, false, SDMMC_FREQ_DEFAULT, 8);
     }
     if (!mounted || SD_MMC.cardType() == CARD_NONE) {
+        SD_MMC.end();
         sd_mounted_ = false;
         state_ = proto::STATE_NO_SD;
         Ws2812Strip::set_vault_state(VaultLedState::NoSd);
+        Ws2812Strip::resume_after_sd_init();
         return false;
     }
 
@@ -123,6 +133,9 @@ bool VaultStorage::init_sd() {
         state_ = proto::STATE_UNINITIALIZED;
         Ws2812Strip::set_vault_state(VaultLedState::Uninitialized);
     }
+
+    // Now that the SD card is locked into 1-bit SD mode, GPIO 13 (DAT3) is unused by SD_MMC
+    Ws2812Strip::resume_after_sd_init();
     return true;
 }
 

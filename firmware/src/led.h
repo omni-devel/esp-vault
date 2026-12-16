@@ -14,7 +14,9 @@ public:
         off();
         pinMode(PIN_FLASH_LED, OUTPUT);
         digitalWrite(PIN_FLASH_LED, LOW);
-        Ws2812Strip::init();
+        // NOTE: Do NOT start WS2812B on GPIO 13 before SD_MMC.begin()!
+        // GPIO 13 is wired to SD DAT3/CS on ESP32-CAM and must be HIGH during SD init.
+        pinMode(PIN_WS2812B, INPUT_PULLUP);
     }
 
     static inline void on() {

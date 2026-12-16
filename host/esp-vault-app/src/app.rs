@@ -2227,6 +2227,20 @@ impl EspVaultApp {
             return;
         }
 
+        let is_legacy_fw = self.volumes.iter().any(|v| v.id.is_empty());
+        if is_legacy_fw {
+            banner_card(
+                ui,
+                Icon::Chip,
+                theme::ACCENT_SOFT_BG,
+                theme::ACCENT,
+                theme::ACCENT_SOFT_FG,
+                "ESP32 is still running legacy firmware v1.x. Hold IO16 for 5s and run `esp-vault flash` to upgrade to v2.0 (lossless migration & multi-volume support).",
+                |_| {},
+            );
+            ui.add_space(12.0);
+        }
+
         let unmapped = self.unmapped_volumes();
         if !unmapped.is_empty() {
             banner_card(
@@ -2286,19 +2300,32 @@ impl EspVaultApp {
                     if idx > 0 {
                         ui.add_space(10.0);
                     }
-                    let prefix = format!("{}/", v.id);
-                    let file_cnt = self
-                        .entries
-                        .iter()
-                        .filter(|e| !e.is_dir && e.path.starts_with(&prefix))
-                        .count();
-                    let dir_cnt = self
-                        .entries
-                        .iter()
-                        .filter(|e| e.is_dir && e.path.starts_with(&prefix))
-                        .count();
+                    let (file_cnt, dir_cnt) = if v.id.is_empty() {
+                        (
+                            self.entries.iter().filter(|e| !e.is_dir).count(),
+                            self.entries.iter().filter(|e| e.is_dir).count(),
+                        )
+                    } else {
+                        let prefix = format!("{}/", v.id);
+                        (
+                            self.entries
+                                .iter()
+                                .filter(|e| !e.is_dir && e.path.starts_with(&prefix))
+                                .count(),
+                            self.entries
+                                .iter()
+                                .filter(|e| e.is_dir && e.path.starts_with(&prefix))
+                                .count(),
+                        )
+                    };
                     let is_vol_mounted = self.mounted_volumes.contains(&v.id);
-                    let saved_path = self.volume_mounts.get(&v.id).cloned();
+                    let saved_path = self.volume_mounts.get(&v.id).cloned().or_else(|| {
+                        if v.id.is_empty() {
+                            self.config.configured_mount_point().map(str::to_string)
+                        } else {
+                            None
+                        }
+                    });
 
                     egui::Frame::new()
                         .fill(theme::BG_SUBTLE)
@@ -2346,8 +2373,13 @@ impl EspVaultApp {
                                             .color(theme::TEXT_PRIMARY),
                                     );
                                     ui.add_space(4.0);
+                                    let id_badge = if v.id.is_empty() {
+                                        "Legacy v1.x".to_string()
+                                    } else {
+                                        format!("ID: {}", v.id)
+                                    };
                                     ui.label(
-                                        egui::RichText::new(format!("ID: {}", v.id))
+                                        egui::RichText::new(id_badge)
                                             .monospace()
                                             .size(11.5)
                                             .color(theme::TEXT_MUTED),
@@ -2489,7 +2521,9 @@ impl EspVaultApp {
 
                             // Bottom row: Rename & Delete volume
                             ui.horizontal(|ui| {
-                                if self.renaming_volume_id.as_deref() != Some(v.id.as_str()) {
+                                if !v.id.is_empty()
+                                    && self.renaming_volume_id.as_deref() != Some(v.id.as_str())
+                                {
                                     if button(ui, !self.busy, BtnStyle::Ghost, "Rename").clicked() {
                                         self.renaming_volume_id = Some(v.id.clone());
                                         self.rename_volume_input = v.label.clone();

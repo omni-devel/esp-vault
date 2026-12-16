@@ -353,7 +353,8 @@ impl DaemonState {
     fn mount_volume(&mut self, vol_id: &str, unlocked: bool) -> Result<(), String> {
         let path = if vol_id.is_empty() {
             self.config
-                .configured_mount_point()
+                .mount_point_for("")
+                .or_else(|| self.config.configured_mount_point())
                 .map(str::to_string)
                 .ok_or_else(|| "No mount directory configured on this computer yet.".to_string())?
         } else {
@@ -462,7 +463,8 @@ impl DaemonState {
         let vol_ids: Vec<String> = self.volumes.iter().map(|v| v.id.clone()).collect();
         for vid in vol_ids {
             let has_path = if vid.is_empty() {
-                self.config.configured_mount_point().is_some()
+                self.config.mount_point_for("").is_some()
+                    || self.config.configured_mount_point().is_some()
             } else {
                 self.config.mount_point_for(&vid).is_some()
             };

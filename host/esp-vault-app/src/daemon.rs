@@ -968,13 +968,45 @@ pub fn run_daemon() -> Result<(), String> {
                     }
                 }
 
-                // Lightweight non-blocking heartbeat every 4s so ESP32 WS2812B LED 0
-                // accurately reflects an active PC daemon connection without contending with FUSE.
-                if last_heartbeat.elapsed() >= Duration::from_secs(4) {
+                // Lightweight non-blocking heartbeat & hardware lock-button sync:
+                // - While unlocked: poll RAM-cached GET_STATUS (~0.5ms) every 1s so pressing
+                //   the external hardware Lock button on ESP32 immediately wipes host FUSE RAM
+                //   and arms the locked gatekeeper.
+                // - While locked: send a lightweight PING every 4s to keep WS2812B LED 0 active.
+                let is_unlocked = {
+                    let st = poll_state.lock();
+                    st.device_status.as_ref().map(|s| s.state) == Some(VaultState::Unlocked)
+                        || st
+                            .mounted
+                            .as_ref()
+                            .map(|m| m.control().is_unlocked())
+                            .unwrap_or(false)
+                };
+                let poll_interval = if is_unlocked {
+                    Duration::from_secs(1)
+                } else {
+                    Duration::from_secs(4)
+                };
+                if last_heartbeat.elapsed() >= poll_interval {
                     last_heartbeat = Instant::now();
                     if let Some(ref c) = connected_client {
                         if let Some(mut guard) = c.try_lock() {
-                            let _ = guard.ping();
+                            if is_unlocked {
+                                if let Ok(dev_st) = guard.get_status() {
+                                    if dev_st.state != VaultState::Unlocked {
+                                        let mut st = poll_state.lock();
+                                        if let Some(ref m) = st.mounted {
+                                            m.mark_locked();
+                                        }
+                                        st.session_expires_at = None;
+                                        st.entries.clear();
+                                        st.device_status = Some(dev_st);
+                                        st.log("Vault locked via hardware button on ESP32 (RAM buffers wiped, gatekeeper armed).");
+                                    }
+                                }
+                            } else {
+                                let _ = guard.ping();
+                            }
                         }
                     }
                 }

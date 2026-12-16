@@ -30,6 +30,7 @@ public:
 
     bool init_sd();
     StorageStatus get_status();
+    bool is_unlocked() const { return state_ == proto::STATE_UNLOCKED; }
 
     proto::Status init_vault(const uint8_t* pw, size_t pw_len);
     proto::Status unlock(const uint8_t* pw, size_t pw_len);

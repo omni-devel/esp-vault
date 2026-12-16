@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <esp32-hal-bt.h>
 #include <esp32-hal-cpu.h>
+#include "button.h"
 #include "led.h"
 #include "protocol.h"
 #include "storage.h"
@@ -9,7 +10,7 @@ static VaultStorage vault;
 static proto::Frame rx_frame;
 static uint8_t tx_buf[proto::MAX_PAYLOAD];
 
-static const char* FW_VERSION = "1.2.0";
+static const char* FW_VERSION = "1.3.0";
 static const char* BOARD_NAME = "ESP32-CAM-AI-Thinker";
 
 static constexpr uint32_t HOST_LINK_TIMEOUT_MS = 10000;
@@ -291,6 +292,7 @@ void setup() {
     btStop(); // Disable unused Bluetooth radio to save power, heat, and ~30 KB RAM
 
     StatusLed::init();
+    LockButton::init();
     Serial.setRxBufferSize(10240);
     Serial.setTxBufferSize(10240);
     // 921600 baud provides rock-solid framing across CH340/CP2102 USB-UART bridges
@@ -302,6 +304,15 @@ void setup() {
 
 void loop() {
     StatusLed::tick();
+    if (LockButton::poll_pressed()) {
+        if (vault.is_unlocked()) {
+            vault.lock();
+        } else {
+            // Brief visual confirmation that the lock button was pressed while already locked
+            StatusLed::blink(1, 50, 0);
+            Ws2812Strip::pulse_activity();
+        }
+    }
     if (host_connected && (millis() - last_host_frame_ms > HOST_LINK_TIMEOUT_MS)) {
         host_connected = false;
         Ws2812Strip::set_host_state(HostLinkState::Disconnected);

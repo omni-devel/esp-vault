@@ -58,6 +58,8 @@ You will need:
    - **`DIN`** → ESP32-CAM **`GPIO 13`** (`IO13`, optional 330 Ω series resistor)
    - **LED 1 (index 0 — PC Link)**: Warm Amber = waiting/disconnected, Electric Cyan = connected to PC daemon.
    - **LED 2 (index 1 — Vault Status)**: Crimson = no SD, Violet = uninitialized, Ruby Red = locked, Sky Blue = verifying password, Emerald Green = unlocked.
+4. *(Optional)* An **external hardware Lock button** (momentary push-button, no resistor needed):
+   - Wire between **`GPIO 16` (`IO16`)** and **`GND`** on ESP32-CAM. Pressing it immediately wipes the AES key on ESP32 and locks the Linux FUSE mountpoint within `< 1s`.
 
 ### Step 2: Install System Dependencies (Linux)
 Make sure **Rust**, **FUSE3**, and **PlatformIO** are installed:
@@ -199,7 +201,8 @@ esp-vault/
 │       ├── crypto.{h,cpp}     # TRNG, NVS pepper/fails, PBKDF2-HMAC-SHA256, AES-256-GCM
 │       ├── storage.{h,cpp}    # 1-bit SD_MMC, encrypted index, 8 KB chunks & f_mkfs
 │       ├── led.h              # Non-blocking built-in LED blinker (GPIO 33)
-│       └── ws2812.h           # Hardware RMT WS2812B 2-LED smooth breathing strip (GPIO 13)
+│       ├── ws2812.h           # Hardware RMT WS2812B 2-LED smooth breathing strip (GPIO 13)
+│       └── button.h           # Debounced external hardware Lock button (GPIO 16 -> GND)
 ├── host/
 │   ├── esp-vault-core/        # Serial protocol, PortCache auto-discovery, config & IPC
 │   ├── esp-vault-fuse/        # Pure-Rust FUSE driver (fuser, no libfuse3-dev needed)

@@ -77,6 +77,13 @@ pub enum CliCommand {
         #[arg(long)]
         yes: bool,
     },
+    /// Flash firmware.bin over USB after holding the ESP32 IO16 button for 5s (brick-proof OTA)
+    Flash {
+        #[arg(short, long)]
+        port: Option<String>,
+        /// Path to firmware.bin (defaults to firmware/.pio/build/esp32cam/firmware.bin)
+        firmware: Option<PathBuf>,
+    },
 }
 
 fn read_password_prompt(prompt: &str) -> Result<String, String> {
@@ -271,6 +278,90 @@ pub fn run_cli(cmd: CliCommand) -> Result<(), String> {
             client.format_sd(regen_pepper).map_err(|e| e.to_string())?;
             println!("SD card formatted and vault reset.");
             Ok(())
+        }
+        CliCommand::Flash { port, firmware } => {
+            use std::io::Write;
+            let fw_path = match firmware {
+                Some(p) => p,
+                None => {
+                    let cwd_candidate = PathBuf::from("firmware/.pio/build/esp32cam/firmware.bin");
+                    let repo_candidate = PathBuf::from(concat!(
+                        env!("CARGO_MANIFEST_DIR"),
+                        "/../../firmware/.pio/build/esp32cam/firmware.bin"
+                    ));
+                    if cwd_candidate.exists() {
+                        cwd_candidate
+                    } else {
+                        repo_candidate
+                    }
+                }
+            };
+            let fw_bytes = std::fs::read(&fw_path).map_err(|e| {
+                format!(
+                    "Could not read firmware file '{}': {}",
+                    fw_path.display(),
+                    e
+                )
+            })?;
+
+            // Pause background daemon automatically if active so it releases the serial port
+            let daemon_was_active = std::process::Command::new("systemctl")
+                .args(["--user", "is-active", "--quiet", "esp-vaultd.service"])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if daemon_was_active {
+                let _ = std::process::Command::new("systemctl")
+                    .args(["--user", "stop", "esp-vaultd.service"])
+                    .status();
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+
+            let flash_res = (|| -> Result<(), String> {
+                let mut client = open_or_discover(port)?;
+                println!(
+                    "Flashing {} ({:.1} KB) to {}...",
+                    fw_path.display(),
+                    fw_bytes.len() as f64 / 1024.0,
+                    client.port_name()
+                );
+                client
+                    .ota_flash(&fw_bytes, |done, total| {
+                        let pct = (done * 100) / total.max(1);
+                        let filled = (pct * 24) / 100;
+                        let bar = format!(
+                            "{}{}",
+                            "█".repeat(filled),
+                            "░".repeat(24usize.saturating_sub(filled))
+                        );
+                        print!(
+                            "\r  [{}] {:3}% ({:.0} / {:.0} KB)",
+                            bar,
+                            pct,
+                            done as f64 / 1024.0,
+                            total as f64 / 1024.0
+                        );
+                        let _ = std::io::stdout().flush();
+                    })
+                    .map_err(|e| {
+                        println!();
+                        if matches!(e, esp_vault_core::VaultError::Locked) {
+                            "ESP32 rejected flash: hold the IO16 button for 5 seconds until LEDs turn magenta, then retry.".to_string()
+                        } else {
+                            e.to_string()
+                        }
+                    })?;
+                println!("\nFlash verified (CRC-32 OK)! ESP32-CAM is rebooting into the new firmware.");
+                Ok(())
+            })();
+
+            if daemon_was_active {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                let _ = std::process::Command::new("systemctl")
+                    .args(["--user", "start", "esp-vaultd.service"])
+                    .status();
+            }
+            flash_res
         }
     }
 }

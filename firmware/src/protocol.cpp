@@ -19,7 +19,7 @@ static void ensure_crc32_table() {
     crc32_table_ready = true;
 }
 
-static inline uint32_t crc32_update(uint32_t crc, const uint8_t* data, size_t len) {
+uint32_t crc32_step(uint32_t crc, const uint8_t* data, size_t len) {
     ensure_crc32_table();
     for (size_t i = 0; i < len; ++i) {
         crc = crc32_table[(crc ^ data[i]) & 0xFFU] ^ (crc >> 8);
@@ -28,7 +28,7 @@ static inline uint32_t crc32_update(uint32_t crc, const uint8_t* data, size_t le
 }
 
 uint32_t crc32_calc(const uint8_t* data, size_t len) {
-    return ~crc32_update(0xFFFFFFFFUL, data, len);
+    return ~crc32_step(0xFFFFFFFFUL, data, len);
 }
 
 uint32_t crc32_frame(uint8_t code, uint8_t seq, uint16_t len, const uint8_t* payload) {
@@ -37,9 +37,9 @@ uint32_t crc32_frame(uint8_t code, uint8_t seq, uint16_t len, const uint8_t* pay
     hdr[1] = seq;
     hdr[2] = static_cast<uint8_t>(len & 0xFFU);
     hdr[3] = static_cast<uint8_t>((len >> 8) & 0xFFU);
-    uint32_t crc = crc32_update(0xFFFFFFFFUL, hdr, 4);
+    uint32_t crc = crc32_step(0xFFFFFFFFUL, hdr, 4);
     if (payload && len > 0) {
-        crc = crc32_update(crc, payload, len);
+        crc = crc32_step(crc, payload, len);
     }
     return ~crc;
 }

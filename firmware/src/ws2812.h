@@ -122,23 +122,16 @@ public:
         }
     }
 
-    // Immediately pushes a steady distinct magenta color to both LEDs before
-    // handing the CPU over to ESP32 ROM UART Download Mode (blocking RMT flush).
-    static void show_flash_mode_solid() {
+    // Steady bright magenta-violet indicator while USB Flash Mode is armed and waiting for `esp-vault flash`
+    static void set_flash_mode_active(bool active) {
         StripState& s = state();
-        if (!s.initialized) {
-            init();
+        if (active) {
+            set_target(0, 255.0f, 35.0f, 220.0f, 1.4f, 0.70f, 1.0f);
+            set_target(1, 255.0f, 35.0f, 220.0f, 1.4f, 0.70f, 1.0f);
+        } else {
+            apply_host_target(s.host_state);
+            apply_vault_target(s.vault_state);
         }
-        if (!s.initialized || s.rmt == nullptr) return;
-        float g = current_global_brightness();
-        if (g < 0.10f) g = 0.10f;
-        const uint8_t r = clamp_byte(255.0f * g);
-        const uint8_t gr = clamp_byte(70.0f * g);
-        const uint8_t b = clamp_byte(255.0f * g);
-        for (int i = 0; i < WS2812B_COUNT; ++i) {
-            encode_grb(&s.rmt_buf[i * 24], r, gr, b);
-        }
-        rmtWriteBlocking(s.rmt, s.rmt_buf, WS2812B_COUNT * 24);
     }
 
     // Non-blocking 60 FPS animation tick — safe to call from loop(), PBKDF2, and UART waits

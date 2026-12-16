@@ -103,6 +103,7 @@ impl VaultClient {
                 | Command::ListIndex
                 | Command::ReadChunk
                 | Command::WriteChunk
+                | Command::OtaChunk
         )
     }
 
@@ -478,6 +479,39 @@ impl VaultClient {
         req.extend_from_slice(&mode.to_le_bytes());
         req.extend_from_slice(&mtime.to_le_bytes());
         self.send_and_recv(Command::Setattr, &req, Duration::from_secs(5))?;
+        Ok(())
+    }
+
+    /// Streams a compiled `firmware.bin` over USB UART into ESP32's inactive OTA slot.
+    /// Requires the user to have physically held the IO16 button for >= 5s (Flash Mode).
+    pub fn ota_flash<F: FnMut(usize, usize)>(
+        &mut self,
+        firmware: &[u8],
+        mut on_progress: F,
+    ) -> Result<()> {
+        if firmware.is_empty() {
+            return Err(VaultError::InvalidArgs);
+        }
+        let total_size = firmware.len() as u32;
+        let expected_crc = crc32fast::hash(firmware);
+
+        let mut begin_req = [0u8; 8];
+        begin_req[0..4].copy_from_slice(&total_size.to_le_bytes());
+        begin_req[4..8].copy_from_slice(&expected_crc.to_le_bytes());
+        // Update.begin erases the target OTA flash partition (~1-3s)
+        self.send_and_recv(Command::OtaBegin, &begin_req, Duration::from_secs(15))?;
+
+        let mut offset = 0usize;
+        for chunk in firmware.chunks(CHUNK_SIZE) {
+            let mut req = Vec::with_capacity(4 + chunk.len());
+            req.extend_from_slice(&(offset as u32).to_le_bytes());
+            req.extend_from_slice(chunk);
+            self.send_and_recv(Command::OtaChunk, &req, Duration::from_secs(6))?;
+            offset += chunk.len();
+            on_progress(offset, firmware.len());
+        }
+
+        self.send_and_recv(Command::OtaEnd, &[], Duration::from_secs(10))?;
         Ok(())
     }
 }

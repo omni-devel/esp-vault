@@ -30,6 +30,11 @@ enum Cmd : uint8_t {
     CMD_DELETE          = 0x26,
     CMD_RENAME          = 0x27,
     CMD_SETATTR         = 0x28,
+
+    // Brick-proof USB Serial OTA (strictly gated by physical 5s button hold)
+    CMD_OTA_BEGIN       = 0x30,
+    CMD_OTA_CHUNK       = 0x31,
+    CMD_OTA_END         = 0x32,
 };
 
 enum Status : uint8_t {
@@ -63,6 +68,7 @@ struct Frame {
     uint8_t payload[MAX_PAYLOAD];
 };
 
+uint32_t crc32_step(uint32_t crc, const uint8_t* data, size_t len);
 uint32_t crc32_calc(const uint8_t* data, size_t len);
 uint32_t crc32_frame(uint8_t code, uint8_t seq, uint16_t len, const uint8_t* payload);
 

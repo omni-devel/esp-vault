@@ -29,6 +29,10 @@ pub enum Command {
     Delete = 0x26,
     Rename = 0x27,
     Setattr = 0x28,
+
+    OtaBegin = 0x30,
+    OtaChunk = 0x31,
+    OtaEnd = 0x32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

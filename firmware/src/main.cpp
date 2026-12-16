@@ -1,76 +1,36 @@
 #include <Arduino.h>
+#include <Update.h>
 #include <esp32-hal-bt.h>
 #include <esp32-hal-cpu.h>
-#include <esp32/rom/ets_sys.h>
-#include <esp32/rom/uart.h>
-#include <soc/dport_reg.h>
 #include <soc/rtc_cntl_reg.h>
 #include <soc/soc.h>
-#include <soc/timer_group_reg.h>
-#include <soc/timer_group_struct.h>
 #include "button.h"
 #include "led.h"
 #include "protocol.h"
 #include "storage.h"
 
-extern "C" {
-void UartDwnLdProc(uint8_t* buf);
-}
-
 static VaultStorage vault;
 static proto::Frame rx_frame;
 static uint8_t tx_buf[proto::MAX_PAYLOAD];
 
-static const char* FW_VERSION = "1.4.0";
+static const char* FW_VERSION = "1.5.0";
 static const char* BOARD_NAME = "ESP32-CAM-AI-Thinker";
 
-// Runs on PRO_CPU (Core 0) to cleanly hand ESP32 over to the ROM UART bootloader
-// (`UartDwnLdProc`) so `esptool.py` / PlatformIO can flash without shorting IO0.
-static void rom_download_task(void* /*arg*/) {
-    // 1. Stall APP_CPU (Core 1) so FreeRTOS tasks cannot touch RAM/peripherals
-    DPORT_SET_PERI_REG_MASK(DPORT_APPCPU_CTRL_A_REG, DPORT_APPCPU_RUNSTALL);
-
-    // 2. Disable TIMG0, TIMG1, and RTC watchdogs so flashing never resets mid-write
-    TIMERG0.wdt_wprotect = TIMG_WDT_WKEY_VALUE;
-    TIMERG0.wdt_config0.en = 0;
-    TIMERG0.wdt_wprotect = 0;
-
-    TIMERG1.wdt_wprotect = TIMG_WDT_WKEY_VALUE;
-    TIMERG1.wdt_config0.en = 0;
-    TIMERG1.wdt_wprotect = 0;
-
-    REG_WRITE(RTC_CNTL_WDTWPROTECT_REG, RTC_CNTL_WDT_WKEY_VALUE);
-    REG_CLR_BIT(RTC_CNTL_WDTCONFIG0_REG, RTC_CNTL_WDT_EN);
-    REG_WRITE(RTC_CNTL_WDTWPROTECT_REG, 0);
-
-    // 3. Tear down Arduino/IDF UART0 driver and mask all CPU interrupts
-    Serial.end();
-    ets_isr_mask(0xFFFFFFFFUL);
-
-    // 4. Re-initialize UART0 using ESP32 ROM routines at 115200 baud (80 MHz APB)
-    uartAttach();
-    Uart_Init(0, 80000000UL);
-    uart_div_modify(0, (80000000UL << 4) / 115200UL);
-    ets_isr_unmask(1UL << ETS_UART0_INUM);
-
-    // 5. Enter ESP32 ROM UART download loop (never returns)
-    static uint8_t dl_buf[0x2000];
-    for (;;) {
-        UartDwnLdProc(dl_buf);
-    }
-}
+// Native brick-proof USB Serial OTA state (strictly gated by physical 5s button hold!)
+static bool flash_mode_active = false;
+static bool ota_in_progress = false;
+static uint32_t ota_total_size = 0;
+static uint32_t ota_expected_crc = 0;
+static uint32_t ota_written = 0;
+static uint32_t ota_running_crc = 0xFFFFFFFFUL;
 
 static void enter_flash_mode() {
     vault.unmount_sd();
+    flash_mode_active = true;
+    ota_in_progress = false;
+    ota_written = 0;
     StatusLed::on();
-    Ws2812Strip::show_flash_mode_solid();
-    delay(40);
-
-    // ROM UART0 ISR maps to PRO_CPU (Core 0)
-    xTaskCreatePinnedToCore(rom_download_task, "rom_dl", 4096, nullptr, configMAX_PRIORITIES - 1, nullptr, 0);
-    for (;;) {
-        delay(1000);
-    }
+    Ws2812Strip::set_flash_mode_active(true);
 }
 
 static constexpr uint32_t HOST_LINK_TIMEOUT_MS = 10000;
@@ -330,6 +290,90 @@ static void handle_frame(const proto::Frame& f) {
             break;
         }
 
+        case proto::CMD_OTA_BEGIN: {
+            if (!flash_mode_active) {
+                proto::send_response(proto::STATUS_ERR_LOCKED, f.seq);
+                break;
+            }
+            if (f.len != 8) {
+                proto::send_response(proto::STATUS_ERR_INVALID_ARGS, f.seq);
+                break;
+            }
+            if (ota_in_progress) {
+                Update.abort();
+                ota_in_progress = false;
+            }
+            ota_total_size = proto::read_u32_le(f.payload);
+            ota_expected_crc = proto::read_u32_le(f.payload + 4);
+            ota_written = 0;
+            ota_running_crc = 0xFFFFFFFFUL;
+            if (ota_total_size == 0 || !Update.begin(ota_total_size, U_FLASH)) {
+                proto::send_response(proto::STATUS_ERR_IO, f.seq);
+                break;
+            }
+            ota_in_progress = true;
+            proto::send_response(proto::STATUS_OK, f.seq);
+            break;
+        }
+
+        case proto::CMD_OTA_CHUNK: {
+            if (!flash_mode_active || !ota_in_progress) {
+                proto::send_response(proto::STATUS_ERR_LOCKED, f.seq);
+                break;
+            }
+            if (f.len < 4) {
+                proto::send_response(proto::STATUS_ERR_INVALID_ARGS, f.seq);
+                break;
+            }
+            uint32_t offset = proto::read_u32_le(f.payload);
+            uint16_t dlen = static_cast<uint16_t>(f.len - 4);
+            // Idempotent ACK handling if host retransmitted the previous chunk
+            if (offset + dlen <= ota_written) {
+                proto::send_response(proto::STATUS_OK, f.seq);
+                break;
+            }
+            if (offset != ota_written || ota_written + dlen > ota_total_size) {
+                proto::send_response(proto::STATUS_ERR_INVALID_ARGS, f.seq);
+                break;
+            }
+            Ws2812Strip::pulse_activity(60);
+            size_t w = Update.write(const_cast<uint8_t*>(f.payload + 4), dlen);
+            if (w != dlen) {
+                Update.abort();
+                ota_in_progress = false;
+                proto::send_response(proto::STATUS_ERR_IO, f.seq);
+                break;
+            }
+            ota_running_crc = proto::crc32_step(ota_running_crc, f.payload + 4, dlen);
+            ota_written += dlen;
+            proto::send_response(proto::STATUS_OK, f.seq);
+            break;
+        }
+
+        case proto::CMD_OTA_END: {
+            if (!flash_mode_active || !ota_in_progress) {
+                proto::send_response(proto::STATUS_ERR_LOCKED, f.seq);
+                break;
+            }
+            uint32_t final_crc = ~ota_running_crc;
+            if (ota_written != ota_total_size || final_crc != ota_expected_crc) {
+                Update.abort();
+                ota_in_progress = false;
+                proto::send_response(proto::STATUS_ERR_CRC, f.seq);
+                break;
+            }
+            if (!Update.end(true)) {
+                ota_in_progress = false;
+                proto::send_response(proto::STATUS_ERR_IO, f.seq);
+                break;
+            }
+            ota_in_progress = false;
+            proto::send_response(proto::STATUS_OK, f.seq);
+            delay(150);
+            esp_restart();
+            break;
+        }
+
         default:
             proto::send_response(proto::STATUS_ERR_UNKNOWN_CMD, f.seq);
             break;
@@ -372,24 +416,35 @@ void loop() {
     StatusLed::tick();
     switch (LockButton::poll()) {
         case ButtonEvent::SingleClick:
-            if (vault.is_unlocked()) {
+            if (flash_mode_active && !ota_in_progress) {
+                // Short click exits accidental Flash Mode and reboots cleanly
+                esp_restart();
+            } else if (vault.is_unlocked()) {
                 vault.lock();
             } else {
                 StatusLed::blink(1, 50, 0);
             }
             break;
         case ButtonEvent::DoubleClick:
-            Ws2812Strip::cycle_brightness();
-            StatusLed::blink(1, 25, 0);
+            if (!flash_mode_active) {
+                Ws2812Strip::cycle_brightness();
+                StatusLed::blink(1, 25, 0);
+            }
             break;
         case ButtonEvent::HoldProgress:
-            Ws2812Strip::set_flash_countdown(true);
+            if (!flash_mode_active) {
+                Ws2812Strip::set_flash_countdown(true);
+            }
             break;
         case ButtonEvent::ReleasedEarly:
-            Ws2812Strip::set_flash_countdown(false);
+            if (!flash_mode_active) {
+                Ws2812Strip::set_flash_countdown(false);
+            }
             break;
         case ButtonEvent::LongHoldFlash:
-            enter_flash_mode();
+            if (!flash_mode_active) {
+                enter_flash_mode();
+            }
             break;
         case ButtonEvent::None:
             break;

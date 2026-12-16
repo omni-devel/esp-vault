@@ -1,3 +1,4 @@
+use esp_vault_core::protocol::CHUNK_SIZE;
 use esp_vault_core::{VaultClient, VaultEntry, VaultError};
 use fuser::{
     FileAttr, FileType, Filesystem, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty,
@@ -132,6 +133,32 @@ impl Drop for Node {
     }
 }
 
+struct ActiveStreamWrite {
+    ino: u64,
+    file_id: u32,
+    chunks_sent: u32,
+    bytes_sent: usize,
+    pending: Vec<u8>,
+}
+
+impl Drop for ActiveStreamWrite {
+    fn drop(&mut self) {
+        self.pending.zeroize();
+    }
+}
+
+struct ReadChunkCache {
+    ino: u64,
+    chunk_idx: u32,
+    data: Vec<u8>,
+}
+
+impl Drop for ReadChunkCache {
+    fn drop(&mut self) {
+        self.data.zeroize();
+    }
+}
+
 pub struct EspVaultFs {
     client: Arc<Mutex<VaultClient>>,
     control: Arc<VaultFsControl>,
@@ -142,6 +169,8 @@ pub struct EspVaultFs {
     nodes: HashMap<u64, Node>,
     path_to_ino: HashMap<String, u64>,
     index_loaded: bool,
+    active_write: Option<ActiveStreamWrite>,
+    read_cache: Option<ReadChunkCache>,
 }
 
 impl EspVaultFs {
@@ -163,6 +192,8 @@ impl EspVaultFs {
             nodes: HashMap::new(),
             path_to_ino: HashMap::new(),
             index_loaded: false,
+            active_write: None,
+            read_cache: None,
         };
 
         fs.reset_to_root();
@@ -173,7 +204,9 @@ impl EspVaultFs {
     }
 
     fn reset_to_root(&mut self) {
-        // Dropping old nodes zeroizes all decrypted RAM buffers via Node::drop.
+        // Dropping nodes, stream buffers & chunk cache zeroizes all decrypted RAM buffers.
+        self.active_write = None;
+        self.read_cache = None;
         self.nodes.clear();
         self.path_to_ino.clear();
         self.next_ino = 2;
@@ -372,7 +405,49 @@ impl EspVaultFs {
         Ok(())
     }
 
+    /// Finalizes any open streaming write to ESP32 (sends final <8KB tail + WRITE_END).
+    fn finish_active_write(&mut self) -> Result<(), i32> {
+        let Some(mut w) = self.active_write.take() else {
+            return Ok(());
+        };
+        {
+            let mut c = self.client.lock();
+            if !w.pending.is_empty() {
+                c.write_chunk(w.file_id, w.chunks_sent, &w.pending)
+                    .map_err(err_to_errno)?;
+                w.bytes_sent += w.pending.len();
+                w.chunks_sent += 1;
+                w.pending.zeroize();
+                w.pending.clear();
+            }
+            c.write_end(w.file_id, w.bytes_sent as u32)
+                .map_err(err_to_errno)?;
+        }
+        if let Some(n) = self.nodes.get_mut(&w.ino) {
+            n.device_id = w.file_id;
+            n.size = w.bytes_sent as u32;
+            n.dirty = false;
+        }
+        if self
+            .read_cache
+            .as_ref()
+            .map(|rc| rc.ino == w.ino)
+            .unwrap_or(false)
+        {
+            self.read_cache = None;
+        }
+        Ok(())
+    }
+
     fn flush_node(&mut self, ino: u64) -> Result<(), i32> {
+        if self
+            .active_write
+            .as_ref()
+            .map(|w| w.ino == ino)
+            .unwrap_or(false)
+        {
+            return self.finish_active_write();
+        }
         let (dirty, rel_path, mode, mtime, payload) = {
             let n = self.nodes.get(&ino).ok_or(ENOENT)?;
             if !n.dirty || n.is_dir {
@@ -384,6 +459,8 @@ impl EspVaultFs {
         if !dirty {
             return Ok(());
         }
+        // Finalize any other file's streaming write before starting a new write_file
+        self.finish_active_write()?;
         let dev_id = {
             let mut c = self.client.lock();
             c.write_file(&rel_path, mode, mtime, &payload)
@@ -393,6 +470,14 @@ impl EspVaultFs {
             n.device_id = dev_id;
             n.size = payload.len() as u32;
             n.dirty = false;
+        }
+        if self
+            .read_cache
+            .as_ref()
+            .map(|rc| rc.ino == ino)
+            .unwrap_or(false)
+        {
+            self.read_cache = None;
         }
         Ok(())
     }
@@ -494,10 +579,28 @@ impl Filesystem for EspVaultFs {
             return;
         }
 
-        if size.is_some() {
-            if let Err(e) = self.ensure_loaded(ino) {
-                reply.error(e);
-                return;
+        if let Some(new_sz) = size {
+            if self
+                .active_write
+                .as_ref()
+                .map(|w| w.ino == ino)
+                .unwrap_or(false)
+            {
+                let _ = self.finish_active_write();
+            }
+            if self
+                .read_cache
+                .as_ref()
+                .map(|rc| rc.ino == ino)
+                .unwrap_or(false)
+            {
+                self.read_cache = None;
+            }
+            if new_sz > 0 {
+                if let Err(e) = self.ensure_loaded(ino) {
+                    reply.error(e);
+                    return;
+                }
             }
         }
 
@@ -726,11 +829,11 @@ impl Filesystem for EspVaultFs {
             reply.error(e);
             return;
         }
-        if let Err(e) = self.ensure_loaded(ino) {
-            reply.error(e);
-            return;
+        match self.nodes.get(&ino) {
+            Some(n) if !n.is_dir => reply.opened(ino, 0),
+            Some(_) => reply.error(EINVAL),
+            None => reply.error(ENOENT),
         }
-        reply.opened(ino, 0);
     }
 
     fn read(
@@ -748,18 +851,110 @@ impl Filesystem for EspVaultFs {
             reply.error(e);
             return;
         }
-        if let Err(e) = self.ensure_loaded(ino) {
-            reply.error(e);
+        if self
+            .active_write
+            .as_ref()
+            .map(|w| w.ino == ino)
+            .unwrap_or(false)
+        {
+            if let Err(e) = self.finish_active_write() {
+                reply.error(e);
+                return;
+            }
+        }
+
+        let (has_ram_data, dev_id, file_size) = {
+            let Some(n) = self.nodes.get(&ino) else {
+                reply.error(ENOENT);
+                return;
+            };
+            if n.is_dir {
+                reply.error(EINVAL);
+                return;
+            }
+            (n.data.is_some(), n.device_id, n.size as usize)
+        };
+
+        let start = offset.max(0) as usize;
+        if start >= file_size || size == 0 {
+            reply.data(&[]);
             return;
         }
-        let Some(n) = self.nodes.get(&ino) else {
-            reply.error(ENOENT);
+        let end = (start + size as usize).min(file_size);
+
+        // Fast path: already cached in RAM (e.g. small SSH key or edited buffer)
+        if has_ram_data {
+            if let Some(n) = self.nodes.get(&ino) {
+                let data = n.data.as_deref().unwrap_or(&[]);
+                let s = start.min(data.len());
+                let e = end.min(data.len());
+                reply.data(&data[s..e]);
+                return;
+            }
+        }
+
+        if dev_id == 0 {
+            reply.data(&[]);
             return;
-        };
-        let data = n.data.as_deref().unwrap_or(&[]);
-        let start = (offset.max(0) as usize).min(data.len());
-        let end = (start + size as usize).min(data.len());
-        reply.data(&data[start..end]);
+        }
+
+        // Stream only the exact 8 KB chunk(s) covering [start..end] so file managers
+        // display smooth real-time progress when copying files FROM ESP-Vault!
+        let mut out = Vec::with_capacity(end - start);
+        let mut pos = start;
+        while pos < end {
+            let chunk_idx = (pos / CHUNK_SIZE) as u32;
+            let in_chunk_off = pos % CHUNK_SIZE;
+
+            let cache_hit = self
+                .read_cache
+                .as_ref()
+                .map(|rc| rc.ino == ino && rc.chunk_idx == chunk_idx)
+                .unwrap_or(false);
+
+            if !cache_hit {
+                let (chunk_data, total_sz, is_last) = {
+                    let mut c = self.client.lock();
+                    match c.read_chunk(dev_id, chunk_idx) {
+                        Ok(res) => res,
+                        Err(e) => {
+                            out.zeroize();
+                            reply.error(err_to_errno(e));
+                            return;
+                        }
+                    }
+                };
+                // Small files (<= 8 KB, e.g. SSH keys) stay cached in Node.data
+                if chunk_idx == 0 && is_last && total_sz <= CHUNK_SIZE {
+                    if let Some(n) = self.nodes.get_mut(&ino) {
+                        n.size = chunk_data.len() as u32;
+                        n.data = Some(chunk_data.clone());
+                    }
+                }
+                self.read_cache = Some(ReadChunkCache {
+                    ino,
+                    chunk_idx,
+                    data: chunk_data,
+                });
+            }
+
+            let Some(ref rc) = self.read_cache else {
+                break;
+            };
+            if in_chunk_off >= rc.data.len() {
+                break;
+            }
+            let avail = rc.data.len() - in_chunk_off;
+            let take = (end - pos).min(avail);
+            out.extend_from_slice(&rc.data[in_chunk_off..in_chunk_off + take]);
+            pos += take;
+            if take == 0 {
+                break;
+            }
+        }
+
+        reply.data(&out);
+        out.zeroize();
     }
 
     fn write(
@@ -778,6 +973,117 @@ impl Filesystem for EspVaultFs {
             reply.error(e);
             return;
         }
+        if self
+            .read_cache
+            .as_ref()
+            .map(|rc| rc.ino == ino)
+            .unwrap_or(false)
+        {
+            self.read_cache = None;
+        }
+
+        let start = offset.max(0) as usize;
+
+        // Check if we can stream sequentially directly to ESP32 in 8 KB chunks so
+        // file managers (Nautilus/Dolphin/cp) display smooth real-time copy progress!
+        let is_continuing_stream = self
+            .active_write
+            .as_ref()
+            .map(|w| w.ino == ino && start == w.bytes_sent + w.pending.len())
+            .unwrap_or(false);
+
+        let can_start_stream = !is_continuing_stream
+            && start == 0
+            && self
+                .nodes
+                .get(&ino)
+                .map(|n| !n.is_dir && n.size == 0)
+                .unwrap_or(false);
+
+        if is_continuing_stream || can_start_stream {
+            if can_start_stream {
+                if let Err(e) = self.finish_active_write() {
+                    reply.error(e);
+                    return;
+                }
+                let (rel_path, mode, mtime) = {
+                    let Some(n) = self.nodes.get(&ino) else {
+                        reply.error(ENOENT);
+                        return;
+                    };
+                    (n.rel_path.clone(), n.mode, now_unix())
+                };
+                let fid = {
+                    let mut c = self.client.lock();
+                    match c.write_begin(&rel_path, mode, mtime) {
+                        Ok(id) => id,
+                        Err(e) => {
+                            reply.error(err_to_errno(e));
+                            return;
+                        }
+                    }
+                };
+                if let Some(n) = self.nodes.get_mut(&ino) {
+                    n.device_id = fid;
+                    n.data = None; // Stream directly to ESP32 without duplicating large files in RAM
+                    n.mtime = mtime;
+                    n.dirty = true;
+                }
+                self.active_write = Some(ActiveStreamWrite {
+                    ino,
+                    file_id: fid,
+                    chunks_sent: 0,
+                    bytes_sent: 0,
+                    pending: Vec::with_capacity(CHUNK_SIZE * 2),
+                });
+            }
+
+            if let Some(ref mut w) = self.active_write {
+                w.pending.extend_from_slice(data);
+                if w.pending.len() >= CHUNK_SIZE {
+                    let mut c = self.client.lock();
+                    let mut offset_in_pending = 0usize;
+                    while w.pending.len() - offset_in_pending >= CHUNK_SIZE {
+                        let chunk = &w.pending[offset_in_pending..offset_in_pending + CHUNK_SIZE];
+                        if let Err(e) = c.write_chunk(w.file_id, w.chunks_sent, chunk) {
+                            drop(c);
+                            self.active_write = None;
+                            reply.error(err_to_errno(e));
+                            return;
+                        }
+                        w.chunks_sent += 1;
+                        w.bytes_sent += CHUNK_SIZE;
+                        offset_in_pending += CHUNK_SIZE;
+                    }
+                    if offset_in_pending > 0 {
+                        w.pending[..offset_in_pending].zeroize();
+                        w.pending.drain(..offset_in_pending);
+                    }
+                }
+                let new_len = (w.bytes_sent + w.pending.len()) as u32;
+                if let Some(n) = self.nodes.get_mut(&ino) {
+                    n.size = new_len;
+                    n.mtime = now_unix();
+                    n.dirty = true;
+                }
+            }
+            reply.written(data.len() as u32);
+            return;
+        }
+
+        // Fallback for non-sequential / random-offset writes: finalize any active stream
+        // first, then apply in-memory random-access edit and flush on close.
+        if self
+            .active_write
+            .as_ref()
+            .map(|w| w.ino == ino)
+            .unwrap_or(false)
+        {
+            if let Err(e) = self.finish_active_write() {
+                reply.error(e);
+                return;
+            }
+        }
         if let Err(e) = self.ensure_loaded(ino) {
             reply.error(e);
             return;
@@ -787,7 +1093,6 @@ impl Filesystem for EspVaultFs {
             return;
         };
         let buf = n.data.get_or_insert_with(Vec::new);
-        let start = offset.max(0) as usize;
         let end = start + data.len();
         if end > buf.len() {
             buf.resize(end, 0);
@@ -879,6 +1184,22 @@ impl Filesystem for EspVaultFs {
                 return;
             }
         };
+        if self
+            .active_write
+            .as_ref()
+            .map(|w| w.ino == ino)
+            .unwrap_or(false)
+        {
+            self.active_write = None;
+        }
+        if self
+            .read_cache
+            .as_ref()
+            .map(|rc| rc.ino == ino)
+            .unwrap_or(false)
+        {
+            self.read_cache = None;
+        }
         {
             let mut c = self.client.lock();
             if let Err(e) = c.delete(&rel) {
@@ -922,6 +1243,22 @@ impl Filesystem for EspVaultFs {
         {
             reply.error(ENOTEMPTY);
             return;
+        }
+        if self
+            .active_write
+            .as_ref()
+            .map(|w| w.ino == ino)
+            .unwrap_or(false)
+        {
+            self.active_write = None;
+        }
+        if self
+            .read_cache
+            .as_ref()
+            .map(|rc| rc.ino == ino)
+            .unwrap_or(false)
+        {
+            self.read_cache = None;
         }
         {
             let mut c = self.client.lock();

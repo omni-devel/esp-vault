@@ -367,24 +367,29 @@ impl VaultClient {
         res
     }
 
+    pub fn read_chunk(&mut self, file_id: u32, chunk_idx: u32) -> Result<(Vec<u8>, usize, bool)> {
+        let mut req = [0u8; 8];
+        req[0..4].copy_from_slice(&file_id.to_le_bytes());
+        req[4..8].copy_from_slice(&chunk_idx.to_le_bytes());
+        let p = self.send_and_recv(Command::ReadChunk, &req, Duration::from_secs(4))?;
+        if p.len() < 5 {
+            return Err(VaultError::MalformedResponse("Short READ_CHUNK".into()));
+        }
+        let total_size = u32::from_le_bytes(p[0..4].try_into().unwrap()) as usize;
+        let is_last = p[4] != 0;
+        Ok((p[5..].to_vec(), total_size, is_last))
+    }
+
     pub fn read_file(&mut self, file_id: u32) -> Result<Vec<u8>> {
         let mut data = Vec::new();
         let mut chunk_idx = 0u32;
         loop {
-            let mut req = [0u8; 8];
-            req[0..4].copy_from_slice(&file_id.to_le_bytes());
-            req[4..8].copy_from_slice(&chunk_idx.to_le_bytes());
-            let p = self.send_and_recv(Command::ReadChunk, &req, Duration::from_secs(4))?;
-            if p.len() < 5 {
-                return Err(VaultError::MalformedResponse("Short READ_CHUNK".into()));
-            }
-            let total_size = u32::from_le_bytes(p[0..4].try_into().unwrap()) as usize;
-            let is_last = p[4];
+            let (chunk, total_size, is_last) = self.read_chunk(file_id, chunk_idx)?;
             if data.capacity() < total_size {
                 data.reserve(total_size - data.len());
             }
-            data.extend_from_slice(&p[5..]);
-            if is_last != 0 {
+            data.extend_from_slice(&chunk);
+            if is_last {
                 break;
             }
             chunk_idx += 1;
@@ -392,7 +397,7 @@ impl VaultClient {
         Ok(data)
     }
 
-    pub fn write_file(&mut self, path: &str, mode: u32, mtime: u64, data: &[u8]) -> Result<u32> {
+    pub fn write_begin(&mut self, path: &str, mode: u32, mtime: u64) -> Result<u32> {
         let pb = path.as_bytes();
         let mut begin_req = Vec::with_capacity(2 + pb.len() + 12);
         begin_req.extend_from_slice(&(pb.len() as u16).to_le_bytes());
@@ -404,20 +409,32 @@ impl VaultClient {
         if resp.len() < 4 {
             return Err(VaultError::MalformedResponse("Short WRITE_BEGIN".into()));
         }
-        let file_id = u32::from_le_bytes(resp[0..4].try_into().unwrap());
+        Ok(u32::from_le_bytes(resp[0..4].try_into().unwrap()))
+    }
 
-        for (idx, chunk) in data.chunks(CHUNK_SIZE).enumerate() {
-            let mut req = Vec::with_capacity(8 + chunk.len());
-            req.extend_from_slice(&file_id.to_le_bytes());
-            req.extend_from_slice(&(idx as u32).to_le_bytes());
-            req.extend_from_slice(chunk);
-            self.send_and_recv(Command::WriteChunk, &req, Duration::from_secs(4))?;
-        }
+    pub fn write_chunk(&mut self, file_id: u32, chunk_idx: u32, chunk: &[u8]) -> Result<()> {
+        let mut req = Vec::with_capacity(8 + chunk.len());
+        req.extend_from_slice(&file_id.to_le_bytes());
+        req.extend_from_slice(&chunk_idx.to_le_bytes());
+        req.extend_from_slice(chunk);
+        self.send_and_recv(Command::WriteChunk, &req, Duration::from_secs(4))?;
+        Ok(())
+    }
 
+    pub fn write_end(&mut self, file_id: u32, total_size: u32) -> Result<()> {
         let mut end_req = [0u8; 8];
         end_req[0..4].copy_from_slice(&file_id.to_le_bytes());
-        end_req[4..8].copy_from_slice(&(data.len() as u32).to_le_bytes());
+        end_req[4..8].copy_from_slice(&total_size.to_le_bytes());
         self.send_and_recv(Command::WriteEnd, &end_req, Duration::from_secs(5))?;
+        Ok(())
+    }
+
+    pub fn write_file(&mut self, path: &str, mode: u32, mtime: u64, data: &[u8]) -> Result<u32> {
+        let file_id = self.write_begin(path, mode, mtime)?;
+        for (idx, chunk) in data.chunks(CHUNK_SIZE).enumerate() {
+            self.write_chunk(file_id, idx as u32, chunk)?;
+        }
+        self.write_end(file_id, data.len() as u32)?;
         Ok(file_id)
     }
 

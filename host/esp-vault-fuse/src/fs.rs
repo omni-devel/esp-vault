@@ -215,6 +215,7 @@ impl Drop for ChunkCache {
 
 pub struct EspVaultFs {
     client: Arc<Mutex<VaultClient>>,
+    volume_id: Option<String>,
     control: Arc<VaultFsControl>,
     on_locked_access: Option<UnlockCallback>,
     uid: u32,
@@ -230,14 +231,17 @@ pub struct EspVaultFs {
 impl EspVaultFs {
     pub fn new(
         client: Arc<Mutex<VaultClient>>,
+        volume_id: Option<String>,
         control: Arc<VaultFsControl>,
         on_locked_access: Option<UnlockCallback>,
     ) -> Result<Self, VaultError> {
         let uid = unsafe { libc::geteuid() };
         let gid = unsafe { libc::getegid() };
+        let volume_id = volume_id.filter(|s| !s.is_empty());
 
         let mut fs = Self {
             client,
+            volume_id,
             control,
             on_locked_access,
             uid,
@@ -255,6 +259,21 @@ impl EspVaultFs {
             fs.reload_index()?;
         }
         Ok(fs)
+    }
+
+    /// Maps a mount-local relative path (e.g. `id_ed25519`) to the ESP32 device index path
+    /// (`<volume_id>/id_ed25519`) when scoped to a volume.
+    fn device_path(&self, rel: &str) -> String {
+        match &self.volume_id {
+            Some(vid) => {
+                if rel.is_empty() {
+                    vid.clone()
+                } else {
+                    format!("{}/{}", vid, rel)
+                }
+            }
+            None => rel.to_string(),
+        }
     }
 
     fn reset_to_root(&mut self) {
@@ -288,17 +307,33 @@ impl EspVaultFs {
 
     fn reload_index(&mut self) -> Result<(), VaultError> {
         let preloaded = self.control.preloaded_entries.lock().take();
-        let entries = match preloaded {
+        let all_entries = match preloaded {
             Some(list) => list,
             None => {
                 let mut c = self.client.lock();
-                c.list_index()?
+                c.list_index()?.entries
             }
         };
         self.reset_to_root();
-        let mut sorted = entries;
-        sorted.sort_by_key(|e| e.path.matches('/').count());
-        for e in sorted {
+        let mut scoped: Vec<VaultEntry> = match &self.volume_id {
+            Some(vid) => {
+                let prefix = format!("{}/", vid);
+                all_entries
+                    .into_iter()
+                    .filter_map(|mut e| {
+                        let stripped = e.path.strip_prefix(&prefix)?;
+                        if stripped.is_empty() {
+                            return None;
+                        }
+                        e.path = stripped.to_string();
+                        Some(e)
+                    })
+                    .collect()
+            }
+            None => all_entries,
+        };
+        scoped.sort_by_key(|e| e.path.matches('/').count());
+        for e in scoped {
             self.insert_entry(e);
         }
         self.index_loaded = true;
@@ -509,9 +544,10 @@ impl EspVaultFs {
         }
         // Finalize any other file's streaming write before starting a new write_file
         self.finish_active_write()?;
+        let dev_path = self.device_path(&rel_path);
         let dev_id = {
             let mut c = self.client.lock();
-            c.write_file(&rel_path, mode, mtime, &payload)
+            c.write_file(&dev_path, mode, mtime, &payload)
                 .map_err(err_to_errno)?
         };
         if let Some(n) = self.nodes.get_mut(&ino) {
@@ -680,8 +716,9 @@ impl Filesystem for EspVaultFs {
                 return;
             }
         } else if meta_changed {
+            let dev_path = self.device_path(&rel_path);
             let mut c = self.client.lock();
-            if let Err(e) = c.setattr(&rel_path, new_mode, new_mtime) {
+            if let Err(e) = c.setattr(&dev_path, new_mode, new_mtime) {
                 reply.error(err_to_errno(e));
                 return;
             }
@@ -767,9 +804,10 @@ impl Filesystem for EspVaultFs {
         }
         let perm = if mode == 0 { 0o700 } else { mode & 0o7777 };
         let mtime = now_unix();
+        let dev_path = self.device_path(&rel);
         {
             let mut c = self.client.lock();
-            if let Err(e) = c.mkdir(&rel, perm, mtime) {
+            if let Err(e) = c.mkdir(&dev_path, perm, mtime) {
                 reply.error(err_to_errno(e));
                 return;
             }
@@ -826,9 +864,10 @@ impl Filesystem for EspVaultFs {
 
         let perm = if mode == 0 { 0o600 } else { mode & 0o7777 };
         let mtime = now_unix();
+        let dev_path = self.device_path(&rel);
         let dev_id = {
             let mut c = self.client.lock();
-            match c.write_file(&rel, perm, mtime, &[]) {
+            match c.write_file(&dev_path, perm, mtime, &[]) {
                 Ok(id) => id,
                 Err(e) => {
                     reply.error(err_to_errno(e));
@@ -1038,9 +1077,10 @@ impl Filesystem for EspVaultFs {
                     };
                     (n.rel_path.clone(), n.mode, now_unix())
                 };
+                let dev_path = self.device_path(&rel_path);
                 let fid = {
                     let mut c = self.client.lock();
-                    match c.write_begin(&rel_path, mode, mtime) {
+                    match c.write_begin(&dev_path, mode, mtime) {
                         Ok(id) => id,
                         Err(e) => {
                             reply.error(err_to_errno(e));
@@ -1220,9 +1260,10 @@ impl Filesystem for EspVaultFs {
             self.active_write = None;
         }
         self.chunk_cache.invalidate_ino(ino);
+        let dev_path = self.device_path(&rel);
         {
             let mut c = self.client.lock();
-            if let Err(e) = c.delete(&rel) {
+            if let Err(e) = c.delete(&dev_path) {
                 reply.error(err_to_errno(e));
                 return;
             }
@@ -1273,9 +1314,10 @@ impl Filesystem for EspVaultFs {
             self.active_write = None;
         }
         self.chunk_cache.invalidate_ino(ino);
+        let dev_path = self.device_path(&rel);
         {
             let mut c = self.client.lock();
-            if let Err(e) = c.delete(&rel) {
+            if let Err(e) = c.delete(&dev_path) {
                 reply.error(err_to_errno(e));
                 return;
             }
@@ -1316,9 +1358,11 @@ impl Filesystem for EspVaultFs {
 
         let _ = self.flush_node(src_ino);
 
+        let dev_old = self.device_path(&old_rel);
+        let dev_new = self.device_path(&new_rel);
         {
             let mut c = self.client.lock();
-            if let Err(e) = c.rename(&old_rel, &new_rel) {
+            if let Err(e) = c.rename(&dev_old, &dev_new) {
                 reply.error(err_to_errno(e));
                 return;
             }

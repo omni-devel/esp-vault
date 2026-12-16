@@ -6,13 +6,18 @@
 #include <string>
 #include <vector>
 
+struct VaultVolume {
+    std::string id;    // Unique random 16-char hex ID generated via hardware TRNG
+    std::string label; // Human-readable label stored inside encrypted index
+};
+
 struct VaultEntry {
     uint32_t id;
     bool     is_dir;
     uint32_t mode;
     uint32_t size;
     uint64_t mtime;
-    std::string path;
+    std::string path;  // "<vol_id>/<relative_path>"
 };
 
 struct StorageStatus {
@@ -60,6 +65,11 @@ public:
     proto::Status rename_entry(const std::string& old_path, const std::string& new_path);
     proto::Status setattr_entry(const std::string& path, uint32_t mode, uint64_t mtime);
 
+    // Multi-volume management (stored inside encrypted /vault/index.enc)
+    proto::Status create_volume(const std::string& label, std::string& out_id);
+    proto::Status rename_volume(const std::string& vol_id, const std::string& new_label);
+    proto::Status delete_volume(const std::string& vol_id);
+
 private:
     bool sd_mounted_;
     proto::VaultState state_;
@@ -73,6 +83,7 @@ private:
     uint64_t sd_used_bytes_;
 
     uint32_t next_id_;
+    std::vector<VaultVolume> volumes_;
     std::vector<VaultEntry> index_;
     std::vector<uint8_t> index_cache_;
     bool index_cache_valid_;
@@ -105,8 +116,10 @@ private:
     bool load_index();
     bool save_index();
     std::vector<uint8_t> serialize_index_plain() const;
-    bool deserialize_index_plain(const uint8_t* buf, size_t len);
+    bool deserialize_index_plain(const uint8_t* buf, size_t len, bool& out_migrated);
 
+    int find_volume_by_id(const std::string& id) const;
+    static std::string generate_volume_id();
     int find_entry_by_path(const std::string& path) const;
     int find_entry_by_id(uint32_t id) const;
     static uint64_t estimate_encrypted_size(uint32_t plain_size);

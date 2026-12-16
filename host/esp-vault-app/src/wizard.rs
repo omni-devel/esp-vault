@@ -18,6 +18,7 @@ pub struct SetupWizard {
     pub password: String,
     pub password_confirm: String,
     pub show_password: bool,
+    pub volume_label: String,
     pub auto_mount_after_init: bool,
 }
 
@@ -29,6 +30,7 @@ impl Default for SetupWizard {
             password: String::new(),
             password_confirm: String::new(),
             show_password: false,
+            volume_label: "Default Vault".to_string(),
             auto_mount_after_init: true,
         }
     }
@@ -40,6 +42,7 @@ impl SetupWizard {
         self.password.zeroize();
         self.password_confirm.zeroize();
         self.show_password = false;
+        self.volume_label = "Default Vault".to_string();
     }
 
     pub fn open(&mut self) {
@@ -59,6 +62,7 @@ pub enum WizardAction {
     FinishInit {
         password: String,
         auto_mount: bool,
+        volume_label: String,
     },
     Cancel,
 }
@@ -247,10 +251,20 @@ pub fn render_wizard(
             WizardStep::ChooseMount => {
                 ui.label(
                     egui::RichText::new(
-                        "Select the directory where decrypted SSH keys and files will appear while unlocked:",
+                        "Name your first encrypted volume (stored inside ESP32) and pick a local mount folder on this PC:",
                     )
                     .color(theme::TEXT_SECONDARY),
                 );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.label("Volume label");
+                    ui.add_space(12.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut wizard.volume_label)
+                            .desired_width(240.0)
+                            .hint_text("e.g. SSH Keys"),
+                    );
+                });
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
                     ui.add(
@@ -301,6 +315,17 @@ pub fn render_wizard(
                             .spacing([20.0, 6.0])
                             .show(ui, |ui| {
                                 ui.label(
+                                    egui::RichText::new("Volume Label")
+                                        .color(theme::TEXT_SECONDARY),
+                                );
+                                ui.label(if wizard.volume_label.trim().is_empty() {
+                                    "Default Vault"
+                                } else {
+                                    wizard.volume_label.trim()
+                                });
+                                ui.end_row();
+
+                                ui.label(
                                     egui::RichText::new("Mount Point")
                                         .color(theme::TEXT_SECONDARY),
                                 );
@@ -334,9 +359,15 @@ pub fn render_wizard(
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if button(ui, !busy, BtnStyle::Primary, "Initialize Vault").clicked() {
+                            let lbl = wizard.volume_label.trim();
                             action = WizardAction::FinishInit {
                                 password: wizard.password.clone(),
                                 auto_mount: wizard.auto_mount_after_init,
+                                volume_label: if lbl.is_empty() {
+                                    "Default Vault".to_string()
+                                } else {
+                                    lbl.to_string()
+                                },
                             };
                         }
                     });

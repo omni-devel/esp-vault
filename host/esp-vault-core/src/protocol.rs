@@ -29,6 +29,9 @@ pub enum Command {
     Delete = 0x26,
     Rename = 0x27,
     Setattr = 0x28,
+    CreateVolume = 0x29,
+    RenameVolume = 0x2A,
+    DeleteVolume = 0x2B,
 
     OtaBegin = 0x30,
     OtaChunk = 0x31,
@@ -81,6 +84,12 @@ pub struct DeviceStatus {
     pub file_count: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultVolume {
+    pub id: String,
+    pub label: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VaultEntry {
     pub id: u32,
@@ -89,6 +98,12 @@ pub struct VaultEntry {
     pub size: u32,
     pub mtime: u64,
     pub path: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ParsedIndex {
+    pub volumes: Vec<VaultVolume>,
+    pub entries: Vec<VaultEntry>,
 }
 
 pub fn status_to_error(code: u8) -> Result<()> {
@@ -136,15 +151,69 @@ pub fn encode_frame(cmd: Command, seq: u8, payload: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-pub fn parse_index_plain(buf: &[u8]) -> Result<Vec<VaultEntry>> {
-    if buf.len() < 12 || &buf[0..4] != b"EVI1" {
+pub fn parse_index_plain(buf: &[u8]) -> Result<ParsedIndex> {
+    if buf.len() < 12 {
+        return Err(VaultError::MalformedResponse(
+            "Truncated index header".to_string(),
+        ));
+    }
+    let magic = &buf[0..4];
+    let is_v2 = magic == b"EVI2";
+    let is_v1 = magic == b"EVI1";
+    if !is_v2 && !is_v1 {
         return Err(VaultError::MalformedResponse(
             "Invalid index magic".to_string(),
         ));
     }
     let _next_id = u32::from_le_bytes(buf[4..8].try_into().unwrap());
-    let count = u32::from_le_bytes(buf[8..12].try_into().unwrap()) as usize;
-    let mut o = 12usize;
+    let mut o = 8usize;
+
+    let mut volumes = Vec::new();
+    if is_v2 {
+        if o + 4 > buf.len() {
+            return Err(VaultError::MalformedResponse(
+                "Truncated volume count".to_string(),
+            ));
+        }
+        let vcnt = u32::from_le_bytes(buf[o..o + 4].try_into().unwrap()) as usize;
+        o += 4;
+        volumes.reserve(vcnt.min(256));
+        for _ in 0..vcnt {
+            if o + 2 > buf.len() {
+                return Err(VaultError::MalformedResponse(
+                    "Truncated volume id len".to_string(),
+                ));
+            }
+            let ilen = u16::from_le_bytes(buf[o..o + 2].try_into().unwrap()) as usize;
+            o += 2;
+            if o + ilen + 2 > buf.len() {
+                return Err(VaultError::MalformedResponse(
+                    "Truncated volume id".to_string(),
+                ));
+            }
+            let id = String::from_utf8_lossy(&buf[o..o + ilen]).into_owned();
+            o += ilen;
+            let llen = u16::from_le_bytes(buf[o..o + 2].try_into().unwrap()) as usize;
+            o += 2;
+            if o + llen > buf.len() {
+                return Err(VaultError::MalformedResponse(
+                    "Truncated volume label".to_string(),
+                ));
+            }
+            let label = String::from_utf8_lossy(&buf[o..o + llen]).into_owned();
+            o += llen;
+            volumes.push(VaultVolume { id, label });
+        }
+    }
+
+    if o + 4 > buf.len() {
+        return Err(VaultError::MalformedResponse(
+            "Truncated entry count".to_string(),
+        ));
+    }
+    let count = u32::from_le_bytes(buf[o..o + 4].try_into().unwrap()) as usize;
+    o += 4;
+
     let mut entries = Vec::with_capacity(count);
     for _ in 0..count {
         if o + 23 > buf.len() {
@@ -180,5 +249,13 @@ pub fn parse_index_plain(buf: &[u8]) -> Result<Vec<VaultEntry>> {
             path,
         });
     }
-    Ok(entries)
+
+    if is_v1 {
+        volumes.push(VaultVolume {
+            id: String::new(),
+            label: "Legacy Vault".to_string(),
+        });
+    }
+
+    Ok(ParsedIndex { volumes, entries })
 }

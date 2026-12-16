@@ -1,7 +1,7 @@
 use crate::error::{Result, VaultError};
 use crate::protocol::{
     crc32_frame, encode_frame, parse_index_plain, status_to_error, Command, DeviceInfo,
-    DeviceStatus, VaultEntry, VaultState, CHUNK_SIZE, DEFAULT_BAUD, LEGACY_BAUD, MAX_PAYLOAD,
+    DeviceStatus, ParsedIndex, VaultState, CHUNK_SIZE, DEFAULT_BAUD, LEGACY_BAUD, MAX_PAYLOAD,
     SYNC_0, SYNC_1,
 };
 use serialport::SerialPort;
@@ -342,7 +342,7 @@ impl VaultClient {
         Ok(())
     }
 
-    pub fn list_index(&mut self) -> Result<Vec<VaultEntry>> {
+    pub fn list_index(&mut self) -> Result<ParsedIndex> {
         let mut raw = Vec::new();
         let mut offset = 0u32;
         loop {
@@ -479,6 +479,45 @@ impl VaultClient {
         req.extend_from_slice(&mode.to_le_bytes());
         req.extend_from_slice(&mtime.to_le_bytes());
         self.send_and_recv(Command::Setattr, &req, Duration::from_secs(5))?;
+        Ok(())
+    }
+
+    pub fn create_volume(&mut self, label: &str) -> Result<String> {
+        let lb = label.as_bytes();
+        let mut req = Vec::with_capacity(2 + lb.len());
+        req.extend_from_slice(&(lb.len() as u16).to_le_bytes());
+        req.extend_from_slice(lb);
+        let resp = self.send_and_recv(Command::CreateVolume, &req, Duration::from_secs(6))?;
+        if resp.len() < 2 {
+            return Err(VaultError::MalformedResponse("Short CREATE_VOLUME".into()));
+        }
+        let ilen = u16::from_le_bytes(resp[0..2].try_into().unwrap()) as usize;
+        if 2 + ilen > resp.len() {
+            return Err(VaultError::MalformedResponse(
+                "Truncated CREATE_VOLUME id".into(),
+            ));
+        }
+        Ok(String::from_utf8_lossy(&resp[2..2 + ilen]).into_owned())
+    }
+
+    pub fn rename_volume(&mut self, volume_id: &str, new_label: &str) -> Result<()> {
+        let ib = volume_id.as_bytes();
+        let lb = new_label.as_bytes();
+        let mut req = Vec::with_capacity(4 + ib.len() + lb.len());
+        req.extend_from_slice(&(ib.len() as u16).to_le_bytes());
+        req.extend_from_slice(ib);
+        req.extend_from_slice(&(lb.len() as u16).to_le_bytes());
+        req.extend_from_slice(lb);
+        self.send_and_recv(Command::RenameVolume, &req, Duration::from_secs(6))?;
+        Ok(())
+    }
+
+    pub fn delete_volume(&mut self, volume_id: &str) -> Result<()> {
+        let ib = volume_id.as_bytes();
+        let mut req = Vec::with_capacity(2 + ib.len());
+        req.extend_from_slice(&(ib.len() as u16).to_le_bytes());
+        req.extend_from_slice(ib);
+        self.send_and_recv(Command::DeleteVolume, &req, Duration::from_secs(15))?;
         Ok(())
     }
 

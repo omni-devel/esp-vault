@@ -17,14 +17,19 @@ pub struct MountedVault {
 }
 
 impl MountedVault {
-    pub fn mount(client: Arc<Mutex<VaultClient>>, mountpoint: PathBuf) -> Result<Self, VaultError> {
+    pub fn mount(
+        client: Arc<Mutex<VaultClient>>,
+        mountpoint: PathBuf,
+        volume_id: Option<String>,
+    ) -> Result<Self, VaultError> {
         let control = Arc::new(VaultFsControl::new(true));
-        Self::mount_with_control(client, mountpoint, control, None)
+        Self::mount_with_control(client, mountpoint, volume_id, control, None)
     }
 
     pub fn mount_with_control(
         client: Arc<Mutex<VaultClient>>,
         mountpoint: PathBuf,
+        volume_id: Option<String>,
         control: Arc<VaultFsControl>,
         on_locked_access: Option<UnlockCallback>,
     ) -> Result<Self, VaultError> {
@@ -44,9 +49,14 @@ impl MountedVault {
             let _ = std::fs::set_permissions(&mountpoint, std::fs::Permissions::from_mode(0o700));
         }
 
-        let filesystem = EspVaultFs::new(client, Arc::clone(&control), on_locked_access)?;
+        let fs_name = match volume_id.as_deref().filter(|s| !s.is_empty()) {
+            Some(vid) => format!("esp-vault-{}", &vid[..vid.len().min(8)]),
+            None => "esp-vault".to_string(),
+        };
+        let filesystem =
+            EspVaultFs::new(client, volume_id, Arc::clone(&control), on_locked_access)?;
         let options = vec![
-            MountOption::FSName("esp-vault".to_string()),
+            MountOption::FSName(fs_name),
             MountOption::Subtype("espvault".to_string()),
             MountOption::NoDev,
             MountOption::NoSuid,

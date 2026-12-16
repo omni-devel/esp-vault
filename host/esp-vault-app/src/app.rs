@@ -11,7 +11,8 @@ use chrono::{DateTime, Local, Utc};
 use eframe::egui::{self, Align, CornerRadius, Layout, Margin, Pos2, Sense, Stroke, Vec2};
 use esp_vault_core::{
     is_daemon_reachable, list_serial_ports, send_ipc, DaemonSnapshot, DeviceInfo, DeviceStatus,
-    IpcRequest, IpcResponse, PortCache, PortMode, VaultClient, VaultConfig, VaultEntry, VaultState,
+    IpcRequest, IpcResponse, ParsedIndex, PortCache, PortMode, VaultClient, VaultConfig,
+    VaultEntry, VaultState, VaultVolume,
 };
 use esp_vault_fuse::MountedVault;
 use parking_lot::Mutex;
@@ -25,6 +26,7 @@ use zeroize::Zeroize;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
     Dashboard,
+    Mounts,
     Explorer,
     Settings,
     Security,
@@ -35,7 +37,11 @@ enum ActiveTab {
 impl ActiveTab {
     fn title_and_subtitle(&self) -> (&'static str, &'static str) {
         match self {
-            Self::Dashboard => ("Dashboard", "Hardware overview, unlock controls & FUSE mount"),
+            Self::Dashboard => ("Dashboard", "Hardware overview, unlock controls & FUSE status"),
+            Self::Mounts => (
+                "Mount Points",
+                "Manage isolated encrypted volumes & local mount directories",
+            ),
             Self::Explorer => ("SD Explorer", "Browse encrypted directory structure on microSD"),
             Self::Settings => ("Settings", "Configure serial discovery, auto-mount & session timer"),
             Self::Security => ("Security", "Master password rotation & SD card wipe"),
@@ -59,15 +65,16 @@ enum BgResult {
     },
     DirectStatus {
         status: DeviceStatus,
-        entries: Option<Vec<VaultEntry>>,
+        index: Option<ParsedIndex>,
     },
     DirectInitDone {
         status: DeviceStatus,
+        index: ParsedIndex,
         auto_mount: bool,
     },
     DirectUnlocked {
         status: DeviceStatus,
-        entries: Vec<VaultEntry>,
+        index: ParsedIndex,
         auto_mount: bool,
     },
     DirectLocked {
@@ -121,7 +128,7 @@ pub struct EspVaultApp {
     last_poll: Instant,
 
     direct_client: Option<Arc<Mutex<VaultClient>>>,
-    direct_mounted: Option<MountedVault>,
+    direct_mounted: BTreeMap<String, MountedVault>,
     direct_session_expires: Option<Instant>,
 
     available_ports: Vec<String>,
@@ -130,7 +137,18 @@ pub struct EspVaultApp {
     device_status: Option<DeviceStatus>,
     is_mounted: bool,
     session_remaining_secs: Option<u64>,
+    volumes: Vec<VaultVolume>,
+    volume_mounts: BTreeMap<String, String>,
+    mounted_volumes: BTreeSet<String>,
     entries: Vec<VaultEntry>,
+
+    draft_volume_paths: BTreeMap<String, String>,
+    renaming_volume_id: Option<String>,
+    rename_volume_input: String,
+    deleting_volume_id: Option<String>,
+    new_volume_label: String,
+    new_volume_mount_path: String,
+    explorer_volume_filter: Option<String>,
 
     install_status: InstallStatus,
     dismiss_install_banner: bool,
@@ -185,6 +203,8 @@ impl EspVaultApp {
             .unwrap_or_default();
         let install_status = check_installation();
         let (tx, rx) = mpsc::channel();
+        let volume_mounts = config.volume_mounts.clone();
+        let draft_volume_paths = volume_mounts.clone();
         let mut app = Self {
             config,
             draft_port_is_auto,
@@ -193,7 +213,7 @@ impl EspVaultApp {
             daemon_connected: false,
             last_poll: Instant::now() - Duration::from_secs(10),
             direct_client: None,
-            direct_mounted: None,
+            direct_mounted: BTreeMap::new(),
             direct_session_expires: None,
             available_ports: ports,
             resolved_port: None,
@@ -201,7 +221,17 @@ impl EspVaultApp {
             device_status: None,
             is_mounted: false,
             session_remaining_secs: None,
+            volumes: Vec::new(),
+            volume_mounts,
+            mounted_volumes: BTreeSet::new(),
             entries: Vec::new(),
+            draft_volume_paths,
+            renaming_volume_id: None,
+            rename_volume_input: String::new(),
+            deleting_volume_id: None,
+            new_volume_label: String::new(),
+            new_volume_mount_path: String::new(),
+            explorer_volume_filter: None,
             install_status,
             dismiss_install_banner: false,
             active_tab: ActiveTab::Dashboard,
@@ -270,18 +300,22 @@ impl EspVaultApp {
         self.device_status = snap.device_status;
         self.is_mounted = snap.mounted;
         self.session_remaining_secs = snap.session_remaining_secs;
+        self.volumes = snap.volumes;
+        self.volume_mounts = snap.volume_mounts;
+        self.mounted_volumes = snap.mounted_volumes.into_iter().collect();
         self.entries = snap.entries;
+        self.sync_draft_volume_paths();
         if !snap.recent_logs.is_empty() {
             self.logs = snap.recent_logs;
         }
         if let Some(cp) = snap.cached_port {
             self.config.cached_port = Some(cp);
         }
+        self.config.volume_mounts = self.volume_mounts.clone();
         if let Some(mp) = snap.mount_point {
             if self.draft_mount_point.trim().is_empty() {
                 self.draft_mount_point = mp.clone();
             }
-            self.config.set_mount_point(mp);
         }
 
         if now_uninit && !was_uninit && !self.wizard.active {
@@ -289,6 +323,44 @@ impl EspVaultApp {
         } else if !now_uninit && self.device_status.is_some() && self.wizard.active {
             self.wizard.close();
         }
+    }
+
+    fn sync_draft_volume_paths(&mut self) {
+        let legacy_hint = self
+            .config
+            .configured_mount_point()
+            .map(str::to_string)
+            .filter(|h| !self.volume_mounts.values().any(|p| p.trim() == h.trim()));
+        let mut used_hint = false;
+
+        for v in &self.volumes {
+            if v.id.is_empty() {
+                continue;
+            }
+            if let Some(configured) = self.volume_mounts.get(&v.id) {
+                self.draft_volume_paths
+                    .entry(v.id.clone())
+                    .or_insert_with(|| configured.clone());
+            } else {
+                self.draft_volume_paths.entry(v.id.clone()).or_insert_with(|| {
+                    if !used_hint {
+                        if let Some(ref hint) = legacy_hint {
+                            used_hint = true;
+                            return hint.clone();
+                        }
+                    }
+                    String::new()
+                });
+            }
+        }
+    }
+
+    fn unmapped_volumes(&self) -> Vec<VaultVolume> {
+        self.volumes
+            .iter()
+            .filter(|v| !v.id.is_empty() && !self.volume_mounts.contains_key(&v.id))
+            .cloned()
+            .collect()
     }
 
     fn trigger_daemon_poll(&mut self, ctx: &egui::Context, silent: bool) {
@@ -410,7 +482,9 @@ impl EspVaultApp {
             self.resolved_port = None;
             self.device_info = None;
             self.device_status = None;
+            self.volumes.clear();
             self.entries.clear();
+            self.mounted_volumes.clear();
             self.direct_session_expires = None;
             self.session_remaining_secs = None;
             self.wizard.close();
@@ -437,12 +511,12 @@ impl EspVaultApp {
             let mut c = client.lock();
             let res = match c.get_status() {
                 Ok(status) => {
-                    let entries = if status.state == VaultState::Unlocked {
+                    let index = if status.state == VaultState::Unlocked {
                         c.list_index().ok()
                     } else {
                         None
                     };
-                    BgResult::DirectStatus { status, entries }
+                    BgResult::DirectStatus { status, index }
                 }
                 Err(e) => BgResult::Error(e.to_string()),
             };
@@ -451,14 +525,24 @@ impl EspVaultApp {
         });
     }
 
-    fn start_init_vault(&mut self, ctx: &egui::Context, mut password: String, auto_mount: bool) {
-        self.config.set_mount_point(self.draft_mount_point.clone());
-        let _ = self.config.save();
+    fn start_init_vault(
+        &mut self,
+        ctx: &egui::Context,
+        mut password: String,
+        auto_mount: bool,
+        volume_label: String,
+    ) {
+        let mp_opt = if self.draft_mount_point.trim().is_empty() {
+            None
+        } else {
+            Some(self.draft_mount_point.trim().to_string())
+        };
         if self.daemon_connected {
             let req = IpcRequest::InitVault {
                 password: password.clone(),
                 auto_mount,
-                mount_point: self.config.mount_point.clone(),
+                mount_point: mp_opt,
+                volume_label: Some(volume_label),
             };
             password.zeroize();
             self.dispatch_ipc(ctx, req, "Initializing vault (PBKDF2 + NVS pepper)...", 30);
@@ -477,10 +561,25 @@ impl EspVaultApp {
         std::thread::spawn(move || {
             let mut c = client.lock();
             let res = match c.init_vault(&password) {
-                Ok(()) => match c.get_status() {
-                    Ok(status) => BgResult::DirectInitDone { status, auto_mount },
-                    Err(e) => BgResult::Error(e.to_string()),
-                },
+                Ok(()) => {
+                    let mut idx = c.list_index().unwrap_or_default();
+                    let lbl = volume_label.trim();
+                    if !lbl.is_empty() && lbl != "Default Vault" {
+                        if let Some(first) = idx.volumes.first() {
+                            if !first.id.is_empty() && c.rename_volume(&first.id, lbl).is_ok() {
+                                idx = c.list_index().unwrap_or(idx);
+                            }
+                        }
+                    }
+                    match c.get_status() {
+                        Ok(status) => BgResult::DirectInitDone {
+                            status,
+                            index: idx,
+                            auto_mount,
+                        },
+                        Err(e) => BgResult::Error(e.to_string()),
+                    }
+                }
                 Err(e) => BgResult::Error(e.to_string()),
             };
             password.zeroize();
@@ -490,24 +589,16 @@ impl EspVaultApp {
     }
 
     fn start_unlock(&mut self, ctx: &egui::Context, mount: bool) {
-        if mount && self.draft_mount_point.trim().is_empty() {
-            self.set_error("Please select a mount directory first.");
-            return;
-        }
         if self.unlock_password.is_empty() {
             self.set_error("Please enter your master password.");
             return;
-        }
-        if !self.draft_mount_point.trim().is_empty() {
-            self.config.set_mount_point(self.draft_mount_point.clone());
-            let _ = self.config.save();
         }
         let mut pw = std::mem::take(&mut self.unlock_password);
         if self.daemon_connected {
             let req = IpcRequest::UnlockAndMount {
                 password: pw.clone(),
                 mount,
-                mount_point: self.config.mount_point.clone(),
+                mount_point: None,
             };
             pw.zeroize();
             self.dispatch_ipc(ctx, req, "Verifying password on ESP32...", 30);
@@ -527,9 +618,9 @@ impl EspVaultApp {
             let mut c = client.lock();
             let res = match c.unlock(&pw) {
                 Ok(()) => match (c.get_status(), c.list_index()) {
-                    (Ok(status), Ok(entries)) => BgResult::DirectUnlocked {
+                    (Ok(status), Ok(index)) => BgResult::DirectUnlocked {
                         status,
-                        entries,
+                        index,
                         auto_mount: mount,
                     },
                     (Err(e), _) | (_, Err(e)) => BgResult::Error(e.to_string()),
@@ -569,59 +660,283 @@ impl EspVaultApp {
         });
     }
 
-    fn start_mount(&mut self, ctx: &egui::Context) {
-        if self.draft_mount_point.trim().is_empty() {
-            self.set_error("Please select a mount directory first.");
+    fn start_mount_all(&mut self, ctx: &egui::Context) {
+        if self.daemon_connected {
+            self.dispatch_ipc(ctx, IpcRequest::MountAll, "Mounting configured volumes...", 10);
             return;
         }
-        self.config.set_mount_point(self.draft_mount_point.clone());
-        let _ = self.config.save();
+        self.direct_mount_all();
+    }
+
+    fn start_mount_volume(&mut self, ctx: &egui::Context, volume_id: String) {
         if self.daemon_connected {
             self.dispatch_ipc(
                 ctx,
-                IpcRequest::Mount {
-                    mount_point: self.config.mount_point.clone(),
-                },
-                "Mounting FUSE filesystem...",
+                IpcRequest::MountVolume { volume_id },
+                "Mounting encrypted volume...",
                 10,
             );
             return;
         }
-        self.direct_mount();
+        self.direct_mount_volume(&volume_id);
     }
 
-    fn start_unmount(&mut self, ctx: &egui::Context) {
+    fn start_unmount_volume(&mut self, ctx: &egui::Context, volume_id: String) {
         if self.daemon_connected {
-            self.dispatch_ipc(ctx, IpcRequest::Unmount, "Unmounting FUSE filesystem...", 10);
+            self.dispatch_ipc(
+                ctx,
+                IpcRequest::UnmountVolume { volume_id },
+                "Unmounting encrypted volume...",
+                10,
+            );
             return;
         }
-        self.direct_unmount();
+        self.direct_unmount_volume(&volume_id);
     }
 
-    fn direct_mount(&mut self) {
-        if self.direct_mounted.is_some() {
+    fn start_set_volume_mount(
+        &mut self,
+        ctx: &egui::Context,
+        volume_id: String,
+        path: Option<String>,
+        mount_now: bool,
+    ) {
+        let trimmed = path.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        if let Some(p) = trimmed {
+            if let Some((other_id, _)) = self
+                .volume_mounts
+                .iter()
+                .find(|(k, v)| k.as_str() != volume_id && v.trim() == p)
+            {
+                let other_lbl = self
+                    .volumes
+                    .iter()
+                    .find(|v| v.id == *other_id)
+                    .map(|v| v.label.as_str())
+                    .unwrap_or(other_id.as_str());
+                self.set_error(format!(
+                    "Mount path '{}' is already assigned to volume '{}'.",
+                    p, other_lbl
+                ));
+                return;
+            }
+        }
+        if self.daemon_connected {
+            self.dispatch_ipc(
+                ctx,
+                IpcRequest::SetVolumeMount {
+                    volume_id,
+                    mount_point: trimmed.map(str::to_string),
+                    mount_now,
+                },
+                "Updating mount point...",
+                15,
+            );
+            return;
+        }
+        self.direct_unmount_volume(&volume_id);
+        match trimmed {
+            Some(p) => {
+                self.config.set_volume_mount(&volume_id, p);
+                self.volume_mounts.insert(volume_id.clone(), p.to_string());
+            }
+            None => {
+                self.config.remove_volume_mount(&volume_id);
+                self.volume_mounts.remove(&volume_id);
+            }
+        }
+        let _ = self.config.save();
+        if mount_now && trimmed.is_some() {
+            self.direct_mount_volume(&volume_id);
+        } else {
+            self.set_success("Mount point updated.");
+        }
+    }
+
+    fn start_create_volume(
+        &mut self,
+        ctx: &egui::Context,
+        label: String,
+        mount_point: Option<String>,
+    ) {
+        let clean = label.trim().to_string();
+        if clean.is_empty() {
+            self.set_error("Please enter a volume label.");
+            return;
+        }
+        let mp = mount_point
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(ref p) = mp {
+            if self.volume_mounts.values().any(|v| v.trim() == p) {
+                self.set_error(format!("Mount path '{}' is already used by another volume.", p));
+                return;
+            }
+        }
+        if self.daemon_connected {
+            self.dispatch_ipc(
+                ctx,
+                IpcRequest::CreateVolume {
+                    label: clean,
+                    mount_point: mp,
+                },
+                "Creating encrypted volume on ESP32...",
+                15,
+            );
             return;
         }
         let Some(client) = self.direct_client.clone() else {
             return;
         };
-        let Some(mp_str) = self.config.configured_mount_point() else {
-            self.set_error("Please select a mount directory first.");
+        self.clear_banners();
+        self.busy = true;
+        self.busy_message = "Creating encrypted volume on ESP32...".into();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let mut c = client.lock();
+            let res = match c.create_volume(&clean) {
+                Ok(_) => match (c.get_status(), c.list_index()) {
+                    (Ok(status), Ok(index)) => BgResult::DirectStatus {
+                        status,
+                        index: Some(index),
+                    },
+                    (Err(e), _) | (_, Err(e)) => BgResult::Error(e.to_string()),
+                },
+                Err(e) => BgResult::Error(e.to_string()),
+            };
+            let _ = tx.send(res);
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_rename_volume(&mut self, ctx: &egui::Context, volume_id: String, new_label: String) {
+        let clean = new_label.trim().to_string();
+        if clean.is_empty() {
+            self.set_error("Volume label cannot be empty.");
+            return;
+        }
+        if self.daemon_connected {
+            self.dispatch_ipc(
+                ctx,
+                IpcRequest::RenameVolume {
+                    volume_id,
+                    new_label: clean,
+                },
+                "Renaming volume on ESP32...",
+                10,
+            );
+            return;
+        }
+        let Some(client) = self.direct_client.clone() else {
+            return;
+        };
+        self.busy = true;
+        self.busy_message = "Renaming volume...".into();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let mut c = client.lock();
+            let res = match c.rename_volume(&volume_id, &clean) {
+                Ok(()) => match (c.get_status(), c.list_index()) {
+                    (Ok(status), Ok(index)) => BgResult::DirectStatus {
+                        status,
+                        index: Some(index),
+                    },
+                    (Err(e), _) | (_, Err(e)) => BgResult::Error(e.to_string()),
+                },
+                Err(e) => BgResult::Error(e.to_string()),
+            };
+            let _ = tx.send(res);
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_delete_volume(&mut self, ctx: &egui::Context, volume_id: String) {
+        if self.daemon_connected {
+            self.dispatch_ipc(
+                ctx,
+                IpcRequest::DeleteVolume { volume_id },
+                "Deleting encrypted volume & files...",
+                20,
+            );
+            return;
+        }
+        self.direct_unmount_volume(&volume_id);
+        let Some(client) = self.direct_client.clone() else {
+            return;
+        };
+        self.busy = true;
+        self.busy_message = "Deleting encrypted volume...".into();
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let mut c = client.lock();
+            let res = match c.delete_volume(&volume_id) {
+                Ok(()) => match (c.get_status(), c.list_index()) {
+                    (Ok(status), Ok(index)) => BgResult::DirectStatus {
+                        status,
+                        index: Some(index),
+                    },
+                    (Err(e), _) | (_, Err(e)) => BgResult::Error(e.to_string()),
+                },
+                Err(e) => BgResult::Error(e.to_string()),
+            };
+            let _ = tx.send(res);
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_unmount(&mut self, ctx: &egui::Context) {
+        if self.daemon_connected {
+            self.dispatch_ipc(ctx, IpcRequest::Unmount, "Unmounting all volumes...", 10);
+            return;
+        }
+        self.direct_unmount();
+    }
+
+    fn direct_mount_volume(&mut self, vol_id: &str) {
+        if self.direct_mounted.contains_key(vol_id) {
+            return;
+        }
+        let Some(client) = self.direct_client.clone() else {
+            return;
+        };
+        let Some(mp_str) = self
+            .volume_mounts
+            .get(vol_id)
+            .map(|s| s.as_str())
+            .or_else(|| {
+                if vol_id.is_empty() {
+                    self.config.configured_mount_point()
+                } else {
+                    None
+                }
+            })
+        else {
             return;
         };
         let mp = PathBuf::from(mp_str);
-        match MountedVault::mount(client, mp.clone()) {
+        let scope = if vol_id.is_empty() {
+            None
+        } else {
+            Some(vol_id.to_string())
+        };
+        match MountedVault::mount(client, mp.clone(), scope) {
             Ok(m) => {
-                self.direct_mounted = Some(m);
-                self.is_mounted = true;
+                self.direct_mounted.insert(vol_id.to_string(), m);
+                self.mounted_volumes.insert(vol_id.to_string());
+                self.is_mounted = !self.mounted_volumes.is_empty();
                 if self.config.session_timeout_minutes > 0 {
                     self.direct_session_expires = Some(
                         Instant::now()
                             + Duration::from_secs(self.config.session_timeout_minutes * 60),
                     );
                 }
-                self.set_success(format!("Mounted vault at {}", mp.display()));
-                self.log(format!("Mounted FUSE vault at {}", mp.display()));
+                self.set_success(format!("Mounted volume at {}", mp.display()));
+                self.log(format!("Mounted FUSE volume at {}", mp.display()));
             }
             Err(e) => {
                 self.set_error(format!("FUSE mount failed: {}", e));
@@ -629,13 +944,33 @@ impl EspVaultApp {
         }
     }
 
-    fn direct_unmount(&mut self) {
-        if let Some(m) = self.direct_mounted.take() {
+    fn direct_mount_all(&mut self) {
+        let vids: Vec<String> = self.volumes.iter().map(|v| v.id.clone()).collect();
+        for vid in vids {
+            self.direct_mount_volume(&vid);
+        }
+    }
+
+    fn direct_unmount_volume(&mut self, vol_id: &str) {
+        if let Some(m) = self.direct_mounted.remove(vol_id) {
             let p = m.mountpoint().display().to_string();
             m.unmount();
-            self.is_mounted = false;
+            self.mounted_volumes.remove(vol_id);
+            self.is_mounted = !self.mounted_volumes.is_empty();
             self.log(format!("Unmounted {}", p));
         }
+    }
+
+    fn direct_unmount(&mut self) {
+        let drained: Vec<(String, MountedVault)> =
+            std::mem::take(&mut self.direct_mounted).into_iter().collect();
+        for (_, m) in drained {
+            let p = m.mountpoint().display().to_string();
+            m.unmount();
+            self.log(format!("Unmounted {}", p));
+        }
+        self.mounted_volumes.clear();
+        self.is_mounted = false;
     }
 
     fn start_change_password(&mut self, ctx: &egui::Context) {
@@ -753,9 +1088,9 @@ impl EspVaultApp {
             let mut c = client.lock();
             let res = match c.mkdir(path.trim_matches('/'), 0o700, now) {
                 Ok(()) => match (c.get_status(), c.list_index()) {
-                    (Ok(status), Ok(entries)) => BgResult::DirectStatus {
+                    (Ok(status), Ok(index)) => BgResult::DirectStatus {
                         status,
-                        entries: Some(entries),
+                        index: Some(index),
                     },
                     (Err(e), _) | (_, Err(e)) => BgResult::Error(e.to_string()),
                 },
@@ -782,9 +1117,9 @@ impl EspVaultApp {
             let mut c = client.lock();
             let res = match c.delete(path.trim_matches('/')) {
                 Ok(()) => match (c.get_status(), c.list_index()) {
-                    (Ok(status), Ok(entries)) => BgResult::DirectStatus {
+                    (Ok(status), Ok(index)) => BgResult::DirectStatus {
                         status,
-                        entries: Some(entries),
+                        index: Some(index),
                     },
                     (Err(e), _) | (_, Err(e)) => BgResult::Error(e.to_string()),
                 },
@@ -861,28 +1196,51 @@ impl EspVaultApp {
                         self.wizard.open();
                     }
                 }
-                BgResult::DirectStatus { status, entries } => {
+                BgResult::DirectStatus { status, index } => {
                     self.device_status = Some(status);
-                    if let Some(e) = entries {
-                        self.entries = e;
+                    if let Some(idx) = index {
+                        self.volumes = idx.volumes;
+                        self.entries = idx.entries;
+                        self.sync_draft_volume_paths();
                     }
                 }
-                BgResult::DirectInitDone { status, auto_mount } => {
+                BgResult::DirectInitDone {
+                    status,
+                    index,
+                    auto_mount,
+                } => {
                     self.device_status = Some(status);
-                    self.entries.clear();
+                    self.volumes = index.volumes;
+                    self.entries = index.entries;
+                    if !self.draft_mount_point.trim().is_empty() {
+                        if let Some(first) = self.volumes.first() {
+                            if !first.id.is_empty() {
+                                self.config
+                                    .set_volume_mount(&first.id, self.draft_mount_point.trim());
+                                self.volume_mounts.insert(
+                                    first.id.clone(),
+                                    self.draft_mount_point.trim().to_string(),
+                                );
+                                let _ = self.config.save();
+                            }
+                        }
+                    }
+                    self.sync_draft_volume_paths();
                     self.wizard.close();
                     self.set_success("Vault initialized and unlocked.");
                     if auto_mount {
-                        self.direct_mount();
+                        self.direct_mount_all();
                     }
                 }
                 BgResult::DirectUnlocked {
                     status,
-                    entries,
+                    index,
                     auto_mount,
                 } => {
                     self.device_status = Some(status);
-                    self.entries = entries;
+                    self.volumes = index.volumes;
+                    self.entries = index.entries;
+                    self.sync_draft_volume_paths();
                     if self.config.session_timeout_minutes > 0 {
                         self.direct_session_expires = Some(
                             Instant::now()
@@ -890,13 +1248,17 @@ impl EspVaultApp {
                         );
                     }
                     if auto_mount {
-                        self.direct_mount();
+                        self.direct_mount_all();
                     } else {
                         self.set_success("Vault unlocked.");
+                    }
+                    if !self.unmapped_volumes().is_empty() {
+                        self.active_tab = ActiveTab::Mounts;
                     }
                 }
                 BgResult::DirectLocked { status } => {
                     self.device_status = Some(status);
+                    self.volumes.clear();
                     self.entries.clear();
                     self.direct_session_expires = None;
                     self.session_remaining_secs = None;
@@ -909,6 +1271,7 @@ impl EspVaultApp {
                 }
                 BgResult::DirectFormatted { status } => {
                     self.device_status = Some(status);
+                    self.volumes.clear();
                     self.entries.clear();
                     self.direct_session_expires = None;
                     self.session_remaining_secs = None;
@@ -1014,7 +1377,7 @@ impl eframe::App for EspVaultApp {
                         });
                         ui.add_space(4.0);
                         ui.label(
-                            egui::RichText::new("ESP-Vault v1.0  •  MIT License")
+                            egui::RichText::new("ESP-Vault v2.0  •  MIT License")
                                 .size(11.0)
                                 .color(theme::TEXT_MUTED),
                         );
@@ -1059,6 +1422,22 @@ impl eframe::App for EspVaultApp {
                 .clicked()
                 {
                     self.active_tab = ActiveTab::Dashboard;
+                }
+                let unmapped_cnt = self.unmapped_volumes().len();
+                let mounts_label = if unmapped_cnt > 0 {
+                    format!("Mount Points ({})", unmapped_cnt)
+                } else {
+                    "Mount Points".to_string()
+                };
+                if sidebar_nav(
+                    ui,
+                    self.active_tab == ActiveTab::Mounts,
+                    Icon::Usb,
+                    &mounts_label,
+                )
+                .clicked()
+                {
+                    self.active_tab = ActiveTab::Mounts;
                 }
                 if sidebar_nav(
                     ui,
@@ -1174,9 +1553,14 @@ impl eframe::App for EspVaultApp {
                         }
 
                         if self.is_mounted {
+                            let mount_badge = if self.mounted_volumes.len() > 1 {
+                                format!("{} Mounted", self.mounted_volumes.len())
+                            } else {
+                                "Mounted".to_string()
+                            };
                             status_badge(
                                 ui,
-                                "Mounted",
+                                &mount_badge,
                                 theme::SUCCESS,
                                 theme::SUCCESS_BG,
                                 theme::SUCCESS,
@@ -1357,8 +1741,43 @@ impl eframe::App for EspVaultApp {
                             ui.add_space(12.0);
                         }
 
+                        // Unmapped volumes alert banner (cross-PC / v1->v2 migration enforcement)
+                        let unmapped_count = self.unmapped_volumes().len();
+                        let is_unlocked = self
+                            .device_status
+                            .as_ref()
+                            .map(|s| s.state == VaultState::Unlocked)
+                            .unwrap_or(false);
+                        if is_unlocked && unmapped_count > 0 && self.active_tab != ActiveTab::Mounts
+                        {
+                            let mut go_mounts = false;
+                            banner_card(
+                                ui,
+                                Icon::Alert,
+                                theme::WARNING_BG,
+                                theme::WARNING,
+                                theme::WARNING_FG,
+                                &format!(
+                                    "{} encrypted volume(s) on this ESP32 have no local mount folder on this PC.",
+                                    unmapped_count
+                                ),
+                                |ui| {
+                                    if button(ui, true, BtnStyle::Primary, "Configure Mounts")
+                                        .clicked()
+                                    {
+                                        go_mounts = true;
+                                    }
+                                },
+                            );
+                            if go_mounts {
+                                self.active_tab = ActiveTab::Mounts;
+                            }
+                            ui.add_space(12.0);
+                        }
+
                         match self.active_tab {
                             ActiveTab::Dashboard => self.render_dashboard_tab(ui, ctx),
+                            ActiveTab::Mounts => self.render_mounts_tab(ui, ctx),
                             ActiveTab::Explorer => self.render_explorer_tab(ui, ctx),
                             ActiveTab::Settings => self.render_settings_tab(ui, ctx),
                             ActiveTab::Security => self.render_security_tab(ui, ctx),
@@ -1525,8 +1944,9 @@ impl EspVaultApp {
                 WizardAction::FinishInit {
                     password,
                     auto_mount,
+                    volume_label,
                 } => {
-                    self.start_init_vault(ctx, password, auto_mount);
+                    self.start_init_vault(ctx, password, auto_mount, volume_label);
                 }
                 WizardAction::Cancel => {
                     self.wizard.close();
@@ -1582,37 +2002,30 @@ impl EspVaultApp {
                         );
                     });
                     ui.add_space(4.0);
-                    if self.draft_mount_point.trim().is_empty() {
-                        ui.label(
-                            egui::RichText::new(
-                                "Choose a local mount directory on this computer:",
-                            )
-                            .size(12.5)
-                            .color(theme::ACCENT_SOFT_FG),
-                        );
-                        ui.horizontal(|ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.draft_mount_point)
-                                    .desired_width(320.0)
-                                    .hint_text("Select mount directory..."),
-                            );
-                            if button(ui, !self.busy, BtnStyle::Secondary, "Browse...").clicked() {
-                                if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                                    self.draft_mount_point =
-                                        folder.to_string_lossy().into_owned();
-                                }
-                            }
-                        });
+                    let configured_cnt = self.volume_mounts.len();
+                    let sub_msg = if configured_cnt == 0 {
+                        "Local mount folders will be assigned per volume right after unlock."
+                            .to_string()
+                    } else if configured_cnt == 1 {
+                        format!(
+                            "Configured mount point: {}",
+                            self.volume_mounts
+                                .values()
+                                .next()
+                                .map(String::as_str)
+                                .unwrap_or("")
+                        )
                     } else {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "Target mount directory: {}",
-                                self.draft_mount_point
-                            ))
+                        format!(
+                            "{} mount points configured on this computer.",
+                            configured_cnt
+                        )
+                    };
+                    ui.label(
+                        egui::RichText::new(sub_msg)
                             .size(12.5)
                             .color(theme::TEXT_SECONDARY),
-                        );
-                    }
+                    );
                     divider(ui);
 
                     ui.horizontal(|ui| {
@@ -1662,51 +2075,85 @@ impl EspVaultApp {
                                 .strong()
                                 .color(theme::TEXT_PRIMARY),
                         );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if button(ui, !self.busy, BtnStyle::Secondary, "Manage Mount Points")
+                                .clicked()
+                            {
+                                self.active_tab = ActiveTab::Mounts;
+                            }
+                        });
                     });
                     divider(ui);
 
-                    let mp = self.draft_mount_point.clone();
-                    let mp_display = if mp.trim().is_empty() {
-                        "Not configured — choose a folder to mount"
+                    let vols = self.volumes.clone();
+                    if vols.is_empty() {
+                        ui.label(
+                            egui::RichText::new("No volumes found. Open Mount Points to create one.")
+                                .size(13.0)
+                                .color(theme::TEXT_SECONDARY),
+                        );
                     } else {
-                        mp.as_str()
-                    };
-                    pref_row(ui, "FUSE Mount Point", mp_display, |ui| {
-                        if self.is_mounted {
-                            if button(ui, !self.busy, BtnStyle::Secondary, "Unmount").clicked() {
-                                self.start_unmount(ctx);
+                        for (idx, v) in vols.iter().enumerate() {
+                            if idx > 0 {
+                                ui.add_space(6.0);
                             }
-                            if button(ui, true, BtnStyle::Primary, "Open Folder").clicked() {
-                                let _ = std::process::Command::new("xdg-open").arg(&mp).spawn();
-                            }
-                        } else {
-                            if mp.trim().is_empty() {
-                                if button(ui, !self.busy, BtnStyle::Primary, "Choose Folder...")
+                            let mapped = self.volume_mounts.get(&v.id).cloned();
+                            let is_vol_mounted = self.mounted_volumes.contains(&v.id);
+                            let sub = match mapped.as_deref() {
+                                Some(p) => format!("{}  •  ID {}", p, v.id),
+                                None => format!("Not mapped on this PC  •  ID {}", v.id),
+                            };
+                            pref_row(ui, &v.label, &sub, |ui| {
+                                if is_vol_mounted {
+                                    if button(ui, !self.busy, BtnStyle::Secondary, "Unmount")
+                                        .clicked()
+                                    {
+                                        self.start_unmount_volume(ctx, v.id.clone());
+                                    }
+                                    if let Some(ref p) = mapped {
+                                        if button(ui, true, BtnStyle::Primary, "Open Folder")
+                                            .clicked()
+                                        {
+                                            let _ =
+                                                std::process::Command::new("xdg-open").arg(p).spawn();
+                                        }
+                                    }
+                                } else if mapped.is_some() {
+                                    if button(ui, !self.busy, BtnStyle::Primary, "Mount").clicked()
+                                    {
+                                        self.start_mount_volume(ctx, v.id.clone());
+                                    }
+                                } else if button(ui, true, BtnStyle::Primary, "Assign Folder")
                                     .clicked()
                                 {
-                                    if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                                        self.draft_mount_point =
-                                            folder.to_string_lossy().into_owned();
-                                        self.start_mount(ctx);
-                                    }
+                                    self.active_tab = ActiveTab::Mounts;
                                 }
-                            } else if button(ui, !self.busy, BtnStyle::Primary, "Mount Now")
-                                .clicked()
-                            {
-                                self.start_mount(ctx);
-                            }
+                            });
                         }
-                    });
+                    }
 
                     divider(ui);
 
                     pref_row(
                         ui,
                         "Vault Security Session",
-                        "Locking immediately unmounts FUSE and wipes decrypted keys from RAM",
+                        "Locking immediately wipes all decrypted RAM buffers and arms locked gatekeepers",
                         |ui| {
                             if button(ui, !self.busy, BtnStyle::Danger, "Lock Vault").clicked() {
                                 self.start_lock(ctx);
+                            }
+                            if self.is_mounted {
+                                if button(ui, !self.busy, BtnStyle::Secondary, "Unmount All")
+                                    .clicked()
+                                {
+                                    self.start_unmount(ctx);
+                                }
+                            } else if !self.volume_mounts.is_empty() {
+                                if button(ui, !self.busy, BtnStyle::Secondary, "Mount All")
+                                    .clicked()
+                                {
+                                    self.start_mount_all(ctx);
+                                }
                             }
                             if self.daemon_connected && self.config.session_timeout_minutes > 0 {
                                 if button(ui, !self.busy, BtnStyle::Secondary, "Extend Timer")
@@ -1725,6 +2172,431 @@ impl EspVaultApp {
                 });
             }
         }
+    }
+
+    fn render_mounts_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let unlocked = self
+            .device_status
+            .as_ref()
+            .map(|s| s.state == VaultState::Unlocked)
+            .unwrap_or(false);
+
+        if !unlocked {
+            section_card(ui, |ui| {
+                icon_text(
+                    ui,
+                    Icon::Lock,
+                    theme::WARNING,
+                    "Unlock your ESP-Vault on the Dashboard to manage device volumes and mount points.",
+                );
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Each volume has its own unique random ID and label stored inside the encrypted ESP32 index, and maps to an independent folder on this computer.",
+                    )
+                    .size(12.5)
+                    .color(theme::TEXT_SECONDARY),
+                );
+                if !self.volume_mounts.is_empty() {
+                    divider(ui);
+                    ui.label(
+                        egui::RichText::new("Saved local mappings on this PC:")
+                            .size(12.5)
+                            .strong()
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                    ui.add_space(4.0);
+                    for (vid, path) in &self.volume_mounts {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(vid)
+                                    .monospace()
+                                    .size(12.0)
+                                    .color(theme::ACCENT_SOFT_FG),
+                            );
+                            ui.label(
+                                egui::RichText::new("→")
+                                    .size(12.0)
+                                    .color(theme::TEXT_MUTED),
+                            );
+                            ui.monospace(path);
+                        });
+                    }
+                }
+            });
+            return;
+        }
+
+        let unmapped = self.unmapped_volumes();
+        if !unmapped.is_empty() {
+            banner_card(
+                ui,
+                Icon::Alert,
+                theme::WARNING_BG,
+                theme::WARNING,
+                theme::WARNING_FG,
+                &format!(
+                    "{} volume(s) on this ESP32 are not mapped to a folder on this PC yet. Assign a local folder below to mount them.",
+                    unmapped.len()
+                ),
+                |_| {},
+            );
+            ui.add_space(12.0);
+        }
+
+        // Existing volumes on the connected ESP32
+        section_card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.label(
+                        egui::RichText::new("Device Encrypted Volumes")
+                            .size(16.0)
+                            .strong()
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                    ui.label(
+                        egui::RichText::new(
+                            "Volumes are stored inside the ESP32 encrypted index; mount folders are configured per computer.",
+                        )
+                        .size(12.0)
+                        .color(theme::TEXT_SECONDARY),
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if self.is_mounted {
+                        if button(ui, !self.busy, BtnStyle::Secondary, "Unmount All").clicked() {
+                            self.start_unmount(ctx);
+                        }
+                    }
+                    if button(ui, !self.busy, BtnStyle::Primary, "Mount All").clicked() {
+                        self.start_mount_all(ctx);
+                    }
+                });
+            });
+            divider(ui);
+
+            let vols = self.volumes.clone();
+            if vols.is_empty() {
+                ui.label(
+                    egui::RichText::new("No encrypted volumes exist on this device yet. Create one below.")
+                        .color(theme::TEXT_MUTED),
+                );
+            } else {
+                for (idx, v) in vols.iter().enumerate() {
+                    if idx > 0 {
+                        ui.add_space(10.0);
+                    }
+                    let prefix = format!("{}/", v.id);
+                    let file_cnt = self
+                        .entries
+                        .iter()
+                        .filter(|e| !e.is_dir && e.path.starts_with(&prefix))
+                        .count();
+                    let dir_cnt = self
+                        .entries
+                        .iter()
+                        .filter(|e| e.is_dir && e.path.starts_with(&prefix))
+                        .count();
+                    let is_vol_mounted = self.mounted_volumes.contains(&v.id);
+                    let saved_path = self.volume_mounts.get(&v.id).cloned();
+
+                    egui::Frame::new()
+                        .fill(theme::BG_SUBTLE)
+                        .stroke(Stroke::new(
+                            1.0_f32,
+                            if saved_path.is_none() {
+                                theme::WARNING
+                            } else {
+                                theme::BORDER
+                            },
+                        ))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(14))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+
+                            // Top row: Label (or inline Rename) + ID + Status badge
+                            ui.horizontal(|ui| {
+                                if self.renaming_volume_id.as_deref() == Some(v.id.as_str()) {
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut self.rename_volume_input)
+                                            .desired_width(200.0)
+                                            .hint_text("Volume label..."),
+                                    );
+                                    if button(
+                                        ui,
+                                        !self.busy && !self.rename_volume_input.trim().is_empty(),
+                                        BtnStyle::Primary,
+                                        "Save",
+                                    )
+                                    .clicked()
+                                    {
+                                        let new_lbl = self.rename_volume_input.clone();
+                                        self.renaming_volume_id = None;
+                                        self.start_rename_volume(ctx, v.id.clone(), new_lbl);
+                                    }
+                                    if button(ui, !self.busy, BtnStyle::Ghost, "Cancel").clicked() {
+                                        self.renaming_volume_id = None;
+                                    }
+                                } else {
+                                    ui.label(
+                                        egui::RichText::new(&v.label)
+                                            .size(14.5)
+                                            .strong()
+                                            .color(theme::TEXT_PRIMARY),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        egui::RichText::new(format!("ID: {}", v.id))
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(theme::TEXT_MUTED),
+                                    );
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{} files • {} dirs",
+                                            file_cnt, dir_cnt
+                                        ))
+                                        .size(11.5)
+                                        .color(theme::TEXT_SECONDARY),
+                                    );
+                                }
+
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if is_vol_mounted {
+                                        status_badge(
+                                            ui,
+                                            "Mounted",
+                                            theme::SUCCESS,
+                                            theme::SUCCESS_BG,
+                                            theme::SUCCESS,
+                                            theme::SUCCESS_FG,
+                                        );
+                                    } else if saved_path.is_none() {
+                                        status_badge(
+                                            ui,
+                                            "Unmapped",
+                                            theme::WARNING,
+                                            theme::WARNING_BG,
+                                            theme::WARNING,
+                                            theme::WARNING_FG,
+                                        );
+                                    } else {
+                                        status_badge(
+                                            ui,
+                                            "Unmounted",
+                                            theme::TEXT_MUTED,
+                                            theme::BG_CARD,
+                                            theme::BORDER,
+                                            theme::TEXT_SECONDARY,
+                                        );
+                                    }
+                                });
+                            });
+
+                            ui.add_space(8.0);
+
+                            // Path input + Browse + Mount/Save actions
+                            let draft = self
+                                .draft_volume_paths
+                                .entry(v.id.clone())
+                                .or_insert_with(|| saved_path.clone().unwrap_or_default())
+                                .clone();
+                            let mut edited_draft = draft.clone();
+                            let path_dirty =
+                                saved_path.as_deref().unwrap_or("") != edited_draft.trim();
+
+                            let mut action_save_mount = false;
+                            let mut action_unmount = false;
+                            let mut action_mount = false;
+                            let mut action_open: Option<String> = None;
+
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut edited_draft)
+                                        .desired_width(340.0)
+                                        .hint_text("/home/user/vault-folder"),
+                                );
+                                if button(ui, !self.busy, BtnStyle::Secondary, "Browse...").clicked()
+                                {
+                                    if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                                        edited_draft = folder.to_string_lossy().into_owned();
+                                    }
+                                }
+
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if path_dirty && !edited_draft.trim().is_empty() {
+                                        if button(
+                                            ui,
+                                            !self.busy,
+                                            BtnStyle::Primary,
+                                            "Save & Mount",
+                                        )
+                                        .clicked()
+                                        {
+                                            action_save_mount = true;
+                                        }
+                                    } else if is_vol_mounted {
+                                        if button(ui, !self.busy, BtnStyle::Secondary, "Unmount")
+                                            .clicked()
+                                        {
+                                            action_unmount = true;
+                                        }
+                                        if let Some(ref p) = saved_path {
+                                            if button(ui, true, BtnStyle::Primary, "Open").clicked()
+                                            {
+                                                action_open = Some(p.clone());
+                                            }
+                                        }
+                                    } else if !edited_draft.trim().is_empty() {
+                                        if button(ui, !self.busy, BtnStyle::Primary, "Mount")
+                                            .clicked()
+                                        {
+                                            action_mount = true;
+                                        }
+                                    }
+                                });
+                            });
+                            self.draft_volume_paths
+                                .insert(v.id.clone(), edited_draft.clone());
+
+                            if action_save_mount {
+                                self.start_set_volume_mount(
+                                    ctx,
+                                    v.id.clone(),
+                                    Some(edited_draft.clone()),
+                                    true,
+                                );
+                            } else if action_unmount {
+                                self.start_unmount_volume(ctx, v.id.clone());
+                            } else if action_mount {
+                                if saved_path.is_none() {
+                                    self.start_set_volume_mount(
+                                        ctx,
+                                        v.id.clone(),
+                                        Some(edited_draft.clone()),
+                                        true,
+                                    );
+                                } else {
+                                    self.start_mount_volume(ctx, v.id.clone());
+                                }
+                            } else if let Some(p) = action_open {
+                                let _ = std::process::Command::new("xdg-open").arg(p).spawn();
+                            }
+
+                            ui.add_space(6.0);
+
+                            // Bottom row: Rename & Delete volume
+                            ui.horizontal(|ui| {
+                                if self.renaming_volume_id.as_deref() != Some(v.id.as_str()) {
+                                    if button(ui, !self.busy, BtnStyle::Ghost, "Rename").clicked() {
+                                        self.renaming_volume_id = Some(v.id.clone());
+                                        self.rename_volume_input = v.label.clone();
+                                    }
+                                }
+                                if saved_path.is_some() {
+                                    if button(ui, !self.busy, BtnStyle::Ghost, "Unassign Path")
+                                        .clicked()
+                                    {
+                                        self.draft_volume_paths.insert(v.id.clone(), String::new());
+                                        self.start_set_volume_mount(ctx, v.id.clone(), None, false);
+                                    }
+                                }
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if self.deleting_volume_id.as_deref() == Some(v.id.as_str()) {
+                                        if button(
+                                            ui,
+                                            !self.busy,
+                                            BtnStyle::Danger,
+                                            "Confirm Delete",
+                                        )
+                                        .clicked()
+                                        {
+                                            self.deleting_volume_id = None;
+                                            self.start_delete_volume(ctx, v.id.clone());
+                                        }
+                                        if button(ui, !self.busy, BtnStyle::Ghost, "Cancel")
+                                            .clicked()
+                                        {
+                                            self.deleting_volume_id = None;
+                                        }
+                                    } else if vols.len() > 1 {
+                                        if button(ui, !self.busy, BtnStyle::Ghost, "Delete Volume")
+                                            .clicked()
+                                        {
+                                            self.deleting_volume_id = Some(v.id.clone());
+                                        }
+                                    }
+                                });
+                            });
+                        });
+                }
+            }
+        });
+
+        ui.add_space(16.0);
+
+        // Create new encrypted volume card
+        section_card(ui, |ui| {
+            ui.label(
+                egui::RichText::new("Create New Encrypted Volume")
+                    .size(16.0)
+                    .strong()
+                    .color(theme::TEXT_PRIMARY),
+            );
+            ui.label(
+                egui::RichText::new(
+                    "Generates a unique hardware-TRNG ID inside ESP32 for an isolated encrypted folder.",
+                )
+                .size(12.5)
+                .color(theme::TEXT_SECONDARY),
+            );
+            divider(ui);
+
+            egui::Grid::new("new_vol_grid")
+                .num_columns(2)
+                .spacing([16.0, 10.0])
+                .show(ui, |ui| {
+                    ui.label("Volume label");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.new_volume_label)
+                            .desired_width(280.0)
+                            .hint_text("e.g. Work SSH, Personal Docs"),
+                    );
+                    ui.end_row();
+
+                    ui.label("Local mount folder");
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.new_volume_mount_path)
+                                .desired_width(280.0)
+                                .hint_text("Optional — choose folder to mount immediately"),
+                        );
+                        if button(ui, !self.busy, BtnStyle::Secondary, "Browse...").clicked() {
+                            if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                                self.new_volume_mount_path =
+                                    folder.to_string_lossy().into_owned();
+                            }
+                        }
+                    });
+                    ui.end_row();
+                });
+
+            ui.add_space(10.0);
+            let can_create = !self.busy && !self.new_volume_label.trim().is_empty();
+            let btn_lbl = if self.new_volume_mount_path.trim().is_empty() {
+                "Create Volume"
+            } else {
+                "Create & Mount Volume"
+            };
+            if button(ui, can_create, BtnStyle::Primary, btn_lbl).clicked() {
+                let lbl = std::mem::take(&mut self.new_volume_label);
+                let mp = std::mem::take(&mut self.new_volume_mount_path);
+                let mp_opt = if mp.trim().is_empty() { None } else { Some(mp) };
+                self.start_create_volume(ctx, lbl, mp_opt);
+            }
+        });
     }
 
     fn render_explorer_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -1753,6 +2625,32 @@ impl EspVaultApp {
                 return;
             }
 
+            // Volume filter bar
+            if !self.volumes.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    let all_sel = self.explorer_volume_filter.is_none();
+                    if ui.selectable_label(all_sel, "All Volumes").clicked() {
+                        self.explorer_volume_filter = None;
+                        self.selected_entry_path = None;
+                    }
+                    let vols = self.volumes.clone();
+                    for v in vols {
+                        let sel = self.explorer_volume_filter.as_deref() == Some(v.id.as_str());
+                        if ui.selectable_label(sel, &v.label).clicked() {
+                            self.explorer_volume_filter = Some(v.id);
+                            self.selected_entry_path = None;
+                        }
+                    }
+                });
+                ui.add_space(6.0);
+            }
+
+            let target_vol_id = self
+                .explorer_volume_filter
+                .clone()
+                .or_else(|| self.volumes.first().map(|v| v.id.clone()))
+                .unwrap_or_default();
+
             ui.horizontal(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.explorer_search)
@@ -1772,8 +2670,14 @@ impl EspVaultApp {
                 )
                 .clicked()
                 {
-                    let p = std::mem::take(&mut self.new_folder_name);
-                    self.start_mkdir(ctx, p);
+                    let raw = std::mem::take(&mut self.new_folder_name);
+                    let rel = raw.trim().trim_matches('/');
+                    let full_dev_path = if target_vol_id.is_empty() {
+                        rel.to_string()
+                    } else {
+                        format!("{}/{}", target_vol_id, rel)
+                    };
+                    self.start_mkdir(ctx, full_dev_path);
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if button(ui, !self.busy, BtnStyle::Ghost, "Refresh").clicked() {
@@ -1784,6 +2688,18 @@ impl EspVaultApp {
 
             ui.add_space(8.0);
 
+            let filtered_entries: Vec<VaultEntry> = match self.explorer_volume_filter.as_deref() {
+                Some(vid) if !vid.is_empty() => {
+                    let prefix = format!("{}/", vid);
+                    self.entries
+                        .iter()
+                        .filter(|e| e.path.starts_with(&prefix))
+                        .cloned()
+                        .collect()
+                }
+                _ => self.entries.clone(),
+            };
+
             egui::Frame::new()
                 .fill(theme::BG_SUBTLE)
                 .stroke(Stroke::new(1.0_f32, theme::BORDER))
@@ -1793,16 +2709,16 @@ impl EspVaultApp {
                     ui.set_width(ui.available_width());
                     ui.set_min_height(180.0);
 
-                    if self.entries.is_empty() {
+                    if filtered_entries.is_empty() {
                         ui.label(
                             egui::RichText::new(
-                                "Vault is currently empty. Copy SSH keys into the mounted folder or create a directory above.",
+                                "No files in this volume yet. Copy files into the mounted folder or create a directory above.",
                             )
                             .color(theme::TEXT_MUTED),
                         );
                     } else {
                         let filter = self.explorer_search.trim().to_lowercase();
-                        let tree = build_tree(&self.entries, &filter);
+                        let tree = build_tree(&filtered_entries, &filter);
                         let mut clicked_path: Option<String> = None;
                         render_tree_node(
                             ui,
@@ -1820,10 +2736,29 @@ impl EspVaultApp {
             if let Some(sel) = self.selected_entry_path.clone() {
                 if let Some(entry) = self.entries.iter().find(|e| e.path == sel).cloned() {
                     divider(ui);
-                    let full_mounted = if self.draft_mount_point.trim().is_empty() {
-                        PathBuf::from(&entry.path)
-                    } else {
-                        PathBuf::from(self.draft_mount_point.trim()).join(&entry.path)
+                    // Resolve the real local mounted path from the volume ID prefix
+                    let (vol_label, rel_in_vol, local_mount) =
+                        if let Some((vid, rel)) = entry.path.split_once('/') {
+                            let lbl = self
+                                .volumes
+                                .iter()
+                                .find(|v| v.id == vid)
+                                .map(|v| v.label.clone())
+                                .unwrap_or_else(|| vid.to_string());
+                            let mp = self.volume_mounts.get(vid).cloned();
+                            (Some(lbl), rel.to_string(), mp)
+                        } else {
+                            (None, entry.path.clone(), self.config.mount_point.clone())
+                        };
+                    let full_mounted = match local_mount {
+                        Some(ref mp) if !mp.trim().is_empty() => {
+                            PathBuf::from(mp.trim()).join(&rel_in_vol)
+                        }
+                        _ => PathBuf::from(&rel_in_vol),
+                    };
+                    let display_title = match vol_label {
+                        Some(lbl) => format!("[{}]  {}", lbl, rel_in_vol),
+                        None => rel_in_vol.clone(),
                     };
                     let mut meta = format!("Mode {:04o}", entry.mode & 0o7777);
                     if !entry.is_dir {
@@ -1837,7 +2772,7 @@ impl EspVaultApp {
                             ));
                         }
                     }
-                    pref_row(ui, &entry.path, &meta, |ui| {
+                    pref_row(ui, &display_title, &meta, |ui| {
                         if button(ui, !self.busy, BtnStyle::Danger, "Delete").clicked() {
                             self.selected_entry_path = None;
                             self.start_delete(ctx, entry.path.clone());
@@ -1901,19 +2836,15 @@ impl EspVaultApp {
 
             pref_row(
                 ui,
-                "FUSE Mount Directory",
-                "Local folder on this PC where decrypted files are mounted in RAM",
+                "Encrypted Volumes & Mount Points",
+                &format!(
+                    "{} volume mount point(s) configured on this PC",
+                    self.volume_mounts.len()
+                ),
                 |ui| {
-                    if button(ui, true, BtnStyle::Secondary, "Browse...").clicked() {
-                        if let Some(folder) = rfd::FileDialog::new().pick_folder() {
-                            self.draft_mount_point = folder.to_string_lossy().into_owned();
-                        }
+                    if button(ui, true, BtnStyle::Secondary, "Manage Mount Points").clicked() {
+                        self.active_tab = ActiveTab::Mounts;
                     }
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.draft_mount_point)
-                            .desired_width(230.0)
-                            .hint_text("Not set"),
-                    );
                 },
             );
 
@@ -1972,7 +2903,6 @@ impl EspVaultApp {
                         } else {
                             PortMode::Manual(self.draft_manual_port.clone())
                         };
-                        self.config.set_mount_point(self.draft_mount_point.clone());
                         match self.config.save() {
                             Ok(()) => {
                                 self.log("Saved configuration to ~/.config/esp-vault/config.json");

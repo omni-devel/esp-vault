@@ -13,7 +13,7 @@ static VaultStorage vault;
 static proto::Frame rx_frame;
 static uint8_t tx_buf[proto::MAX_PAYLOAD];
 
-static const char* FW_VERSION = "1.5.0";
+static const char* FW_VERSION = "2.0.0";
 static const char* BOARD_NAME = "ESP32-CAM-AI-Thinker";
 
 // Native brick-proof USB Serial OTA state (strictly gated by physical 5s button hold!)
@@ -286,6 +286,69 @@ static void handle_frame(const proto::Frame& f) {
             uint32_t mode = proto::read_u32_le(f.payload + 2 + plen);
             uint64_t mtime = proto::read_u64_le(f.payload + 2 + plen + 4);
             proto::Status st = vault.setattr_entry(path, mode, mtime);
+            proto::send_response(st, f.seq);
+            break;
+        }
+
+        case proto::CMD_CREATE_VOLUME: {
+            if (f.len < 2) {
+                proto::send_response(proto::STATUS_ERR_INVALID_ARGS, f.seq);
+                break;
+            }
+            uint16_t llen = proto::read_u16_le(f.payload);
+            if (2 + llen != f.len) {
+                proto::send_response(proto::STATUS_ERR_INVALID_ARGS, f.seq);
+                break;
+            }
+            std::string label(reinterpret_cast<const char*>(f.payload + 2), llen);
+            std::string vol_id;
+            proto::Status st = vault.create_volume(label, vol_id);
+            if (st != proto::STATUS_OK) {
+                proto::send_response(st, f.seq);
+                break;
+            }
+            uint16_t ilen = static_cast<uint16_t>(vol_id.size());
+            proto::write_u16_le(tx_buf, ilen);
+            memcpy(tx_buf + 2, vol_id.data(), ilen);
+            tx_used = static_cast<uint16_t>(2 + ilen);
+            proto::send_response(proto::STATUS_OK, f.seq, tx_buf, tx_used);
+            break;
+        }
+
+        case proto::CMD_RENAME_VOLUME: {
+            if (f.len < 4) {
+                proto::send_response(proto::STATUS_ERR_INVALID_ARGS, f.seq);
+                break;
+            }
+            uint16_t ilen = proto::read_u16_le(f.payload);
+            if (2 + ilen + 2 > f.len) {
+                proto::send_response(proto::STATUS_ERR_INVALID_ARGS, f.seq);
+                break;
+            }
+            uint16_t llen = proto::read_u16_le(f.payload + 2 + ilen);
+            if (2 + ilen + 2 + llen != f.len) {
+                proto::send_response(proto::STATUS_ERR_INVALID_ARGS, f.seq);
+                break;
+            }
+            std::string vol_id(reinterpret_cast<const char*>(f.payload + 2), ilen);
+            std::string new_label(reinterpret_cast<const char*>(f.payload + 2 + ilen + 2), llen);
+            proto::Status st = vault.rename_volume(vol_id, new_label);
+            proto::send_response(st, f.seq);
+            break;
+        }
+
+        case proto::CMD_DELETE_VOLUME: {
+            if (f.len < 2) {
+                proto::send_response(proto::STATUS_ERR_INVALID_ARGS, f.seq);
+                break;
+            }
+            uint16_t ilen = proto::read_u16_le(f.payload);
+            if (2 + ilen != f.len) {
+                proto::send_response(proto::STATUS_ERR_INVALID_ARGS, f.seq);
+                break;
+            }
+            std::string vol_id(reinterpret_cast<const char*>(f.payload + 2), ilen);
+            proto::Status st = vault.delete_volume(vol_id);
             proto::send_response(st, f.seq);
             break;
         }

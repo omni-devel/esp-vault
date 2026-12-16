@@ -53,6 +53,9 @@ pub enum CliCommand {
         port: Option<String>,
         #[arg(short, long)]
         mountpoint: Option<PathBuf>,
+        /// Volume ID or label to mount (defaults to the first volume on the device)
+        #[arg(short, long)]
+        volume: Option<String>,
         /// Master password (omit to enter securely without terminal echo)
         #[arg(long)]
         password: Option<String>,
@@ -205,6 +208,7 @@ pub fn run_cli(cmd: CliCommand) -> Result<(), String> {
         CliCommand::Mount {
             port,
             mountpoint,
+            volume,
             password,
         } => {
             let mut password = match password {
@@ -212,28 +216,61 @@ pub fn run_cli(cmd: CliCommand) -> Result<(), String> {
                 None => read_password_prompt("Master password: ")?,
             };
             let cfg = VaultConfig::load();
-            let mp = match mountpoint {
-                Some(p) => p,
-                None => match cfg.configured_mount_point() {
-                    Some(p) => PathBuf::from(p),
-                    None => {
-                        return Err(
-                            "No mount point configured yet. Specify one with --mountpoint <DIR>."
-                                .into(),
-                        );
-                    }
-                },
-            };
             let mut client = open_or_discover(port)?;
             let res = client.unlock(&password).map_err(|e| e.to_string());
             password.zeroize();
             res?;
 
+            let parsed = client.list_index().map_err(|e| e.to_string())?;
+            let chosen_vol = if let Some(ref selector) = volume {
+                parsed
+                    .volumes
+                    .iter()
+                    .find(|v| v.id == *selector || v.label.eq_ignore_ascii_case(selector))
+                    .cloned()
+                    .ok_or_else(|| format!("Volume '{}' not found on device.", selector))?
+            } else {
+                parsed
+                    .volumes
+                    .first()
+                    .cloned()
+                    .unwrap_or(esp_vault_core::VaultVolume {
+                        id: String::new(),
+                        label: "Default Vault".to_string(),
+                    })
+            };
+
+            let mp = match mountpoint {
+                Some(p) => p,
+                None => {
+                    let from_vol = if !chosen_vol.id.is_empty() {
+                        cfg.mount_point_for(&chosen_vol.id).map(PathBuf::from)
+                    } else {
+                        None
+                    };
+                    match from_vol.or_else(|| cfg.configured_mount_point().map(PathBuf::from)) {
+                        Some(p) => p,
+                        None => {
+                            return Err(
+                                "No mount point configured for this volume. Specify one with --mountpoint <DIR>."
+                                    .into(),
+                            );
+                        }
+                    }
+                }
+            };
+
+            let vol_scope = if chosen_vol.id.is_empty() {
+                None
+            } else {
+                Some(chosen_vol.id.clone())
+            };
             let client = Arc::new(Mutex::new(client));
-            let mounted = MountedVault::mount(Arc::clone(&client), mp.clone())
+            let mounted = MountedVault::mount(Arc::clone(&client), mp.clone(), vol_scope)
                 .map_err(|e| e.to_string())?;
             println!(
-                "Vault mounted at {}. Press Enter to unmount and lock...",
+                "Volume '{}' mounted at {}. Press Enter to unmount and lock...",
+                chosen_vol.label,
                 mounted.mountpoint().display()
             );
             let mut line = String::new();

@@ -12,8 +12,9 @@ static const char* PATH_DATA_DIR   = "/vault/d";
 static const char* PATH_INDEX      = "/vault/index.enc";
 static const char* PATH_INDEX_TMP  = "/vault/index.enc.tmp";
 
-static const uint8_t INDEX_MAGIC[4] = {'E','V','I','1'};
-static const uint8_t FILE_MAGIC[4]  = {'E','V','F','1'};
+static const uint8_t INDEX_MAGIC_V1[4] = {'E','V','I','1'};
+static const uint8_t INDEX_MAGIC_V2[4] = {'E','V','I','2'};
+static const uint8_t FILE_MAGIC[4]     = {'E','V','F','1'};
 
 static uint8_t chunk_io_buf[2 + proto::CHUNK_SIZE + crypto::TAG_LEN];
 
@@ -221,15 +222,52 @@ bool VaultStorage::write_vault_header(const crypto::VaultHeader& hdr) {
     return SD_MMC.rename(PATH_HEADER_TMP, PATH_HEADER);
 }
 
+std::string VaultStorage::generate_volume_id() {
+    uint8_t raw[8];
+    crypto::random_bytes(raw, sizeof(raw));
+    static const char hex[] = "0123456789abcdef";
+    char out[17];
+    for (int i = 0; i < 8; ++i) {
+        out[i * 2]     = hex[(raw[i] >> 4) & 0x0F];
+        out[i * 2 + 1] = hex[raw[i] & 0x0F];
+    }
+    out[16] = '\0';
+    return std::string(out, 16);
+}
+
+int VaultStorage::find_volume_by_id(const std::string& vol_id) const {
+    for (size_t i = 0; i < volumes_.size(); ++i) {
+        if (volumes_[i].id == vol_id) {
+            return static_cast<int>(i);
+        }
+    }
+    return -1;
+}
+
 std::vector<uint8_t> VaultStorage::serialize_index_plain() const {
     std::vector<uint8_t> out;
-    out.reserve(12 + index_.size() * 48);
+    out.reserve(16 + volumes_.size() * 40 + index_.size() * 56);
 
-    // magic(4) + next_id(4) + count(4)
-    out.insert(out.end(), INDEX_MAGIC, INDEX_MAGIC + 4);
+    // EVI2: magic(4) + next_id(4) + vol_count(4) + volumes[] + entry_count(4) + entries[]
+    out.insert(out.end(), INDEX_MAGIC_V2, INDEX_MAGIC_V2 + 4);
     uint8_t buf8[8];
     proto::write_u32_le(buf8, next_id_);
     out.insert(out.end(), buf8, buf8 + 4);
+    proto::write_u32_le(buf8, static_cast<uint32_t>(volumes_.size()));
+    out.insert(out.end(), buf8, buf8 + 4);
+
+    for (const auto& v : volumes_) {
+        uint16_t ilen = static_cast<uint16_t>(v.id.size());
+        proto::write_u16_le(buf8, ilen);
+        out.insert(out.end(), buf8, buf8 + 2);
+        out.insert(out.end(), v.id.begin(), v.id.end());
+
+        uint16_t llen = static_cast<uint16_t>(v.label.size());
+        proto::write_u16_le(buf8, llen);
+        out.insert(out.end(), buf8, buf8 + 2);
+        out.insert(out.end(), v.label.begin(), v.label.end());
+    }
+
     proto::write_u32_le(buf8, static_cast<uint32_t>(index_.size()));
     out.insert(out.end(), buf8, buf8 + 4);
 
@@ -251,12 +289,41 @@ std::vector<uint8_t> VaultStorage::serialize_index_plain() const {
     return out;
 }
 
-bool VaultStorage::deserialize_index_plain(const uint8_t* buf, size_t len) {
-    if (len < 12 || memcmp(buf, INDEX_MAGIC, 4) != 0) {
+bool VaultStorage::deserialize_index_plain(const uint8_t* buf, size_t len, bool& out_migrated) {
+    out_migrated = false;
+    if (len < 12) return false;
+
+    bool is_v2 = (memcmp(buf, INDEX_MAGIC_V2, 4) == 0);
+    bool is_v1 = (memcmp(buf, INDEX_MAGIC_V1, 4) == 0);
+    if (!is_v2 && !is_v1) {
         return false;
     }
+
     size_t o = 4;
     uint32_t nid = proto::read_u32_le(buf + o); o += 4;
+
+    std::vector<VaultVolume> parsed_vols;
+    if (is_v2) {
+        if (o + 4 > len) return false;
+        uint32_t vcnt = proto::read_u32_le(buf + o); o += 4;
+        if (vcnt > 256) return false;
+        parsed_vols.reserve(vcnt);
+        for (uint32_t i = 0; i < vcnt; ++i) {
+            if (o + 2 > len) return false;
+            uint16_t ilen = proto::read_u16_le(buf + o); o += 2;
+            if (o + ilen + 2 > len) return false;
+            VaultVolume v;
+            v.id.assign(reinterpret_cast<const char*>(buf + o), ilen);
+            o += ilen;
+            uint16_t llen = proto::read_u16_le(buf + o); o += 2;
+            if (o + llen > len) return false;
+            v.label.assign(reinterpret_cast<const char*>(buf + o), llen);
+            o += llen;
+            parsed_vols.push_back(std::move(v));
+        }
+    }
+
+    if (o + 4 > len) return false;
     uint32_t cnt = proto::read_u32_le(buf + o); o += 4;
 
     std::vector<VaultEntry> parsed;
@@ -276,7 +343,29 @@ bool VaultStorage::deserialize_index_plain(const uint8_t* buf, size_t len) {
         o += plen;
         parsed.push_back(std::move(e));
     }
+
+    if (is_v1) {
+        // Lossless automatic migration from EVI1 -> EVI2:
+        // Create a Default Vault with a fresh hardware-TRNG ID and scope all existing entries under "<vol_id>/".
+        VaultVolume def_vol;
+        def_vol.id = generate_volume_id();
+        def_vol.label = "Default Vault";
+        std::string prefix = def_vol.id + "/";
+        for (auto& e : parsed) {
+            e.path = prefix + e.path;
+        }
+        parsed_vols.push_back(std::move(def_vol));
+        out_migrated = true;
+    } else if (parsed_vols.empty()) {
+        VaultVolume def_vol;
+        def_vol.id = generate_volume_id();
+        def_vol.label = "Default Vault";
+        parsed_vols.push_back(std::move(def_vol));
+        out_migrated = true;
+    }
+
     next_id_ = (nid == 0) ? 1 : nid;
+    volumes_ = std::move(parsed_vols);
     index_ = std::move(parsed);
     return true;
 }
@@ -356,10 +445,19 @@ bool VaultStorage::load_index() {
         crypto::zeroize(plain.data(), plain.size());
         return false;
     }
-    bool parsed = deserialize_index_plain(plain.data(), plain.size());
+    bool migrated = false;
+    bool parsed = deserialize_index_plain(plain.data(), plain.size(), migrated);
     if (parsed) {
-        index_cache_ = std::move(plain);
-        index_cache_valid_ = true;
+        if (migrated) {
+            crypto::zeroize(plain.data(), plain.size());
+            // Atomically persist upgraded EVI2 index (also refreshes index_cache_)
+            if (!save_index()) {
+                return false;
+            }
+        } else {
+            index_cache_ = std::move(plain);
+            index_cache_valid_ = true;
+        }
     } else {
         crypto::zeroize(plain.data(), plain.size());
     }
@@ -409,6 +507,11 @@ proto::Status VaultStorage::init_vault(const uint8_t* pw, size_t pw_len) {
     }
 
     index_.clear();
+    volumes_.clear();
+    VaultVolume def_vol;
+    def_vol.id = generate_volume_id();
+    def_vol.label = "Default Vault";
+    volumes_.push_back(std::move(def_vol));
     next_id_ = 1;
     if (!save_index()) {
         gcm_.clear();
@@ -493,6 +596,7 @@ proto::Status VaultStorage::lock() {
     crypto::zeroize(dek_, sizeof(dek_));
     crypto::zeroize(chunk_io_buf, sizeof(chunk_io_buf));
     index_.clear();
+    volumes_.clear();
     next_id_ = 1;
     if (sd_mounted_ && state_ == proto::STATE_UNLOCKED) {
         state_ = proto::STATE_LOCKED;
@@ -600,6 +704,7 @@ proto::Status VaultStorage::format_sd(bool regen_pepper) {
     crypto::zeroize(dek_, sizeof(dek_));
     crypto::zeroize(chunk_io_buf, sizeof(chunk_io_buf));
     index_.clear();
+    volumes_.clear();
     next_id_ = 1;
     usage_cached_ = false;
     if (failed_attempts_ != 0) {
@@ -1024,5 +1129,85 @@ proto::Status VaultStorage::setattr_entry(const std::string& path, uint32_t mode
     if (idx < 0) return proto::STATUS_ERR_NOT_FOUND;
     index_[idx].mode = mode;
     index_[idx].mtime = mtime;
+    return save_index() ? proto::STATUS_OK : proto::STATUS_ERR_IO;
+}
+
+static bool is_valid_volume_label(const std::string& label) {
+    if (label.empty() || label.size() > 64) return false;
+    for (char c : label) {
+        unsigned char uc = static_cast<unsigned char>(c);
+        if (uc < 0x20) return false;
+    }
+    return true;
+}
+
+proto::Status VaultStorage::create_volume(const std::string& label, std::string& out_id) {
+    if (state_ != proto::STATE_UNLOCKED) return proto::STATUS_ERR_LOCKED;
+    if (!is_valid_volume_label(label)) return proto::STATUS_ERR_INVALID_ARGS;
+    if (volumes_.size() >= 64) return proto::STATUS_ERR_INVALID_ARGS;
+
+    std::string id;
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        id = generate_volume_id();
+        if (find_volume_by_id(id) < 0) break;
+    }
+    if (find_volume_by_id(id) >= 0) return proto::STATUS_ERR_CRYPTO;
+
+    VaultVolume v;
+    v.id = id;
+    v.label = label;
+    volumes_.push_back(std::move(v));
+    if (!save_index()) {
+        volumes_.pop_back();
+        return proto::STATUS_ERR_IO;
+    }
+    out_id = id;
+    return proto::STATUS_OK;
+}
+
+proto::Status VaultStorage::rename_volume(const std::string& vol_id, const std::string& new_label) {
+    if (state_ != proto::STATE_UNLOCKED) return proto::STATUS_ERR_LOCKED;
+    if (!is_valid_volume_label(new_label)) return proto::STATUS_ERR_INVALID_ARGS;
+    int idx = find_volume_by_id(vol_id);
+    if (idx < 0) return proto::STATUS_ERR_NOT_FOUND;
+
+    std::string old_label = volumes_[idx].label;
+    volumes_[idx].label = new_label;
+    if (!save_index()) {
+        volumes_[idx].label = old_label;
+        return proto::STATUS_ERR_IO;
+    }
+    return proto::STATUS_OK;
+}
+
+proto::Status VaultStorage::delete_volume(const std::string& vol_id) {
+    if (state_ != proto::STATE_UNLOCKED) return proto::STATUS_ERR_LOCKED;
+    int vidx = find_volume_by_id(vol_id);
+    if (vidx < 0) return proto::STATUS_ERR_NOT_FOUND;
+
+    abort_active_write();
+    close_read_cache();
+
+    std::string prefix = vol_id + "/";
+    std::vector<VaultEntry> kept;
+    kept.reserve(index_.size());
+    {
+        SdActivityLed led;
+        for (auto& e : index_) {
+            if (e.path.size() > prefix.size() &&
+                e.path.compare(0, prefix.size(), prefix) == 0) {
+                if (!e.is_dir) {
+                    uint64_t removed_disk = estimate_encrypted_size(e.size);
+                    std::string fpath = data_file_path(e.id, false);
+                    SD_MMC.remove(fpath.c_str());
+                    adjust_cached_usage(-static_cast<int64_t>(removed_disk));
+                }
+            } else {
+                kept.push_back(std::move(e));
+            }
+        }
+    }
+    index_ = std::move(kept);
+    volumes_.erase(volumes_.begin() + vidx);
     return save_index() ? proto::STATUS_OK : proto::STATUS_ERR_IO;
 }

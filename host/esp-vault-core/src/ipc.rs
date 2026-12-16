@@ -1,7 +1,8 @@
 use crate::config::PortMode;
 use crate::error::{Result, VaultError};
-use crate::protocol::{DeviceInfo, DeviceStatus, VaultEntry};
+use crate::protocol::{DeviceInfo, DeviceStatus, VaultEntry, VaultVolume};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -29,6 +30,12 @@ pub struct DaemonSnapshot {
     pub device_status: Option<DeviceStatus>,
     pub mounted: bool,
     pub mount_point: Option<String>,
+    #[serde(default)]
+    pub volumes: Vec<VaultVolume>,
+    #[serde(default)]
+    pub volume_mounts: BTreeMap<String, String>,
+    #[serde(default)]
+    pub mounted_volumes: Vec<String>,
     pub session_timeout_minutes: u64,
     pub session_remaining_secs: Option<u64>,
     pub entries: Vec<VaultEntry>,
@@ -47,6 +54,8 @@ pub enum IpcRequest {
         password: String,
         auto_mount: bool,
         mount_point: Option<String>,
+        #[serde(default)]
+        volume_label: Option<String>,
     },
     UnlockAndMount {
         password: String,
@@ -55,6 +64,29 @@ pub enum IpcRequest {
     },
     Mount {
         mount_point: Option<String>,
+    },
+    MountAll,
+    MountVolume {
+        volume_id: String,
+    },
+    UnmountVolume {
+        volume_id: String,
+    },
+    SetVolumeMount {
+        volume_id: String,
+        mount_point: Option<String>,
+        mount_now: bool,
+    },
+    CreateVolume {
+        label: String,
+        mount_point: Option<String>,
+    },
+    RenameVolume {
+        volume_id: String,
+        new_label: String,
+    },
+    DeleteVolume {
+        volume_id: String,
     },
     Unmount,
     Lock,

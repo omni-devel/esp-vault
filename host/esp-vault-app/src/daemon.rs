@@ -1,10 +1,12 @@
 use chrono::Local;
 use esp_vault_core::{
     list_serial_ports, socket_path, DaemonSnapshot, DeviceInfo, DeviceStatus, IpcRequest,
-    IpcResponse, PortCache, PortMode, VaultClient, VaultConfig, VaultEntry, VaultState,
+    IpcResponse, ParsedIndex, PortCache, PortMode, VaultClient, VaultConfig, VaultEntry,
+    VaultState, VaultVolume,
 };
 use esp_vault_fuse::{FsControl, MountedVault};
 use parking_lot::Mutex;
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
@@ -80,7 +82,7 @@ struct PromptGate {
 fn try_spawn_unlock_prompt(
     gate_arc: Arc<Mutex<PromptGate>>,
     respect_cooldown: bool,
-    control: Option<Arc<FsControl>>,
+    controls: Vec<Arc<FsControl>>,
 ) -> bool {
     {
         let gate = gate_arc.lock();
@@ -116,7 +118,7 @@ fn try_spawn_unlock_prompt(
                 drop(gate);
                 // If the user closed/cancelled the dialog without unlocking, wake all frozen
                 // FUSE operations immediately so they return EACCES instead of hanging.
-                if let Some(ctrl) = control {
+                for ctrl in controls {
                     if !ctrl.is_unlocked() {
                         ctrl.cancel_waiters();
                     }
@@ -139,9 +141,10 @@ struct DaemonState {
     resolved_port: Option<String>,
     device_info: Option<DeviceInfo>,
     device_status: Option<DeviceStatus>,
-    mounted: Option<MountedVault>,
+    mounted: HashMap<String, MountedVault>,
     prompt_gate: Arc<Mutex<PromptGate>>,
     session_expires_at: Option<Instant>,
+    volumes: Vec<VaultVolume>,
     entries: Vec<VaultEntry>,
     prompted_for_current_connection: bool,
     logs: Vec<String>,
@@ -158,9 +161,10 @@ impl DaemonState {
             resolved_port: None,
             device_info: None,
             device_status: None,
-            mounted: None,
+            mounted: HashMap::new(),
             prompt_gate: Arc::new(Mutex::new(PromptGate::default())),
             session_expires_at: None,
+            volumes: Vec::new(),
             entries: Vec::new(),
             prompted_for_current_connection: false,
             logs: Vec::new(),
@@ -179,10 +183,40 @@ impl DaemonState {
         }
     }
 
+    fn all_controls(&self) -> Vec<Arc<FsControl>> {
+        self.mounted
+            .values()
+            .map(|m| Arc::clone(m.control()))
+            .collect()
+    }
+
+    fn any_unlocked_mount(&self) -> bool {
+        self.mounted.values().any(|m| m.control().is_unlocked())
+    }
+
+    fn mark_all_locked(&self) {
+        for m in self.mounted.values() {
+            m.mark_locked();
+        }
+    }
+
     fn snapshot(&self) -> DaemonSnapshot {
         let session_remaining_secs = self
             .session_expires_at
             .map(|exp| exp.saturating_duration_since(Instant::now()).as_secs());
+        let mut mounted_volumes: Vec<String> = self
+            .mounted
+            .iter()
+            .filter(|(_, m)| m.control().is_unlocked())
+            .map(|(k, _)| k.clone())
+            .collect();
+        mounted_volumes.sort();
+
+        let primary_mount = mounted_volumes
+            .first()
+            .and_then(|vid| self.config.mount_point_for(vid).map(str::to_string))
+            .or_else(|| self.config.mount_point.clone());
+
         DaemonSnapshot {
             daemon_running: true,
             connected: self.client.is_some(),
@@ -192,12 +226,11 @@ impl DaemonState {
             available_ports: list_serial_ports(),
             device_info: self.device_info.clone(),
             device_status: self.device_status.clone(),
-            mounted: self
-                .mounted
-                .as_ref()
-                .map(|m| m.control().is_unlocked())
-                .unwrap_or(false),
-            mount_point: self.config.mount_point.clone(),
+            mounted: !mounted_volumes.is_empty(),
+            mount_point: primary_mount,
+            volumes: self.volumes.clone(),
+            volume_mounts: self.config.volume_mounts.clone(),
+            mounted_volumes,
             session_timeout_minutes: self.config.session_timeout_minutes,
             session_remaining_secs,
             entries: self.entries.clone(),
@@ -206,9 +239,11 @@ impl DaemonState {
     }
 
     fn sync_fs_usage(&self) {
-        if let (Some(ref m), Some(ref st)) = (&self.mounted, &self.device_status) {
-            m.control()
-                .update_sd_usage(st.sd_total_bytes, st.sd_used_bytes);
+        if let Some(ref st) = self.device_status {
+            for m in self.mounted.values() {
+                m.control()
+                    .update_sd_usage(st.sd_total_bytes, st.sd_used_bytes);
+            }
         }
     }
 
@@ -222,8 +257,17 @@ impl DaemonState {
         }
     }
 
-    fn unmount_if_mounted(&mut self) {
-        if let Some(m) = self.mounted.take() {
+    fn unmount_volume(&mut self, vol_id: &str) {
+        if let Some(m) = self.mounted.remove(vol_id) {
+            let p = m.mountpoint().display().to_string();
+            m.unmount();
+            self.log(format!("Unmounted FUSE filesystem at {}", p));
+        }
+    }
+
+    fn unmount_all(&mut self) {
+        let drained: Vec<(String, MountedVault)> = self.mounted.drain().collect();
+        for (_, m) in drained {
             let p = m.mountpoint().display().to_string();
             m.unmount();
             self.log(format!("Unmounted FUSE filesystem at {}", p));
@@ -231,7 +275,7 @@ impl DaemonState {
     }
 
     fn disconnect_internal(&mut self, lock_device: bool) {
-        self.unmount_if_mounted();
+        self.unmount_all();
         if lock_device {
             if let Some(ref c) = self.client {
                 let _ = c.lock().lock();
@@ -242,6 +286,7 @@ impl DaemonState {
         self.device_info = None;
         self.device_status = None;
         self.session_expires_at = None;
+        self.volumes.clear();
         self.entries.clear();
         self.prompted_for_current_connection = false;
     }
@@ -251,7 +296,7 @@ impl DaemonState {
         client: VaultClient,
         info: DeviceInfo,
         status: Option<DeviceStatus>,
-        entries: Vec<VaultEntry>,
+        parsed: ParsedIndex,
     ) {
         let port = client.port_name().to_string();
         self.config.cached_port = Some(port.clone());
@@ -261,7 +306,8 @@ impl DaemonState {
         self.resolved_port = Some(port.clone());
         self.device_info = Some(info.clone());
         self.device_status = status.clone();
-        self.entries = entries;
+        self.volumes = parsed.volumes;
+        self.entries = parsed.entries;
         self.client = Some(Arc::new(Mutex::new(client)));
         self.prompted_for_current_connection = false;
 
@@ -272,47 +318,79 @@ impl DaemonState {
 
         if let Some(st) = status {
             if st.state == VaultState::Locked {
-                if self.config.configured_mount_point().is_some() {
-                    if let Err(e) = self.ensure_fuse_mounted(false) {
-                        self.log(format!("Gatekeeper FUSE mount failed: {}", e));
-                    }
-                }
+                self.arm_locked_gatekeepers();
                 if self.config.auto_mount_on_connect {
                     self.prompted_for_current_connection = true;
-                    let ctrl = self.mounted.as_ref().map(|m| Arc::clone(m.control()));
-                    if try_spawn_unlock_prompt(Arc::clone(&self.prompt_gate), false, ctrl) {
+                    let ctrls = self.all_controls();
+                    if try_spawn_unlock_prompt(Arc::clone(&self.prompt_gate), false, ctrls) {
                         self.log("Launching password unlock prompt...");
                     }
                 }
-            } else if st.state == VaultState::Unlocked
-                && self.config.auto_mount_on_connect
-                && self.config.configured_mount_point().is_some()
-            {
-                let _ = self.ensure_fuse_mounted(true);
+            } else if st.state == VaultState::Unlocked && self.config.auto_mount_on_connect {
+                let _ = self.mount_all_mapped_volumes(true);
             }
         }
         self.sync_fs_usage();
     }
 
-    fn ensure_fuse_mounted(&mut self, unlocked: bool) -> Result<(), String> {
-        if let Some(ref m) = self.mounted {
-            self.sync_fs_usage();
-            if unlocked {
-                m.control().preload_entries(self.entries.clone());
-                m.mark_unlocked();
-                self.start_session_timer();
-            } else {
-                m.mark_locked();
+    /// Arms locked FUSE gatekeepers for every locally configured volume mount path
+    /// so accessing any of them triggers the unlock prompt and freezes cleanly until unlock.
+    fn arm_locked_gatekeepers(&mut self) {
+        let mappings: Vec<(String, String)> = self
+            .config
+            .volume_mounts
+            .iter()
+            .filter(|(_, p)| !p.trim().is_empty())
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (vol_id, path) in mappings {
+            if let Err(e) = self.mount_volume_at(&vol_id, &path, false) {
+                self.log(format!("Gatekeeper FUSE mount failed for {}: {}", path, e));
             }
-            return Ok(());
         }
+    }
+
+    fn mount_volume(&mut self, vol_id: &str, unlocked: bool) -> Result<(), String> {
+        let path = if vol_id.is_empty() {
+            self.config
+                .configured_mount_point()
+                .map(str::to_string)
+                .ok_or_else(|| "No mount directory configured on this computer yet.".to_string())?
+        } else {
+            self.config
+                .mount_point_for(vol_id)
+                .map(str::to_string)
+                .ok_or_else(|| format!("No local mount directory assigned for volume '{}'.", vol_id))?
+        };
+        self.mount_volume_at(vol_id, &path, unlocked)
+    }
+
+    fn mount_volume_at(
+        &mut self,
+        vol_id: &str,
+        mp_str: &str,
+        unlocked: bool,
+    ) -> Result<(), String> {
+        let mp = PathBuf::from(mp_str.trim());
+        if let Some(existing) = self.mounted.get(vol_id) {
+            if existing.mountpoint() == mp.as_path() {
+                self.sync_fs_usage();
+                if unlocked {
+                    existing.control().preload_entries(self.entries.clone());
+                    existing.mark_unlocked();
+                    self.start_session_timer();
+                } else {
+                    existing.mark_locked();
+                }
+                return Ok(());
+            } else {
+                self.unmount_volume(vol_id);
+            }
+        }
+
         let Some(client) = self.client.clone() else {
             return Err("No device connected".into());
         };
-        let Some(mp_str) = self.config.configured_mount_point() else {
-            return Err("No mount directory configured on this computer yet.".into());
-        };
-        let mp = PathBuf::from(mp_str);
         let control = Arc::new(FsControl::new(unlocked));
         if let Some(ref st) = self.device_status {
             control.update_sd_usage(st.sd_total_bytes, st.sd_used_bytes);
@@ -324,30 +402,36 @@ impl DaemonState {
         let cb_control = Arc::clone(&control);
         let cb_gate = Arc::clone(&self.prompt_gate);
 
-        // Launches `unlock-prompt` asynchronously; FUSE then blocks cleanly on `control`'s
-        // Condvar until unlocked, cancelled (prompt closed), or device disconnected.
         let on_locked_access: esp_vault_fuse::fs::UnlockCallback = Arc::new(move || {
             if !cb_control.is_unlocked() {
                 let visible = try_spawn_unlock_prompt(
                     Arc::clone(&cb_gate),
                     true,
-                    Some(Arc::clone(&cb_control)),
+                    vec![Arc::clone(&cb_control)],
                 );
                 if !visible {
-                    // Prompt suppressed by short post-cancel cooldown or failed to spawn:
-                    // do not freeze the caller without a visible password dialog.
                     cb_control.cancel_waiters();
                 }
             }
         });
 
-        match MountedVault::mount_with_control(client, mp.clone(), control, Some(on_locked_access))
-        {
+        let scope_id = if vol_id.is_empty() {
+            None
+        } else {
+            Some(vol_id.to_string())
+        };
+        match MountedVault::mount_with_control(
+            client,
+            mp.clone(),
+            scope_id,
+            control,
+            Some(on_locked_access),
+        ) {
             Ok(m) => {
-                self.mounted = Some(m);
+                self.mounted.insert(vol_id.to_string(), m);
                 if unlocked {
                     self.start_session_timer();
-                    self.log(format!("Mounted encrypted vault at {}", mp.display()));
+                    self.log(format!("Mounted encrypted volume '{}' at {}", vol_id, mp.display()));
                 } else {
                     self.log(format!(
                         "Armed locked FUSE gatekeeper at {}",
@@ -356,25 +440,56 @@ impl DaemonState {
                 }
                 Ok(())
             }
-            Err(e) => Err(format!("FUSE mount failed: {}", e)),
+            Err(e) => Err(format!("FUSE mount failed at {}: {}", mp.display(), e)),
         }
+    }
+
+    fn mount_all_mapped_volumes(&mut self, unlocked: bool) -> Vec<String> {
+        // Unmount any stale gatekeeper whose volume ID is not present on this ESP32
+        let valid_ids: std::collections::HashSet<String> =
+            self.volumes.iter().map(|v| v.id.clone()).collect();
+        let stale: Vec<String> = self
+            .mounted
+            .keys()
+            .filter(|k| !valid_ids.contains(*k))
+            .cloned()
+            .collect();
+        for sid in stale {
+            self.unmount_volume(&sid);
+        }
+
+        let mut errs = Vec::new();
+        let vol_ids: Vec<String> = self.volumes.iter().map(|v| v.id.clone()).collect();
+        for vid in vol_ids {
+            let has_path = if vid.is_empty() {
+                self.config.configured_mount_point().is_some()
+            } else {
+                self.config.mount_point_for(&vid).is_some()
+            };
+            if has_path {
+                if let Err(e) = self.mount_volume(&vid, unlocked) {
+                    errs.push(e);
+                }
+            }
+        }
+        errs
     }
 }
 
 /// Fetches device status + index using `client` mutex WITHOUT holding `DaemonState` mutex.
-fn query_device(client: &Arc<Mutex<VaultClient>>) -> Option<(DeviceStatus, Vec<VaultEntry>)> {
+fn query_device(client: &Arc<Mutex<VaultClient>>) -> Option<(DeviceStatus, ParsedIndex)> {
     let mut c = client.lock();
     let st = c.get_status().ok()?;
-    let entries = if st.state == VaultState::Unlocked {
+    let parsed = if st.state == VaultState::Unlocked {
         c.list_index().unwrap_or_default()
     } else {
-        Vec::new()
+        ParsedIndex::default()
     };
-    Some((st, entries))
+    Some((st, parsed))
 }
 
 /// Probes a candidate port and fetches its initial status completely outside `DaemonState` lock.
-fn prepare_client(mut client: VaultClient) -> (VaultClient, Option<DeviceStatus>, Vec<VaultEntry>) {
+fn prepare_client(mut client: VaultClient) -> (VaultClient, Option<DeviceStatus>, ParsedIndex) {
     let mut status = None;
     for _ in 0..3 {
         if let Ok(st) = client.get_status() {
@@ -383,12 +498,12 @@ fn prepare_client(mut client: VaultClient) -> (VaultClient, Option<DeviceStatus>
         }
         std::thread::sleep(Duration::from_millis(250));
     }
-    let entries = if status.as_ref().map(|s| s.state) == Some(VaultState::Unlocked) {
+    let parsed = if status.as_ref().map(|s| s.state) == Some(VaultState::Unlocked) {
         client.list_index().unwrap_or_default()
     } else {
-        Vec::new()
+        ParsedIndex::default()
     };
-    (client, status, entries)
+    (client, status, parsed)
 }
 
 fn process_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) -> IpcResponse {
@@ -410,7 +525,7 @@ fn process_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) -> IpcRespo
             st.log("Configuration reloaded.");
             if old_mode != st.config.port_mode {
                 st.disconnect_internal(true);
-            } else if st.mounted.is_some() {
+            } else if st.any_unlocked_mount() {
                 st.start_session_timer();
             }
             IpcResponse::Ok {
@@ -422,10 +537,11 @@ fn process_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) -> IpcRespo
         IpcRequest::RescanNow => {
             let existing_client = { state.lock().client.clone() };
             if let Some(client) = existing_client {
-                if let Some((dev_st, entries)) = query_device(&client) {
+                if let Some((dev_st, parsed)) = query_device(&client) {
                     let mut st = state.lock();
                     st.device_status = Some(dev_st);
-                    st.entries = entries;
+                    st.volumes = parsed.volumes;
+                    st.entries = parsed.entries;
                     st.sync_fs_usage();
                 }
                 let st = state.lock();
@@ -447,10 +563,10 @@ fn process_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) -> IpcRespo
                 PortMode::Manual(p) => VaultClient::open_fast(&p).ok(),
             };
             if let Some((c, info)) = found {
-                let (c, dev_st, entries) = prepare_client(c);
+                let (c, dev_st, parsed) = prepare_client(c);
                 let mut st = state.lock();
                 if st.client.is_none() {
-                    st.attach_discovered(c, info, dev_st, entries);
+                    st.attach_discovered(c, info, dev_st, parsed);
                 }
             }
             let st = state.lock();
@@ -477,9 +593,9 @@ fn process_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) -> IpcRespo
             };
             match res {
                 Ok((c, info)) => {
-                    let (c, dev_st, entries) = prepare_client(c);
+                    let (c, dev_st, parsed) = prepare_client(c);
                     let mut st = state.lock();
-                    st.attach_discovered(c, info, dev_st, entries);
+                    st.attach_discovered(c, info, dev_st, parsed);
                     IpcResponse::Ok {
                         snapshot: st.snapshot(),
                         message: Some("Connected to ESP-Vault.".into()),
@@ -503,17 +619,9 @@ fn process_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) -> IpcRespo
             mut password,
             auto_mount,
             mount_point,
+            volume_label,
         } => {
-            let client = {
-                let mut st = state.lock();
-                if let Some(mp) = mount_point {
-                    if !mp.trim().is_empty() {
-                        st.config.set_mount_point(mp);
-                        let _ = st.config.save();
-                    }
-                }
-                st.client.clone()
-            };
+            let client = { state.lock().client.clone() };
             let Some(client) = client else {
                 password.zeroize();
                 return IpcResponse::Err {
@@ -525,17 +633,49 @@ fn process_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) -> IpcRespo
             password.zeroize();
             match res {
                 Ok(()) => {
-                    let queried = query_device(&client);
+                    let mut queried = query_device(&client);
+                    // Optionally rename the initial default volume if the wizard specified a custom label
+                    if let (Some((_, ref parsed)), Some(lbl)) = (&queried, volume_label.as_deref()) {
+                        let lbl = lbl.trim();
+                        if !lbl.is_empty() && lbl != "Default Vault" {
+                            if let Some(first_vol) = parsed.volumes.first() {
+                                if !first_vol.id.is_empty() {
+                                    let _ = client.lock().rename_volume(&first_vol.id, lbl);
+                                    queried = query_device(&client);
+                                }
+                            }
+                        }
+                    }
+
                     let mut st = state.lock();
-                    if let Some((dev_st, entries)) = queried {
+                    if let Some((dev_st, parsed)) = queried {
                         st.device_status = Some(dev_st);
-                        st.entries = entries;
+                        st.volumes = parsed.volumes;
+                        st.entries = parsed.entries;
+                    }
+                    if let Some(mp) = mount_point {
+                        let mp_trim = mp.trim();
+                        if !mp_trim.is_empty() {
+                            if let Some(first_vol) = st.volumes.first().cloned() {
+                                if !first_vol.id.is_empty() {
+                                    st.config.set_volume_mount(&first_vol.id, mp_trim);
+                                } else {
+                                    st.config.set_mount_point(mp_trim);
+                                }
+                            } else {
+                                st.config.set_mount_point(mp_trim);
+                            }
+                            let _ = st.config.save();
+                        }
                     }
                     st.log("Vault initialized successfully.");
                     st.start_session_timer();
                     if auto_mount {
-                        if let Err(e) = st.ensure_fuse_mounted(true) {
-                            return IpcResponse::Err { error: e };
+                        let errs = st.mount_all_mapped_volumes(true);
+                        if !errs.is_empty() {
+                            return IpcResponse::Err {
+                                error: errs.join("; "),
+                            };
                         }
                     }
                     st.sync_fs_usage();
@@ -555,20 +695,7 @@ fn process_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) -> IpcRespo
             mount,
             mount_point,
         } => {
-            let client = {
-                let mut st = state.lock();
-                if let Some(mp) = mount_point {
-                    if !mp.trim().is_empty() {
-                        let changed = st.config.configured_mount_point() != Some(mp.trim());
-                        st.config.set_mount_point(mp);
-                        let _ = st.config.save();
-                        if changed {
-                            st.unmount_if_mounted();
-                        }
-                    }
-                }
-                st.client.clone()
-            };
+            let client = { state.lock().client.clone() };
             let Some(client) = client else {
                 password.zeroize();
                 return IpcResponse::Err {
@@ -581,25 +708,54 @@ fn process_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) -> IpcRespo
             let queried = query_device(&client);
 
             let mut st = state.lock();
-            if let Some((dev_st, entries)) = queried {
+            if let Some((dev_st, parsed)) = queried {
                 st.device_status = Some(dev_st);
-                st.entries = entries;
+                st.volumes = parsed.volumes;
+                st.entries = parsed.entries;
             }
             match res {
                 Ok(()) => {
+                    // Legacy fallback if caller passed a single mount_point and there is 1 unmapped volume
+                    if let Some(mp) = mount_point {
+                        let mp_trim = mp.trim();
+                        if !mp_trim.is_empty() && st.volumes.len() == 1 {
+                            let vid = st.volumes[0].id.clone();
+                            if vid.is_empty() {
+                                st.config.set_mount_point(mp_trim);
+                                let _ = st.config.save();
+                            } else if st.config.mount_point_for(&vid).is_none() {
+                                st.config.set_volume_mount(&vid, mp_trim);
+                                let _ = st.config.save();
+                            }
+                        }
+                    }
+
                     st.log("Vault unlocked.");
                     st.start_session_timer();
                     if mount {
-                        if let Err(e) = st.ensure_fuse_mounted(true) {
-                            return IpcResponse::Err { error: e };
+                        let errs = st.mount_all_mapped_volumes(true);
+                        if !errs.is_empty() {
+                            st.log(format!("Mount warnings: {}", errs.join("; ")));
                         }
                     }
                     st.sync_fs_usage();
-                    let msg = if mount {
+                    let mounted_cnt = st
+                        .mounted
+                        .values()
+                        .filter(|m| m.control().is_unlocked())
+                        .count();
+                    let unmapped_cnt = st
+                        .volumes
+                        .iter()
+                        .filter(|v| !v.id.is_empty() && st.config.mount_point_for(&v.id).is_none())
+                        .count();
+                    let msg = if unmapped_cnt > 0 {
                         format!(
-                            "Unlocked and mounted at {}",
-                            st.config.configured_mount_point().unwrap_or("")
+                            "Vault unlocked. {} volume(s) need local mount points.",
+                            unmapped_cnt
                         )
+                    } else if mounted_cnt > 0 {
+                        format!("Unlocked and mounted {} volume(s).", mounted_cnt)
                     } else {
                         "Vault unlocked.".into()
                     };
@@ -617,42 +773,231 @@ fn process_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) -> IpcRespo
         IpcRequest::Mount { mount_point } => {
             let mut st = state.lock();
             if let Some(mp) = mount_point {
-                if !mp.trim().is_empty() {
-                    let changed = st.config.configured_mount_point() != Some(mp.trim());
-                    st.config.set_mount_point(mp);
-                    let _ = st.config.save();
-                    if changed {
-                        st.unmount_if_mounted();
+                let mp_trim = mp.trim();
+                if !mp_trim.is_empty() && st.volumes.len() == 1 {
+                    let vid = st.volumes[0].id.clone();
+                    if vid.is_empty() {
+                        st.config.set_mount_point(mp_trim);
+                    } else {
+                        st.config.set_volume_mount(&vid, mp_trim);
                     }
+                    let _ = st.config.save();
                 }
             }
-            match st.ensure_fuse_mounted(true) {
+            let errs = st.mount_all_mapped_volumes(true);
+            if errs.is_empty() {
+                IpcResponse::Ok {
+                    snapshot: st.snapshot(),
+                    message: Some("Mounted configured volumes.".into()),
+                }
+            } else {
+                IpcResponse::Err {
+                    error: errs.join("; "),
+                }
+            }
+        }
+
+        IpcRequest::MountAll => {
+            let mut st = state.lock();
+            let errs = st.mount_all_mapped_volumes(true);
+            if errs.is_empty() {
+                IpcResponse::Ok {
+                    snapshot: st.snapshot(),
+                    message: Some("Mounted all configured volumes.".into()),
+                }
+            } else {
+                IpcResponse::Err {
+                    error: errs.join("; "),
+                }
+            }
+        }
+
+        IpcRequest::MountVolume { volume_id } => {
+            let mut st = state.lock();
+            match st.mount_volume(&volume_id, true) {
                 Ok(()) => IpcResponse::Ok {
                     snapshot: st.snapshot(),
-                    message: Some(format!(
-                        "Mounted at {}",
-                        st.config.configured_mount_point().unwrap_or("")
-                    )),
+                    message: Some("Volume mounted.".into()),
                 },
                 Err(e) => IpcResponse::Err { error: e },
             }
         }
 
-        IpcRequest::Unmount => {
+        IpcRequest::UnmountVolume { volume_id } => {
             let mut st = state.lock();
-            st.unmount_if_mounted();
+            st.unmount_volume(&volume_id);
             IpcResponse::Ok {
                 snapshot: st.snapshot(),
-                message: Some("Unmounted.".into()),
+                message: Some("Volume unmounted.".into()),
+            }
+        }
+
+        IpcRequest::SetVolumeMount {
+            volume_id,
+            mount_point,
+            mount_now,
+        } => {
+            let mut st = state.lock();
+            st.unmount_volume(&volume_id);
+            match mount_point.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(p) => {
+                    st.config.set_volume_mount(&volume_id, p);
+                    // Clear legacy single mount_point hint once user explicitly migrates to v2 volume_mounts
+                    if st.config.mount_point.as_deref().map(str::trim) == Some(p) {
+                        st.config.mount_point = None;
+                    }
+                }
+                None => {
+                    st.config.remove_volume_mount(&volume_id);
+                }
+            }
+            let _ = st.config.save();
+
+            let is_unlocked =
+                st.device_status.as_ref().map(|s| s.state) == Some(VaultState::Unlocked);
+            if mount_now && is_unlocked && st.config.mount_point_for(&volume_id).is_some() {
+                if let Err(e) = st.mount_volume(&volume_id, true) {
+                    return IpcResponse::Err { error: e };
+                }
+            }
+            IpcResponse::Ok {
+                snapshot: st.snapshot(),
+                message: Some("Mount point updated.".into()),
+            }
+        }
+
+        IpcRequest::CreateVolume { label, mount_point } => {
+            let client = { state.lock().client.clone() };
+            let Some(client) = client else {
+                return IpcResponse::Err {
+                    error: "No device connected".into(),
+                };
+            };
+            let clean_label = label.trim().to_string();
+            if clean_label.is_empty() {
+                return IpcResponse::Err {
+                    error: "Volume label cannot be empty".into(),
+                };
+            }
+            let res = client.lock().create_volume(&clean_label);
+            match res {
+                Ok(vol_id) => {
+                    let queried = query_device(&client);
+                    let mut st = state.lock();
+                    if let Some((dev_st, parsed)) = queried {
+                        st.device_status = Some(dev_st);
+                        st.volumes = parsed.volumes;
+                        st.entries = parsed.entries;
+                    }
+                    if let Some(mp) = mount_point.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                    {
+                        st.config.set_volume_mount(&vol_id, mp);
+                        let _ = st.config.save();
+                        if let Err(e) = st.mount_volume(&vol_id, true) {
+                            st.log(format!("Created volume '{}' ({}) but mount failed: {}", clean_label, vol_id, e));
+                            return IpcResponse::Ok {
+                                snapshot: st.snapshot(),
+                                message: Some(format!(
+                                    "Volume '{}' created (ID: {}), mount failed: {}",
+                                    clean_label, vol_id, e
+                                )),
+                            };
+                        }
+                    }
+                    st.log(format!("Created volume '{}' (ID: {})", clean_label, vol_id));
+                    IpcResponse::Ok {
+                        snapshot: st.snapshot(),
+                        message: Some(format!("Volume '{}' created.", clean_label)),
+                    }
+                }
+                Err(e) => IpcResponse::Err {
+                    error: e.to_string(),
+                },
+            }
+        }
+
+        IpcRequest::RenameVolume {
+            volume_id,
+            new_label,
+        } => {
+            let client = { state.lock().client.clone() };
+            let Some(client) = client else {
+                return IpcResponse::Err {
+                    error: "No device connected".into(),
+                };
+            };
+            let clean_label = new_label.trim().to_string();
+            let res = client.lock().rename_volume(&volume_id, &clean_label);
+            match res {
+                Ok(()) => {
+                    let queried = query_device(&client);
+                    let mut st = state.lock();
+                    if let Some((dev_st, parsed)) = queried {
+                        st.device_status = Some(dev_st);
+                        st.volumes = parsed.volumes;
+                        st.entries = parsed.entries;
+                    }
+                    st.log(format!("Renamed volume {} to '{}'", volume_id, clean_label));
+                    IpcResponse::Ok {
+                        snapshot: st.snapshot(),
+                        message: Some(format!("Volume renamed to '{}'.", clean_label)),
+                    }
+                }
+                Err(e) => IpcResponse::Err {
+                    error: e.to_string(),
+                },
+            }
+        }
+
+        IpcRequest::DeleteVolume { volume_id } => {
+            let client = {
+                let mut st = state.lock();
+                st.unmount_volume(&volume_id);
+                st.client.clone()
+            };
+            let Some(client) = client else {
+                return IpcResponse::Err {
+                    error: "No device connected".into(),
+                };
+            };
+            let res = client.lock().delete_volume(&volume_id);
+            match res {
+                Ok(()) => {
+                    let queried = query_device(&client);
+                    let mut st = state.lock();
+                    st.config.remove_volume_mount(&volume_id);
+                    let _ = st.config.save();
+                    if let Some((dev_st, parsed)) = queried {
+                        st.device_status = Some(dev_st);
+                        st.volumes = parsed.volumes;
+                        st.entries = parsed.entries;
+                    }
+                    st.sync_fs_usage();
+                    st.log(format!("Deleted volume {}", volume_id));
+                    IpcResponse::Ok {
+                        snapshot: st.snapshot(),
+                        message: Some("Volume and its encrypted files deleted.".into()),
+                    }
+                }
+                Err(e) => IpcResponse::Err {
+                    error: e.to_string(),
+                },
+            }
+        }
+
+        IpcRequest::Unmount => {
+            let mut st = state.lock();
+            st.unmount_all();
+            IpcResponse::Ok {
+                snapshot: st.snapshot(),
+                message: Some("All volumes unmounted.".into()),
             }
         }
 
         IpcRequest::Lock => {
             let client = {
                 let mut st = state.lock();
-                if let Some(ref m) = st.mounted {
-                    m.mark_locked();
-                }
+                st.mark_all_locked();
                 st.session_expires_at = None;
                 st.client.clone()
             };
@@ -661,17 +1006,19 @@ fn process_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) -> IpcRespo
             }
             let queried = client.as_ref().and_then(query_device);
             let mut st = state.lock();
-            if let Some((dev_st, entries)) = queried {
+            if let Some((dev_st, parsed)) = queried {
                 st.device_status = Some(dev_st);
-                st.entries = entries;
+                st.volumes = parsed.volumes;
+                st.entries = parsed.entries;
             } else {
+                st.volumes.clear();
                 st.entries.clear();
             }
-            st.log("Vault locked and RAM buffers wiped (gatekeeper armed).");
+            st.log("Vault locked and RAM buffers wiped (gatekeepers armed).");
             IpcResponse::Ok {
                 snapshot: st.snapshot(),
                 message: Some(
-                    "Vault locked. Accessing the mount folder will prompt for your password."
+                    "Vault locked. Accessing any mount folder will prompt for your password."
                         .into(),
                 ),
             }
@@ -728,8 +1075,9 @@ fn process_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) -> IpcRespo
         IpcRequest::FormatSd { regen_pepper } => {
             let client = {
                 let mut st = state.lock();
-                st.unmount_if_mounted();
+                st.unmount_all();
                 st.session_expires_at = None;
+                st.volumes.clear();
                 st.entries.clear();
                 st.client.clone()
             };
@@ -741,9 +1089,10 @@ fn process_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) -> IpcRespo
             let res = client.lock().format_sd(regen_pepper);
             let queried = query_device(&client);
             let mut st = state.lock();
-            if let Some((dev_st, entries)) = queried {
+            if let Some((dev_st, parsed)) = queried {
                 st.device_status = Some(dev_st);
-                st.entries = entries;
+                st.volumes = parsed.volumes;
+                st.entries = parsed.entries;
             }
             match res {
                 Ok(()) => {
@@ -776,9 +1125,10 @@ fn process_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) -> IpcRespo
                 Ok(()) => {
                     let queried = query_device(&client);
                     let mut st = state.lock();
-                    if let Some((dev_st, entries)) = queried {
+                    if let Some((dev_st, parsed)) = queried {
                         st.device_status = Some(dev_st);
-                        st.entries = entries;
+                        st.volumes = parsed.volumes;
+                        st.entries = parsed.entries;
                     }
                     st.sync_fs_usage();
                     st.log(format!("Created directory: {}", clean));
@@ -806,9 +1156,10 @@ fn process_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) -> IpcRespo
                 Ok(()) => {
                     let queried = query_device(&client);
                     let mut st = state.lock();
-                    if let Some((dev_st, entries)) = queried {
+                    if let Some((dev_st, parsed)) = queried {
                         st.device_status = Some(dev_st);
-                        st.entries = entries;
+                        st.volumes = parsed.volumes;
+                        st.entries = parsed.entries;
                     }
                     st.sync_fs_usage();
                     st.log(format!("Deleted entry: {}", clean));
@@ -916,10 +1267,8 @@ pub fn run_daemon() -> Result<(), String> {
                 let mut st = poll_state.lock();
                 let expired = if let Some(exp) = st.session_expires_at {
                     if Instant::now() >= exp {
-                        st.log("Session timeout reached — locking vault (FUSE gatekeeper remains armed).");
-                        if let Some(ref m) = st.mounted {
-                            m.mark_locked();
-                        }
+                        st.log("Session timeout reached — locking vault (FUSE gatekeepers remain armed).");
+                        st.mark_all_locked();
                         st.session_expires_at = None;
                         st.client.clone()
                     } else {
@@ -948,10 +1297,11 @@ pub fn run_daemon() -> Result<(), String> {
             // Step 2: Handle session timeout lock outside `DaemonState` mutex
             if let Some(c) = expired_client {
                 let _ = c.lock().lock();
-                if let Some((dev_st, entries)) = query_device(&c) {
+                if let Some((dev_st, parsed)) = query_device(&c) {
                     let mut st = poll_state.lock();
                     st.device_status = Some(dev_st);
-                    st.entries = entries;
+                    st.volumes = parsed.volumes;
+                    st.entries = parsed.entries;
                 }
             }
 
@@ -968,10 +1318,11 @@ pub fn run_daemon() -> Result<(), String> {
                 }
 
                 if let Some(c) = missing_status_client {
-                    if let Some((dev_st, entries)) = query_device(&c) {
+                    if let Some((dev_st, parsed)) = query_device(&c) {
                         let mut st = poll_state.lock();
                         st.device_status = Some(dev_st);
-                        st.entries = entries;
+                        st.volumes = parsed.volumes;
+                        st.entries = parsed.entries;
                         st.sync_fs_usage();
                     }
                 }
@@ -981,13 +1332,11 @@ pub fn run_daemon() -> Result<(), String> {
                     if !st.prompted_for_current_connection
                         && st.device_status.as_ref().map(|s| s.state) == Some(VaultState::Locked)
                     {
-                        if st.config.configured_mount_point().is_some() {
-                            let _ = st.ensure_fuse_mounted(false);
-                        }
+                        st.arm_locked_gatekeepers();
                         if st.config.auto_mount_on_connect {
                             st.prompted_for_current_connection = true;
-                            let ctrl = st.mounted.as_ref().map(|m| Arc::clone(m.control()));
-                            if try_spawn_unlock_prompt(Arc::clone(&st.prompt_gate), false, ctrl) {
+                            let ctrls = st.all_controls();
+                            if try_spawn_unlock_prompt(Arc::clone(&st.prompt_gate), false, ctrls) {
                                 st.log("Launching password unlock prompt...");
                             }
                         }
@@ -997,16 +1346,12 @@ pub fn run_daemon() -> Result<(), String> {
                 // Lightweight non-blocking heartbeat & hardware lock-button sync:
                 // - While unlocked: poll RAM-cached GET_STATUS (~0.5ms) every 1s so pressing
                 //   the external hardware Lock button on ESP32 immediately wipes host FUSE RAM
-                //   and arms the locked gatekeeper.
+                //   and arms the locked gatekeepers.
                 // - While locked: send a lightweight PING every 4s to keep WS2812B LED 0 active.
                 let is_unlocked = {
                     let st = poll_state.lock();
                     st.device_status.as_ref().map(|s| s.state) == Some(VaultState::Unlocked)
-                        || st
-                            .mounted
-                            .as_ref()
-                            .map(|m| m.control().is_unlocked())
-                            .unwrap_or(false)
+                        || st.any_unlocked_mount()
                 };
                 let poll_interval = if is_unlocked {
                     Duration::from_secs(1)
@@ -1021,13 +1366,12 @@ pub fn run_daemon() -> Result<(), String> {
                                 if let Ok(dev_st) = guard.get_status() {
                                     if dev_st.state != VaultState::Unlocked {
                                         let mut st = poll_state.lock();
-                                        if let Some(ref m) = st.mounted {
-                                            m.mark_locked();
-                                        }
+                                        st.mark_all_locked();
                                         st.session_expires_at = None;
+                                        st.volumes.clear();
                                         st.entries.clear();
                                         st.device_status = Some(dev_st);
-                                        st.log("Vault locked via hardware button on ESP32 (RAM buffers wiped, gatekeeper armed).");
+                                        st.log("Vault locked via hardware button on ESP32 (RAM buffers wiped, gatekeepers armed).");
                                     }
                                 }
                             } else {
@@ -1056,10 +1400,10 @@ pub fn run_daemon() -> Result<(), String> {
             };
 
             if let Some((client, info)) = discovered {
-                let (client, dev_st, entries) = prepare_client(client);
+                let (client, dev_st, parsed) = prepare_client(client);
                 let mut st = poll_state.lock();
                 if st.client.is_none() {
-                    st.attach_discovered(client, info, dev_st, entries);
+                    st.attach_discovered(client, info, dev_st, parsed);
                 }
             }
 

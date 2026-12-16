@@ -10,4 +10,4 @@ pub use config::{PortMode, VaultConfig};
 pub use discovery::{PortCache, PortDiff};
 pub use error::{Result, VaultError};
 pub use ipc::{is_daemon_reachable, send_ipc, socket_path, DaemonSnapshot, IpcRequest, IpcResponse};
-pub use protocol::{DeviceInfo, DeviceStatus, VaultEntry, VaultState};
+pub use protocol::{DeviceInfo, DeviceStatus, ParsedIndex, VaultEntry, VaultState, VaultVolume};

@@ -30,6 +30,9 @@ enum Cmd : uint8_t {
     CMD_DELETE          = 0x26,
     CMD_RENAME          = 0x27,
     CMD_SETATTR         = 0x28,
+    CMD_CREATE_VOLUME   = 0x29,
+    CMD_RENAME_VOLUME   = 0x2A,
+    CMD_DELETE_VOLUME   = 0x2B,
 
     // Brick-proof USB Serial OTA (strictly gated by physical 5s button hold)
     CMD_OTA_BEGIN       = 0x30,

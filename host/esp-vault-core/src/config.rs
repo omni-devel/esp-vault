@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -20,10 +21,12 @@ pub struct VaultConfig {
     pub port_mode: PortMode,
     #[serde(default)]
     pub cached_port: Option<String>,
-    /// Local mount directory on this computer (never stored on the ESP32).
-    /// `None` until the user explicitly chooses a mount point.
+    /// Legacy single mount point from v1.x (used as a prefill hint when upgrading to v2.0 volumes).
     #[serde(default)]
     pub mount_point: Option<String>,
+    /// Per-volume local mount directories on this computer (`volume_id -> local_path`).
+    #[serde(default)]
+    pub volume_mounts: BTreeMap<String, String>,
     #[serde(default = "default_true")]
     pub auto_mount_on_connect: bool,
     #[serde(default = "default_session_timeout")]
@@ -46,6 +49,7 @@ impl Default for VaultConfig {
             port_mode: PortMode::Auto,
             cached_port: None,
             mount_point: None,
+            volume_mounts: BTreeMap::new(),
             auto_mount_on_connect: true,
             session_timeout_minutes: default_session_timeout(),
             auto_lock_on_disconnect: true,
@@ -76,6 +80,28 @@ impl VaultConfig {
         } else {
             self.mount_point = Some(trimmed.to_string());
         }
+    }
+
+    pub fn mount_point_for(&self, volume_id: &str) -> Option<&str> {
+        self.volume_mounts
+            .get(volume_id)
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn set_volume_mount(&mut self, volume_id: impl Into<String>, path: impl Into<String>) {
+        let vid = volume_id.into();
+        let s = path.into();
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            self.volume_mounts.remove(&vid);
+        } else {
+            self.volume_mounts.insert(vid, trimmed.to_string());
+        }
+    }
+
+    pub fn remove_volume_mount(&mut self, volume_id: &str) {
+        self.volume_mounts.remove(volume_id);
     }
 
     pub fn load() -> Self {

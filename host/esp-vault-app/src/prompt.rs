@@ -157,8 +157,9 @@ impl UnlockPromptApp {
             .as_ref()
             .map(|s| {
                 s.volume_mounts
-                    .values()
-                    .map(|p| p.trim().to_string())
+                    .iter()
+                    .filter(|(k, _)| !k.is_empty())
+                    .map(|(_, p)| p.trim().to_string())
                     .collect()
             })
             .unwrap_or_default();

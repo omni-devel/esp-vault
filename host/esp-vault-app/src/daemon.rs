@@ -732,6 +732,18 @@ fn process_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) -> IpcRespo
                         }
                     }
 
+                    // Clean up leftover legacy empty-ID mapping once device is on v2.0 volumes
+                    let has_v2_vols = st.volumes.iter().any(|v| !v.id.is_empty());
+                    if has_v2_vols {
+                        if let Some(legacy_p) = st.config.volume_mounts.remove("") {
+                            st.unmount_volume("");
+                            if st.config.mount_point.is_none() && !legacy_p.trim().is_empty() {
+                                st.config.mount_point = Some(legacy_p);
+                            }
+                            let _ = st.config.save();
+                        }
+                    }
+
                     st.log("Vault unlocked.");
                     st.start_session_timer();
                     if mount {
@@ -843,6 +855,13 @@ fn process_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) -> IpcRespo
             st.unmount_volume(&volume_id);
             match mount_point.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 Some(p) => {
+                    // Clean up any leftover legacy empty-key mapping when assigning a v2 volume
+                    if !volume_id.is_empty()
+                        && st.config.volume_mounts.get("").map(|s| s.trim()) == Some(p)
+                    {
+                        st.unmount_volume("");
+                        st.config.remove_volume_mount("");
+                    }
                     st.config.set_volume_mount(&volume_id, p);
                     // Clear legacy single mount_point hint once user explicitly migrates to v2 volume_mounts
                     if st.config.mount_point.as_deref().map(str::trim) == Some(p) {

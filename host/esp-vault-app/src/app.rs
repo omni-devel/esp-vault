@@ -706,7 +706,7 @@ impl EspVaultApp {
             if let Some((other_id, _)) = self
                 .volume_mounts
                 .iter()
-                .find(|(k, v)| k.as_str() != volume_id && v.trim() == p)
+                .find(|(k, v)| !k.is_empty() && k.as_str() != volume_id && v.trim() == p)
             {
                 let other_lbl = self
                     .volumes
@@ -770,7 +770,11 @@ impl EspVaultApp {
             .filter(|s| !s.is_empty())
             .map(str::to_string);
         if let Some(ref p) = mp {
-            if self.volume_mounts.values().any(|v| v.trim() == p) {
+            if self
+                .volume_mounts
+                .iter()
+                .any(|(k, v)| !k.is_empty() && v.trim() == p)
+            {
                 self.set_error(format!("Mount path '{}' is already used by another volume.", p));
                 return;
             }

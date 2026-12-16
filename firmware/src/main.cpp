@@ -83,9 +83,6 @@ static void handle_frame(const proto::Frame& f) {
         host_connected = true;
         Ws2812Strip::set_host_state(HostLinkState::Connected);
     }
-    if (f.cmd != proto::CMD_PING && f.cmd != proto::CMD_GET_STATUS) {
-        Ws2812Strip::pulse_activity();
-    }
 
     uint16_t tx_used = 0;
 
@@ -374,13 +371,16 @@ void setup() {
 void loop() {
     StatusLed::tick();
     switch (LockButton::poll()) {
-        case ButtonEvent::Pressed:
+        case ButtonEvent::SingleClick:
             if (vault.is_unlocked()) {
                 vault.lock();
             } else {
                 StatusLed::blink(1, 50, 0);
-                Ws2812Strip::pulse_activity();
             }
+            break;
+        case ButtonEvent::DoubleClick:
+            Ws2812Strip::cycle_brightness();
+            StatusLed::blink(1, 25, 0);
             break;
         case ButtonEvent::HoldProgress:
             Ws2812Strip::set_flash_countdown(true);

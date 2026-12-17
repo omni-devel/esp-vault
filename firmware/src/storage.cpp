@@ -83,13 +83,14 @@ void VaultStorage::start_io_worker() {
         WriteSlot* slot = &write_slots_[i];
         xQueueSend(write_free_q_, &slot, 0);
     }
-    // Pin AES-256-GCM + SD_MMC worker to Core 0 while UART framing runs on Core 1
+    // Pin AES-256-GCM + SD_MMC worker to Core 0 while UART framing runs on Core 1.
+    // Stack 8192B (FatFs + SDMMC + mbedTLS) and priority 1 with explicit yield so IDLE0 WDT never starves.
     xTaskCreatePinnedToCore(
         io_worker_trampoline,
         "vault_io",
-        6144,
+        8192,
         this,
-        2,
+        1,
         &io_task_,
         0
     );
@@ -122,6 +123,8 @@ void VaultStorage::io_worker_loop() {
             if (drained) {
                 xSemaphoreGive(io_done_sem_);
             }
+            // Yield 1 tick so IDLE0 (Task Watchdog) and SDMMC system tasks on Core 0 never starve!
+            vTaskDelay(1);
             continue;
         }
 
@@ -977,7 +980,8 @@ proto::Status VaultStorage::read_and_decrypt_chunk(uint32_t file_id, uint32_t ch
         return proto::STATUS_OK;
     }
 
-    SdActivityLed led;
+    // Thread-safe activity pulse (safe from both Core 0 read-ahead and Core 1 direct read)
+    Ws2812Strip::pulse_activity(120);
     const size_t full_chunk_disk = 2 + proto::CHUNK_SIZE + crypto::TAG_LEN;
     size_t seek_pos = 16 + static_cast<size_t>(chunk_idx) * full_chunk_disk;
     if (read_file_.position() != seek_pos && !read_file_.seek(seek_pos)) {
@@ -1109,7 +1113,8 @@ proto::Status VaultStorage::encrypt_and_write_chunk(uint32_t file_id, uint32_t c
         return proto::STATUS_ERR_CRYPTO;
     }
 
-    SdActivityLed led;
+    // Thread-safe activity pulse (safe from Core 0 write worker; never touches RMT directly)
+    Ws2812Strip::pulse_activity(120);
     size_t disk_bytes = 2 + static_cast<size_t>(len) + crypto::TAG_LEN;
     if (write_file_.write(write_io_buf, disk_bytes) != disk_bytes) {
         return proto::STATUS_ERR_IO;
@@ -1186,6 +1191,7 @@ proto::Status VaultStorage::write_chunk(uint32_t file_id, uint32_t chunk_idx,
     }
 
     if (io_task_ && write_free_q_ && write_work_q_) {
+        StatusLed::pulse_async(25);
         WriteSlot* slot = nullptr;
         if (xQueueReceive(write_free_q_, &slot, pdMS_TO_TICKS(5000)) != pdTRUE || !slot) {
             abort_active_write();

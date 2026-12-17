@@ -98,16 +98,12 @@ public:
         apply_vault_target(vst);
     }
 
-    // Instant solid white SD/memory activity indicator on LED 0 (no animation)
+    // Thread-safe SD/memory activity indicator on LED 0 (safe to call from Core 0 or Core 1).
+    // Never touches RMT hardware directly; Core 1's tick() pushes the white state cleanly.
     static void pulse_activity(uint16_t hold_ms = 90) {
         StripState& s = state();
-        uint32_t now = millis();
-        s.sd_active_until_ms = now + hold_ms;
-        // Push white immediately if strip is ready so even brief SD reads flash crisply
-        if (s.initialized && !s.suspended && (now - s.last_frame_ms) >= 2) {
-            s.last_frame_ms = now;
-            render(0.004f);
-        }
+        s.sd_active_until_ms = millis() + hold_ms;
+        s.sd_dirty = true;
     }
 
     // Visual feedback while holding the button toward 5s Flash Mode (fast magenta pulse)
@@ -148,7 +144,9 @@ public:
         }
 
         uint32_t elapsed = now - s.last_frame_ms;
-        if (elapsed < 16) return; // ~60 FPS cap
+        bool urgent = s.sd_dirty && elapsed >= 2;
+        if (!urgent && elapsed < 16) return; // ~60 FPS cap (or instant push on SD activity)
+        s.sd_dirty = false;
         s.last_frame_ms = now;
 
         // Auto-recover from temporary AuthError flash back to Locked
@@ -179,7 +177,8 @@ private:
         bool initialized;
         uint32_t last_frame_ms;
         uint32_t auth_err_until_ms;
-        uint32_t sd_active_until_ms;
+        volatile uint32_t sd_active_until_ms;
+        volatile bool sd_dirty;
         HostLinkState host_state;
         VaultLedState vault_state;
         uint8_t brightness_idx;
@@ -221,7 +220,7 @@ private:
 
     static StripState& state() {
         static StripState s = {
-            nullptr, false, 0, 0, 0,
+            nullptr, false, 0, 0, 0, false,
             HostLinkState::Disconnected,
             VaultLedState::NoSd,
             1, false,

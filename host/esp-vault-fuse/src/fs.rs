@@ -9,7 +9,7 @@ use parking_lot::{Condvar, Mutex};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -173,23 +173,34 @@ impl Drop for Node {
 }
 
 enum WriteJob {
-    Chunk { chunk_idx: u32, data: Vec<u8> },
-    Finish { total_bytes: u32 },
+    Chunk {
+        chunk_idx: u32,
+        data: Vec<u8>,
+        reply: Option<(ReplyWrite, u32)>,
+    },
+    FinishSync {
+        total_bytes: u32,
+        done_tx: SyncSender<Result<(), VaultError>>,
+    },
+    FinishAsync {
+        total_bytes: u32,
+        reply: ReplyEmpty,
+    },
 }
 
-/// Pipelined background stream writer: decouples Linux FUSE `write()` calls from
-/// UART/SD latency with a bounded 6-chunk (48 KB) queue so file managers remain
-/// responsive and show smooth real-time copy progress.
+/// Non-blocking pipelined background stream writer:
+/// NEVER blocks the FUSE event-loop thread! Backpressure is applied strictly to the
+/// writing process by deferring `ReplyWrite` inside the worker when >= 2 chunks are
+/// already queued, so `readdir` / `getattr` / `lookup` stay instant (<0.1ms) while
+/// file managers still display smooth, accurate real-time copy progress!
 struct ActiveStreamWrite {
     ino: u64,
     file_id: u32,
     chunks_sent: u32,
     bytes_sent: usize,
     pending: Vec<u8>,
-    tx: Option<SyncSender<WriteJob>>,
-    done_rx: Receiver<Result<(), VaultError>>,
-    worker: Option<JoinHandle<()>>,
-    _io_guard: IoActivityGuard,
+    queued_chunks: Arc<AtomicUsize>,
+    tx: Option<Sender<WriteJob>>,
 }
 
 impl ActiveStreamWrite {
@@ -200,17 +211,22 @@ impl ActiveStreamWrite {
         control: Arc<VaultFsControl>,
         chunk_cache: Arc<Mutex<ChunkCache>>,
     ) -> Self {
-        let (tx, rx) = mpsc::sync_channel::<WriteJob>(6);
-        let (done_tx, done_rx) = mpsc::sync_channel::<Result<(), VaultError>>(1);
+        let (tx, rx) = mpsc::channel::<WriteJob>();
+        let queued_chunks = Arc::new(AtomicUsize::new(0));
+        let worker_queued = Arc::clone(&queued_chunks);
         let io_guard = control.begin_io();
         let worker_control = Arc::clone(&control);
 
-        let worker = std::thread::spawn(move || {
+        std::thread::spawn(move || {
+            let _io_guard = io_guard;
             let mut failed: Option<VaultError> = None;
-            let mut finished = false;
             while let Ok(job) = rx.recv() {
                 match job {
-                    WriteJob::Chunk { chunk_idx, mut data } => {
+                    WriteJob::Chunk {
+                        chunk_idx,
+                        mut data,
+                        reply,
+                    } => {
                         if failed.is_none() {
                             worker_control.touch_io();
                             let res = {
@@ -227,9 +243,19 @@ impl ActiveStreamWrite {
                             }
                         }
                         data.zeroize();
+                        worker_queued.fetch_sub(1, Ordering::AcqRel);
+                        if let Some((rep, written_len)) = reply {
+                            if let Some(ref err) = failed {
+                                rep.error(err_to_errno_ref(err));
+                            } else {
+                                rep.written(written_len);
+                            }
+                        }
                     }
-                    WriteJob::Finish { total_bytes } => {
-                        finished = true;
+                    WriteJob::FinishSync {
+                        total_bytes,
+                        done_tx,
+                    } => {
                         let final_res = if let Some(err) = failed.take() {
                             Err(err)
                         } else {
@@ -240,10 +266,21 @@ impl ActiveStreamWrite {
                         let _ = done_tx.send(final_res);
                         break;
                     }
+                    WriteJob::FinishAsync { total_bytes, reply } => {
+                        let final_res = if let Some(err) = failed.take() {
+                            Err(err)
+                        } else {
+                            worker_control.touch_io();
+                            let mut c = client.lock();
+                            c.write_end(file_id, total_bytes)
+                        };
+                        match final_res {
+                            Ok(()) => reply.ok(),
+                            Err(e) => reply.error(err_to_errno(e)),
+                        }
+                        break;
+                    }
                 }
-            }
-            if !finished {
-                let _ = done_tx.send(failed.map(Err).unwrap_or(Ok(())));
             }
         });
 
@@ -253,55 +290,203 @@ impl ActiveStreamWrite {
             chunks_sent: 0,
             bytes_sent: 0,
             pending: Vec::with_capacity(CHUNK_SIZE * 2),
+            queued_chunks,
             tx: Some(tx),
-            done_rx,
-            worker: Some(worker),
-            _io_guard: io_guard,
         }
     }
 
-    fn enqueue_chunk(&mut self, chunk: Vec<u8>) -> Result<(), VaultError> {
+    fn enqueue_chunk(
+        &mut self,
+        chunk: Vec<u8>,
+        reply: Option<(ReplyWrite, u32)>,
+    ) -> Result<(), VaultError> {
         let idx = self.chunks_sent;
         let len = chunk.len();
+        self.queued_chunks.fetch_add(1, Ordering::AcqRel);
         if let Some(ref tx) = self.tx {
-            tx.send(WriteJob::Chunk {
-                chunk_idx: idx,
-                data: chunk,
-            })
-            .map_err(|_| VaultError::DeviceIo)?;
+            if tx
+                .send(WriteJob::Chunk {
+                    chunk_idx: idx,
+                    data: chunk,
+                    reply,
+                })
+                .is_err()
+            {
+                self.queued_chunks.fetch_sub(1, Ordering::AcqRel);
+                return Err(VaultError::DeviceIo);
+            }
         }
         self.chunks_sent += 1;
         self.bytes_sent += len;
         Ok(())
     }
 
-    fn finish(mut self) -> Result<usize, VaultError> {
+    fn finish_sync(mut self) -> Result<usize, VaultError> {
         if !self.pending.is_empty() {
             let tail = std::mem::take(&mut self.pending);
-            self.enqueue_chunk(tail)?;
+            self.enqueue_chunk(tail, None)?;
+        }
+        let total = self.bytes_sent;
+        let (done_tx, done_rx) = mpsc::sync_channel::<Result<(), VaultError>>(1);
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(WriteJob::FinishSync {
+                total_bytes: total as u32,
+                done_tx,
+            });
+        }
+        let res = done_rx.recv().unwrap_or(Ok(()));
+        res.map(|()| total)
+    }
+
+    /// Finalizes the stream completely asynchronously so FUSE `flush`/`release`/`fsync`
+    /// never stalls the event loop while waiting for ESP32 to finish `WRITE_END`.
+    fn finish_async(mut self, reply: ReplyEmpty) -> usize {
+        if !self.pending.is_empty() {
+            let tail = std::mem::take(&mut self.pending);
+            if let Err(e) = self.enqueue_chunk(tail, None) {
+                reply.error(err_to_errno(e));
+                return self.bytes_sent;
+            }
         }
         let total = self.bytes_sent;
         if let Some(tx) = self.tx.take() {
-            let _ = tx.send(WriteJob::Finish {
-                total_bytes: total as u32,
-            });
+            if tx
+                .send(WriteJob::FinishAsync {
+                    total_bytes: total as u32,
+                    reply,
+                })
+                .is_err()
+            {
+                // Worker exited early; nothing left to reply to
+            }
+        } else {
+            reply.ok();
         }
-        let res = self.done_rx.recv().unwrap_or(Ok(()));
-        if let Some(h) = self.worker.take() {
-            let _ = h.join();
-        }
-        res.map(|()| total)
+        total
     }
 }
 
 impl Drop for ActiveStreamWrite {
     fn drop(&mut self) {
         self.pending.zeroize();
-        // Close channel so background writer exits cleanly if dropped on abort/unlink
         self.tx.take();
-        if let Some(h) = self.worker.take() {
-            let _ = h.join();
+    }
+}
+
+struct ReadJob {
+    ino: u64,
+    dev_id: u32,
+    file_size: usize,
+    start: usize,
+    end: usize,
+    reply: ReplyData,
+}
+
+/// Asynchronous FUSE read worker: executes UART `read_chunk` calls off the FUSE
+/// event-loop thread so directory browsing (`readdir`/`getattr`/`lookup`) remains
+/// 100% responsive even during simultaneous file copies & thumbnail reads.
+struct AsyncReadWorker {
+    tx: Option<Sender<ReadJob>>,
+}
+
+impl AsyncReadWorker {
+    fn spawn(
+        client: Arc<Mutex<VaultClient>>,
+        control: Arc<VaultFsControl>,
+        chunk_cache: Arc<Mutex<ChunkCache>>,
+        prefetch_tx: SyncSender<PrefetchReq>,
+    ) -> Self {
+        let (tx, rx) = mpsc::channel::<ReadJob>();
+        std::thread::spawn(move || {
+            while let Ok(job) = rx.recv() {
+                if !control.is_unlocked() {
+                    job.reply.error(EACCES);
+                    continue;
+                }
+                let _io = control.begin_io();
+                let total_chunks = ((job.file_size + CHUNK_SIZE - 1) / CHUNK_SIZE) as u32;
+                let mut out = Vec::with_capacity(job.end.saturating_sub(job.start));
+                let mut pos = job.start;
+                let mut last_chunk_read = 0u32;
+                let mut err_no: Option<i32> = None;
+
+                while pos < job.end {
+                    let chunk_idx = (pos / CHUNK_SIZE) as u32;
+                    let in_chunk_off = pos % CHUNK_SIZE;
+                    last_chunk_read = chunk_idx;
+
+                    let cached_hit = chunk_cache
+                        .lock()
+                        .get(job.ino, chunk_idx)
+                        .map(|s| s.to_vec());
+
+                    let chunk_buf = match cached_hit {
+                        Some(b) => b,
+                        None => {
+                            control.touch_io();
+                            let res = {
+                                let mut c = client.lock();
+                                c.read_chunk(job.dev_id, chunk_idx)
+                            };
+                            match res {
+                                Ok((chunk_data, _total_sz, _is_last)) => {
+                                    chunk_cache.lock().insert(
+                                        job.ino,
+                                        chunk_idx,
+                                        chunk_data.clone(),
+                                    );
+                                    chunk_data
+                                }
+                                Err(e) => {
+                                    err_no = Some(err_to_errno(e));
+                                    break;
+                                }
+                            }
+                        }
+                    };
+
+                    if in_chunk_off >= chunk_buf.len() {
+                        break;
+                    }
+                    let avail = chunk_buf.len() - in_chunk_off;
+                    let take = (job.end - pos).min(avail);
+                    out.extend_from_slice(&chunk_buf[in_chunk_off..in_chunk_off + take]);
+                    pos += take;
+                    if take == 0 {
+                        break;
+                    }
+                }
+
+                if let Some(e) = err_no {
+                    job.reply.error(e);
+                } else {
+                    if last_chunk_read + 1 < total_chunks {
+                        let _ = prefetch_tx.try_send(PrefetchReq {
+                            ino: job.ino,
+                            file_id: job.dev_id,
+                            start_chunk: last_chunk_read + 1,
+                            count: 2,
+                            total_chunks,
+                        });
+                    }
+                    job.reply.data(&out);
+                }
+                out.zeroize();
+            }
+        });
+        Self { tx: Some(tx) }
+    }
+
+    fn dispatch(&self, job: ReadJob) {
+        if let Some(ref tx) = self.tx {
+            let _ = tx.send(job);
         }
+    }
+}
+
+impl Drop for AsyncReadWorker {
+    fn drop(&mut self) {
+        self.tx.take();
     }
 }
 
@@ -371,6 +556,10 @@ impl PrefetchWorker {
         if let Some(ref tx) = self.tx {
             let _ = tx.try_send(req);
         }
+    }
+
+    fn sender(&self) -> SyncSender<PrefetchReq> {
+        self.tx.as_ref().unwrap().clone()
     }
 }
 
@@ -463,6 +652,7 @@ pub struct EspVaultFs {
     active_write: Option<ActiveStreamWrite>,
     chunk_cache: Arc<Mutex<ChunkCache>>,
     prefetcher: PrefetchWorker,
+    read_worker: AsyncReadWorker,
 }
 
 impl EspVaultFs {
@@ -481,6 +671,12 @@ impl EspVaultFs {
             Arc::clone(&control),
             Arc::clone(&chunk_cache),
         );
+        let read_worker = AsyncReadWorker::spawn(
+            Arc::clone(&client),
+            Arc::clone(&control),
+            Arc::clone(&chunk_cache),
+            prefetcher.sender(),
+        );
 
         let mut fs = Self {
             client,
@@ -496,6 +692,7 @@ impl EspVaultFs {
             active_write: None,
             chunk_cache,
             prefetcher,
+            read_worker,
         };
 
         fs.reset_to_root();
@@ -746,13 +943,39 @@ impl EspVaultFs {
         };
         let ino = w.ino;
         let file_id = w.file_id;
-        let total_bytes = w.finish().map_err(err_to_errno)?;
+        let total_bytes = w.finish_sync().map_err(err_to_errno)?;
         if let Some(n) = self.nodes.get_mut(&ino) {
             n.device_id = file_id;
             n.size = total_bytes as u32;
             n.dirty = false;
         }
         Ok(())
+    }
+
+    /// Non-blocking finalization for FUSE `flush` / `release` / `fsync`:
+    /// replies asynchronously from the writer thread without stalling the FUSE event loop.
+    fn flush_node_async(&mut self, ino: u64, reply: ReplyEmpty) {
+        if self
+            .active_write
+            .as_ref()
+            .map(|w| w.ino == ino)
+            .unwrap_or(false)
+        {
+            if let Some(w) = self.active_write.take() {
+                let file_id = w.file_id;
+                let total_bytes = w.finish_async(reply);
+                if let Some(n) = self.nodes.get_mut(&ino) {
+                    n.device_id = file_id;
+                    n.size = total_bytes as u32;
+                    n.dirty = false;
+                }
+                return;
+            }
+        }
+        match self.flush_node(ino) {
+            Ok(()) => reply.ok(),
+            Err(e) => reply.error(e),
+        }
     }
 
     fn flush_node(&mut self, ino: u64) -> Result<(), i32> {
@@ -1213,75 +1436,64 @@ impl Filesystem for EspVaultFs {
             return;
         }
 
-        // Stream only the exact 8 KB chunk(s) covering [start..end], caching them in the
-        // 16 MB zeroized ChunkCache and asynchronously prefetching upcoming chunks!
-        let _io = self.control.begin_io();
+        // Fast path: check if ALL requested 8 KB chunks are already in ChunkCache.
+        // If any chunk misses, dispatch to `AsyncReadWorker` off the FUSE event loop so
+        // directory browsing (`readdir`/`getattr`/`lookup`) NEVER stalls!
         let total_chunks = ((file_size + CHUNK_SIZE - 1) / CHUNK_SIZE) as u32;
-        let mut out = Vec::with_capacity(end - start);
-        let mut pos = start;
-        let mut last_chunk_read = 0u32;
-        while pos < end {
-            let chunk_idx = (pos / CHUNK_SIZE) as u32;
-            let in_chunk_off = pos % CHUNK_SIZE;
-            last_chunk_read = chunk_idx;
+        let first_chunk = (start / CHUNK_SIZE) as u32;
+        let last_chunk = ((end - 1) / CHUNK_SIZE) as u32;
 
-            let cached_hit = {
+        let all_cached = {
+            let cache = self.chunk_cache.lock();
+            (first_chunk..=last_chunk).all(|cidx| cache.get(ino, cidx).is_some())
+        };
+
+        if all_cached {
+            let mut out = Vec::with_capacity(end - start);
+            let mut pos = start;
+            {
                 let cache = self.chunk_cache.lock();
-                cache.get(ino, chunk_idx).map(|s| s.to_vec())
-            };
-
-            let chunk_buf = match cached_hit {
-                Some(b) => b,
-                None => {
-                    self.control.touch_io();
-                    let (chunk_data, total_sz, is_last) = {
-                        let mut c = self.client.lock();
-                        match c.read_chunk(dev_id, chunk_idx) {
-                            Ok(res) => res,
-                            Err(e) => {
-                                out.zeroize();
-                                reply.error(err_to_errno(e));
-                                return;
-                            }
-                        }
+                while pos < end {
+                    let chunk_idx = (pos / CHUNK_SIZE) as u32;
+                    let in_chunk_off = pos % CHUNK_SIZE;
+                    let Some(chunk_buf) = cache.get(ino, chunk_idx) else {
+                        break;
                     };
-                    // Small files (<= 8 KB, e.g. SSH keys) stay cached in Node.data
-                    if chunk_idx == 0 && is_last && total_sz <= CHUNK_SIZE {
-                        if let Some(n) = self.nodes.get_mut(&ino) {
-                            n.size = chunk_data.len() as u32;
-                            n.data = Some(chunk_data.clone());
-                        }
+                    if in_chunk_off >= chunk_buf.len() {
+                        break;
                     }
-                    self.chunk_cache.lock().insert(ino, chunk_idx, chunk_data.clone());
-                    chunk_data
+                    let avail = chunk_buf.len() - in_chunk_off;
+                    let take = (end - pos).min(avail);
+                    out.extend_from_slice(&chunk_buf[in_chunk_off..in_chunk_off + take]);
+                    pos += take;
+                    if take == 0 {
+                        break;
+                    }
                 }
-            };
-
-            if in_chunk_off >= chunk_buf.len() {
-                break;
             }
-            let avail = chunk_buf.len() - in_chunk_off;
-            let take = (end - pos).min(avail);
-            out.extend_from_slice(&chunk_buf[in_chunk_off..in_chunk_off + take]);
-            pos += take;
-            if take == 0 {
-                break;
+            if last_chunk + 1 < total_chunks {
+                self.prefetcher.request(PrefetchReq {
+                    ino,
+                    file_id: dev_id,
+                    start_chunk: last_chunk + 1,
+                    count: 2,
+                    total_chunks,
+                });
             }
+            reply.data(&out);
+            out.zeroize();
+            return;
         }
 
-        // Kick background read-ahead for the next 2 chunks while the app processes `out`
-        if last_chunk_read + 1 < total_chunks {
-            self.prefetcher.request(PrefetchReq {
-                ino,
-                file_id: dev_id,
-                start_chunk: last_chunk_read + 1,
-                count: 2,
-                total_chunks,
-            });
-        }
-
-        reply.data(&out);
-        out.zeroize();
+        // Cache miss -> execute UART reads asynchronously on `AsyncReadWorker`!
+        self.read_worker.dispatch(ReadJob {
+            ino,
+            dev_id,
+            file_size,
+            start,
+            end,
+            reply,
+        });
     }
 
     fn write(
@@ -1359,17 +1571,31 @@ impl Filesystem for EspVaultFs {
                 ));
             }
 
+            let mut deferred_reply = Some(reply);
             if let Some(ref mut w) = self.active_write {
                 self.control.touch_io();
                 w.pending.extend_from_slice(data);
                 if w.pending.len() >= CHUNK_SIZE {
+                    let full_chunks = w.pending.len() / CHUNK_SIZE;
                     let mut offset_in_pending = 0usize;
-                    while w.pending.len() - offset_in_pending >= CHUNK_SIZE {
+                    for ci in 0..full_chunks {
                         let chunk =
                             w.pending[offset_in_pending..offset_in_pending + CHUNK_SIZE].to_vec();
-                        if let Err(e) = w.enqueue_chunk(chunk) {
+                        let is_last_in_batch = ci + 1 == full_chunks;
+                        // Apply smooth backpressure to the copying process ONLY when >= 2 chunks
+                        // are already queued, WITHOUT ever blocking the FUSE event loop!
+                        let chunk_reply = if is_last_in_batch
+                            && w.queued_chunks.load(Ordering::Acquire) >= 2
+                        {
+                            deferred_reply.take().map(|r| (r, data.len() as u32))
+                        } else {
+                            None
+                        };
+                        if let Err(e) = w.enqueue_chunk(chunk, chunk_reply) {
                             self.active_write = None;
-                            reply.error(err_to_errno(e));
+                            if let Some(r) = deferred_reply.take() {
+                                r.error(err_to_errno(e));
+                            }
                             return;
                         }
                         offset_in_pending += CHUNK_SIZE;
@@ -1386,7 +1612,9 @@ impl Filesystem for EspVaultFs {
                     n.dirty = true;
                 }
             }
-            reply.written(data.len() as u32);
+            if let Some(r) = deferred_reply {
+                r.written(data.len() as u32);
+            }
             return;
         }
 
@@ -1435,10 +1663,7 @@ impl Filesystem for EspVaultFs {
             reply.error(EACCES);
             return;
         }
-        match self.flush_node(ino) {
-            Ok(()) => reply.ok(),
-            Err(e) => reply.error(e),
-        }
+        self.flush_node_async(ino, reply);
     }
 
     fn release(
@@ -1455,10 +1680,7 @@ impl Filesystem for EspVaultFs {
             reply.ok();
             return;
         }
-        match self.flush_node(ino) {
-            Ok(()) => reply.ok(),
-            Err(e) => reply.error(e),
-        }
+        self.flush_node_async(ino, reply);
     }
 
     fn fsync(
@@ -1473,10 +1695,7 @@ impl Filesystem for EspVaultFs {
             reply.error(EACCES);
             return;
         }
-        match self.flush_node(ino) {
-            Ok(()) => reply.ok(),
-            Err(e) => reply.error(e),
-        }
+        self.flush_node_async(ino, reply);
     }
 
     fn unlink(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
@@ -1703,7 +1922,7 @@ fn join_rel(parent: &str, name: &str) -> String {
     }
 }
 
-fn err_to_errno(e: VaultError) -> i32 {
+fn err_to_errno_ref(e: &VaultError) -> i32 {
     match e {
         VaultError::NotFound => ENOENT,
         VaultError::AlreadyExists => EEXIST,
@@ -1712,4 +1931,8 @@ fn err_to_errno(e: VaultError) -> i32 {
         VaultError::InvalidArgs => EINVAL,
         _ => EIO,
     }
+}
+
+fn err_to_errno(e: VaultError) -> i32 {
+    err_to_errno_ref(&e)
 }

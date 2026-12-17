@@ -16,7 +16,8 @@ static const uint8_t INDEX_MAGIC_V1[4] = {'E','V','I','1'};
 static const uint8_t INDEX_MAGIC_V2[4] = {'E','V','I','2'};
 static const uint8_t FILE_MAGIC[4]     = {'E','V','F','1'};
 
-static uint8_t chunk_io_buf[2 + proto::CHUNK_SIZE + crypto::TAG_LEN];
+static uint8_t read_io_buf[2 + proto::CHUNK_SIZE + crypto::TAG_LEN];
+static uint8_t write_io_buf[2 + proto::CHUNK_SIZE + crypto::TAG_LEN];
 
 static bool is_valid_vault_path(const std::string& p) {
     if (p.empty() || p.size() > 240) return false;
@@ -743,7 +744,8 @@ proto::Status VaultStorage::lock() {
     gcm_.clear();
     io_gcm_.clear();
     crypto::zeroize(dek_, sizeof(dek_));
-    crypto::zeroize(chunk_io_buf, sizeof(chunk_io_buf));
+    crypto::zeroize(read_io_buf, sizeof(read_io_buf));
+    crypto::zeroize(write_io_buf, sizeof(write_io_buf));
     index_.clear();
     volumes_.clear();
     next_id_ = 1;
@@ -852,7 +854,8 @@ proto::Status VaultStorage::format_sd(bool regen_pepper) {
     gcm_.clear();
     io_gcm_.clear();
     crypto::zeroize(dek_, sizeof(dek_));
-    crypto::zeroize(chunk_io_buf, sizeof(chunk_io_buf));
+    crypto::zeroize(read_io_buf, sizeof(read_io_buf));
+    crypto::zeroize(write_io_buf, sizeof(write_io_buf));
     index_.clear();
     volumes_.clear();
     next_id_ = 1;
@@ -990,7 +993,7 @@ proto::Status VaultStorage::read_and_decrypt_chunk(uint32_t file_id, uint32_t ch
     }
 
     size_t to_read = static_cast<size_t>(ct_len) + crypto::TAG_LEN;
-    if (read_file_.read(chunk_io_buf, to_read) != to_read) {
+    if (read_file_.read(read_io_buf, to_read) != to_read) {
         return proto::STATUS_ERR_IO;
     }
 
@@ -1002,8 +1005,8 @@ proto::Status VaultStorage::read_and_decrypt_chunk(uint32_t file_id, uint32_t ch
     bool ok = gcm_sess.decrypt(
         nonce,
         aad, sizeof(aad),
-        chunk_io_buf, ct_len,
-        chunk_io_buf + ct_len, out_data
+        read_io_buf, ct_len,
+        read_io_buf + ct_len, out_data
     );
     if (!ok) {
         return proto::STATUS_ERR_CRYPTO;
@@ -1034,8 +1037,9 @@ proto::Status VaultStorage::read_chunk(uint32_t file_id, uint32_t chunk_idx,
         return proto::STATUS_OK;
     }
 
-    // Wait for any in-flight Core 0 read-ahead before checking cache or touching SD_MMC
+    // Wait for any in-flight Core 0 read-ahead AND queued write chunks before touching SD_MMC
     wait_ra_idle();
+    drain_write_pipeline();
     if (ra_.valid && ra_.file_id == file_id && ra_.chunk_idx == chunk_idx) {
         memcpy(out_data, ra_.data, ra_.data_len);
         out_data_len = ra_.data_len;
@@ -1077,8 +1081,9 @@ proto::Status VaultStorage::read_chunk(uint32_t file_id, uint32_t chunk_idx,
     }
     if (out_is_last) {
         close_read_cache();
-    } else {
-        // Kick Core 0 to read & decrypt chunk_idx + 1 in parallel while Core 1 transmits this chunk!
+    } else if (!write_active_) {
+        // Kick Core 0 to read & decrypt chunk_idx + 1 in parallel while Core 1 transmits this chunk
+        // (skip read-ahead while a concurrent stream write is open so Core 0 stays free for writes).
         schedule_read_ahead(file_id, chunk_idx + 1, out_total_size);
     }
     return proto::STATUS_OK;
@@ -1091,13 +1096,13 @@ proto::Status VaultStorage::encrypt_and_write_chunk(uint32_t file_id, uint32_t c
     make_chunk_nonce(write_base_nonce_, chunk_idx, nonce);
     make_chunk_aad(file_id, chunk_idx, aad);
 
-    proto::write_u16_le(chunk_io_buf, len);
+    proto::write_u16_le(write_io_buf, len);
     bool ok = io_gcm_.encrypt(
         nonce,
         aad, sizeof(aad),
         data, len,
-        chunk_io_buf + 2,
-        chunk_io_buf + 2 + len
+        write_io_buf + 2,
+        write_io_buf + 2 + len
     );
     if (!ok) {
         return proto::STATUS_ERR_CRYPTO;
@@ -1105,7 +1110,7 @@ proto::Status VaultStorage::encrypt_and_write_chunk(uint32_t file_id, uint32_t c
 
     SdActivityLed led;
     size_t disk_bytes = 2 + static_cast<size_t>(len) + crypto::TAG_LEN;
-    if (write_file_.write(chunk_io_buf, disk_bytes) != disk_bytes) {
+    if (write_file_.write(write_io_buf, disk_bytes) != disk_bytes) {
         return proto::STATUS_ERR_IO;
     }
     return proto::STATUS_OK;

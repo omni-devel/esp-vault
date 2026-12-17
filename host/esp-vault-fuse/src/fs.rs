@@ -5,7 +5,7 @@ use fuser::{
     ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow, FUSE_ROOT_ID,
 };
 use libc::{EACCES, EEXIST, EINVAL, EIO, ENOENT, ENOTDIR, ENOTEMPTY};
-use parking_lot::{Condvar, Mutex};
+use parking_lot::{Condvar, Mutex, MutexGuard};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsStr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
@@ -252,7 +252,10 @@ impl ActiveStreamWrite {
                             worker_control.touch_io();
                             let res = {
                                 let mut c = client.lock();
-                                c.write_chunk(file_id, chunk_idx, &data)
+                                let r = c.write_chunk(file_id, chunk_idx, &data);
+                                // Fair FIFO handoff so GUI/daemon management IPC & reads never starve!
+                                MutexGuard::unlock_fair(c);
+                                r
                             };
                             match res {
                                 Ok(()) => {
@@ -445,7 +448,9 @@ impl AsyncReadWorker {
                             control.touch_io();
                             let res = {
                                 let mut c = client.lock();
-                                c.read_chunk(job.dev_id, chunk_idx)
+                                let r = c.read_chunk(job.dev_id, chunk_idx);
+                                MutexGuard::unlock_fair(c);
+                                r
                             };
                             match res {
                                 Ok((chunk_data, _total_sz, _is_last)) => {

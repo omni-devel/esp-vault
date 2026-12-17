@@ -787,7 +787,7 @@ impl EspVaultApp {
                     mount_point: mp,
                 },
                 "Creating encrypted volume on ESP32...",
-                15,
+                30,
             );
             return;
         }
@@ -830,7 +830,7 @@ impl EspVaultApp {
                     new_label: clean,
                 },
                 "Renaming volume on ESP32...",
-                10,
+                30,
             );
             return;
         }
@@ -864,7 +864,7 @@ impl EspVaultApp {
                 ctx,
                 IpcRequest::DeleteVolume { volume_id },
                 "Deleting encrypted volume & files...",
-                20,
+                35,
             );
             return;
         }

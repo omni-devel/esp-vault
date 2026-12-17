@@ -518,6 +518,7 @@ bool VaultStorage::deserialize_index_plain(const uint8_t* buf, size_t len, bool&
 
 bool VaultStorage::save_index() {
     wait_ra_idle();
+    drain_write_pipeline();
     SdActivityLed led;
     clear_index_cache();
     index_cache_ = serialize_index_plain();

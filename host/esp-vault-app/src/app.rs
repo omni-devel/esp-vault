@@ -34,6 +34,12 @@ enum ActiveTab {
     Logs,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LogSource {
+    Driver,
+    Board,
+}
+
 impl ActiveTab {
     fn title_and_subtitle(&self) -> (&'static str, &'static str) {
         match self {
@@ -88,6 +94,8 @@ enum BgResult {
         message: String,
         install_status: InstallStatus,
     },
+    BoardLogs(std::result::Result<String, String>),
+    BoardLogsCleared(std::result::Result<(), String>),
     Error(String),
 }
 
@@ -177,6 +185,10 @@ pub struct EspVaultApp {
     banner_error: Option<ToastBanner>,
     banner_success: Option<ToastBanner>,
     logs: Vec<String>,
+    log_source: LogSource,
+    board_logs: Vec<String>,
+    board_logs_loading: bool,
+    board_logs_error: Option<String>,
 }
 
 impl EspVaultApp {
@@ -254,6 +266,10 @@ impl EspVaultApp {
             banner_error: None,
             banner_success: None,
             logs: Vec::new(),
+            log_source: LogSource::Driver,
+            board_logs: Vec::new(),
+            board_logs_loading: false,
+            board_logs_error: None,
         };
         app.log("ESP-Vault Manager started.");
         app.trigger_daemon_poll(&cc.egui_ctx, false);
@@ -407,6 +423,7 @@ impl EspVaultApp {
                 Ok(IpcResponse::Ok { snapshot, message }) => {
                     BgResult::DaemonSync { snapshot, message }
                 }
+                Ok(IpcResponse::BoardLogs { logs }) => BgResult::BoardLogs(Ok(logs)),
                 Ok(IpcResponse::Err { error }) => BgResult::Error(error),
                 Err(e) => BgResult::Error(e.to_string()),
             };
@@ -1292,6 +1309,32 @@ impl EspVaultApp {
                     self.log(message);
                     self.trigger_daemon_poll(ctx, false);
                 }
+                BgResult::BoardLogs(res) => {
+                    self.board_logs_loading = false;
+                    match res {
+                        Ok(raw) => {
+                            self.board_logs_error = None;
+                            self.board_logs = format_board_logs(&raw);
+                        }
+                        Err(e) => {
+                            self.board_logs_error = Some(e);
+                        }
+                    }
+                }
+                BgResult::BoardLogsCleared(res) => {
+                    self.board_logs_loading = false;
+                    match res {
+                        Ok(()) => {
+                            self.board_logs.clear();
+                            self.board_logs_error = None;
+                            self.set_success("Board SD logs cleared.");
+                        }
+                        Err(e) => {
+                            self.board_logs_error = Some(e.clone());
+                            self.set_error(e);
+                        }
+                    }
+                }
                 BgResult::Error(err) => {
                     self.log(format!("Error: {}", err));
                     self.set_error(err);
@@ -1507,6 +1550,9 @@ impl eframe::App for EspVaultApp {
                 .clicked()
                 {
                     self.active_tab = ActiveTab::Logs;
+                    if self.log_source == LogSource::Board && !self.board_logs_loading {
+                        self.fetch_board_logs(ctx);
+                    }
                 }
             });
 
@@ -3235,21 +3281,168 @@ impl EspVaultApp {
         }
     }
 
+    fn fetch_board_logs(&mut self, ctx: &egui::Context) {
+        if self.board_logs_loading {
+            return;
+        }
+        self.board_logs_loading = true;
+        self.board_logs_error = None;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+
+        if self.daemon_connected {
+            std::thread::spawn(move || {
+                let res = match send_ipc(&IpcRequest::GetBoardLogs, 8) {
+                    Ok(IpcResponse::BoardLogs { logs }) => Ok(logs),
+                    Ok(IpcResponse::Err { error }) => Err(error),
+                    Ok(_) => Err("Unexpected daemon response".into()),
+                    Err(e) => Err(e.to_string()),
+                };
+                let _ = tx.send(BgResult::BoardLogs(res));
+                ctx.request_repaint();
+            });
+        } else if let Some(client) = self.direct_client.clone() {
+            std::thread::spawn(move || {
+                let res = client
+                    .lock()
+                    .get_board_logs()
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(BgResult::BoardLogs(res));
+                ctx.request_repaint();
+            });
+        } else {
+            self.board_logs_loading = false;
+            self.board_logs_error = Some("No ESP-Vault device connected.".into());
+        }
+    }
+
+    fn clear_board_logs(&mut self, ctx: &egui::Context) {
+        if self.board_logs_loading {
+            return;
+        }
+        self.board_logs_loading = true;
+        self.board_logs_error = None;
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+
+        if self.daemon_connected {
+            std::thread::spawn(move || {
+                let res = match send_ipc(&IpcRequest::ClearBoardLogs, 6) {
+                    Ok(IpcResponse::Ok { .. }) => Ok(()),
+                    Ok(IpcResponse::Err { error }) => Err(error),
+                    Ok(_) => Err("Unexpected daemon response".into()),
+                    Err(e) => Err(e.to_string()),
+                };
+                let _ = tx.send(BgResult::BoardLogsCleared(res));
+                ctx.request_repaint();
+            });
+        } else if let Some(client) = self.direct_client.clone() {
+            std::thread::spawn(move || {
+                let res = client
+                    .lock()
+                    .clear_board_logs()
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(BgResult::BoardLogsCleared(res));
+                ctx.request_repaint();
+            });
+        } else {
+            self.board_logs_loading = false;
+            self.board_logs_error = Some("No ESP-Vault device connected.".into());
+        }
+    }
+
     fn render_logs_tab(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
         section_card(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(format!("Events ({})", self.logs.len()))
-                        .size(14.0)
-                        .strong()
-                        .color(theme::TEXT_PRIMARY),
-                );
+                if button(
+                    ui,
+                    true,
+                    if self.log_source == LogSource::Driver {
+                        BtnStyle::Primary
+                    } else {
+                        BtnStyle::Secondary
+                    },
+                    &format!("Driver Events ({})", self.logs.len()),
+                )
+                .clicked()
+                {
+                    self.log_source = LogSource::Driver;
+                }
+                if button(
+                    ui,
+                    true,
+                    if self.log_source == LogSource::Board {
+                        BtnStyle::Primary
+                    } else {
+                        BtnStyle::Secondary
+                    },
+                    &format!("Board SD Log (30m) ({})", self.board_logs.len()),
+                )
+                .clicked()
+                {
+                    self.log_source = LogSource::Board;
+                    self.fetch_board_logs(&ctx);
+                }
+
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if button(ui, true, BtnStyle::Ghost, "Clear Log").clicked() {
-                        self.logs.clear();
+                    match self.log_source {
+                        LogSource::Driver => {
+                            if button(ui, true, BtnStyle::Ghost, "Clear Log").clicked() {
+                                self.logs.clear();
+                            }
+                        }
+                        LogSource::Board => {
+                            let connected =
+                                self.resolved_port.is_some() || self.direct_client.is_some();
+                            if button(
+                                ui,
+                                connected && !self.board_logs_loading,
+                                BtnStyle::Ghost,
+                                "Clear SD Log",
+                            )
+                            .clicked()
+                            {
+                                self.clear_board_logs(&ctx);
+                            }
+                            if button(
+                                ui,
+                                connected && !self.board_logs_loading,
+                                BtnStyle::Secondary,
+                                if self.board_logs_loading {
+                                    "Loading..."
+                                } else {
+                                    "Refresh"
+                                },
+                            )
+                            .clicked()
+                            {
+                                self.fetch_board_logs(&ctx);
+                            }
+                        }
                     }
                 });
             });
+
+            if self.log_source == LogSource::Board {
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Stored in /board.log on the microSD card (automatically trimmed to the last 30 minutes).",
+                    )
+                    .size(12.0)
+                    .color(theme::TEXT_MUTED),
+                );
+                if let Some(ref err) = self.board_logs_error {
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(err)
+                            .size(12.0)
+                            .color(theme::DANGER_FG),
+                    );
+                }
+            }
+
             ui.add_space(6.0);
             egui::Frame::new()
                 .fill(theme::BG_SUBTLE)
@@ -3259,17 +3452,68 @@ impl EspVaultApp {
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.set_min_height(260.0);
-                    for line in &self.logs {
+                    let lines: &[String] = match self.log_source {
+                        LogSource::Driver => &self.logs,
+                        LogSource::Board => &self.board_logs,
+                    };
+                    if lines.is_empty() {
+                        let empty_msg = match self.log_source {
+                            LogSource::Driver => "No driver events recorded yet.",
+                            LogSource::Board => {
+                                if self.board_logs_loading {
+                                    "Reading /board.log from ESP32 microSD..."
+                                } else {
+                                    "No board log entries in the last 30 minutes."
+                                }
+                            }
+                        };
                         ui.label(
-                            egui::RichText::new(line)
+                            egui::RichText::new(empty_msg)
                                 .monospace()
                                 .size(12.0)
-                                .color(theme::TEXT_SECONDARY),
+                                .color(theme::TEXT_MUTED),
                         );
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .max_height(360.0)
+                            .stick_to_bottom(true)
+                            .show(ui, |ui| {
+                                for line in lines {
+                                    ui.label(
+                                        egui::RichText::new(line)
+                                            .monospace()
+                                            .size(12.0)
+                                            .color(theme::TEXT_SECONDARY),
+                                    );
+                                }
+                            });
                     }
                 });
         });
     }
+}
+
+fn format_board_logs(raw: &str) -> Vec<String> {
+    raw.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|line| {
+            let mut parts = line.splitn(3, '|');
+            if let (Some(ts_s), Some(up_s), Some(msg)) = (parts.next(), parts.next(), parts.next())
+            {
+                if let (Ok(ts), Ok(up_ms)) = (ts_s.parse::<i64>(), up_s.parse::<u64>()) {
+                    let time_label = if ts > 0 {
+                        DateTime::<Utc>::from_timestamp(ts, 0)
+                            .map(|dt| dt.with_timezone(&Local).format("%H:%M:%S").to_string())
+                            .unwrap_or_else(|| format!("+{}ms", up_ms))
+                    } else {
+                        format!("boot +{:.2}s", up_ms as f64 / 1000.0)
+                    };
+                    return format!("[{}] {}", time_label, msg);
+                }
+            }
+            line.to_string()
+        })
+        .collect()
 }
 
 fn install_row(ui: &mut egui::Ui, title: &str, path_or_desc: &str, installed: bool) {

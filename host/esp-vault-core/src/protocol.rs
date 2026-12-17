@@ -13,6 +13,9 @@ pub const CHUNK_SIZE: usize = 8192;
 pub enum Command {
     Ping = 0x01,
     GetStatus = 0x02,
+    SetTime = 0x03,
+    GetLogs = 0x04,
+    ClearLogs = 0x05,
 
     InitVault = 0x10,
     Unlock = 0x11,

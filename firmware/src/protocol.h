@@ -14,6 +14,9 @@ constexpr uint16_t CHUNK_SIZE = 8192;
 enum Cmd : uint8_t {
     CMD_PING            = 0x01,
     CMD_GET_STATUS      = 0x02,
+    CMD_SET_TIME        = 0x03,
+    CMD_GET_LOGS        = 0x04,
+    CMD_CLEAR_LOGS      = 0x05,
 
     CMD_INIT_VAULT      = 0x10,
     CMD_UNLOCK          = 0x11,

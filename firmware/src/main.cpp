@@ -4,6 +4,7 @@
 #include <esp32-hal-cpu.h>
 #include <soc/rtc_cntl_reg.h>
 #include <soc/soc.h>
+#include "board_log.h"
 #include "button.h"
 #include "led.h"
 #include "protocol.h"
@@ -13,7 +14,7 @@ static VaultStorage vault;
 static proto::Frame rx_frame;
 static uint8_t tx_buf[proto::MAX_PAYLOAD];
 
-static const char* FW_VERSION = "2.1.3";
+static const char* FW_VERSION = "2.1.4";
 static const char* BOARD_NAME = "ESP32-CAM-AI-Thinker";
 
 // Native brick-proof USB Serial OTA state (strictly gated by physical 5s button hold!)
@@ -25,6 +26,7 @@ static uint32_t ota_written = 0;
 static uint32_t ota_running_crc = 0xFFFFFFFFUL;
 
 static void enter_flash_mode() {
+    BoardLog::log("FLASH", "entering USB Serial OTA mode");
     vault.unmount_sd();
     flash_mode_active = true;
     ota_in_progress = false;
@@ -42,6 +44,9 @@ static void handle_frame(const proto::Frame& f) {
     if (!host_connected) {
         host_connected = true;
         Ws2812Strip::set_host_state(HostLinkState::Connected);
+        if (!vault.is_io_active()) {
+            BoardLog::log("HOST", "link connected");
+        }
     }
 
     uint16_t tx_used = 0;
@@ -74,6 +79,43 @@ static void handle_frame(const proto::Frame& f) {
             tx_buf[o++] = st.reset_reason;
             tx_used = static_cast<uint16_t>(o);
             proto::send_response(proto::STATUS_OK, f.seq, tx_buf, tx_used);
+            break;
+        }
+
+        case proto::CMD_SET_TIME: {
+            if (f.len != 8) {
+                proto::send_response(proto::STATUS_ERR_INVALID_ARGS, f.seq);
+                break;
+            }
+            uint64_t now_unix = proto::read_u64_le(f.payload);
+            BoardLog::set_unix_time(now_unix);
+            BoardLog::prune();
+            proto::send_response(proto::STATUS_OK, f.seq);
+            break;
+        }
+
+        case proto::CMD_GET_LOGS: {
+            uint32_t offset = (f.len >= 4) ? proto::read_u32_le(f.payload) : 0;
+            uint32_t total = 0;
+            uint8_t more = 0;
+            uint16_t slice_len = 0;
+            if (!BoardLog::read_slice(offset, tx_buf + 5, proto::MAX_PAYLOAD - 5, slice_len, total, more)) {
+                proto::send_response(proto::STATUS_ERR_NO_SD, f.seq);
+                break;
+            }
+            proto::write_u32_le(tx_buf, total);
+            tx_buf[4] = more;
+            tx_used = static_cast<uint16_t>(5 + slice_len);
+            proto::send_response(proto::STATUS_OK, f.seq, tx_buf, tx_used);
+            break;
+        }
+
+        case proto::CMD_CLEAR_LOGS: {
+            if (!BoardLog::clear()) {
+                proto::send_response(proto::STATUS_ERR_NO_SD, f.seq);
+                break;
+            }
+            proto::send_response(proto::STATUS_OK, f.seq);
             break;
         }
 
@@ -475,6 +517,13 @@ void setup() {
         delay(250);
         vault.init_sd();
     }
+    BoardLog::logf(
+        "BOOT",
+        "fw=%s reset=%d heap=%lu",
+        FW_VERSION,
+        static_cast<int>(esp_reset_reason()),
+        static_cast<unsigned long>(ESP.getFreeHeap())
+    );
     StatusLed::blink(2, 40, 50); // Non-blocking!
 }
 
@@ -518,7 +567,11 @@ void loop() {
     if (host_connected && (millis() - last_host_frame_ms > HOST_LINK_TIMEOUT_MS)) {
         host_connected = false;
         Ws2812Strip::set_host_state(HostLinkState::Disconnected);
+        if (!vault.is_io_active()) {
+            BoardLog::log("HOST", "link timeout");
+        }
     }
+    BoardLog::tick(vault.is_io_active());
     if (proto::read_frame(rx_frame, 350)) {
         handle_frame(rx_frame);
     } else if (Serial.available() == 0) {

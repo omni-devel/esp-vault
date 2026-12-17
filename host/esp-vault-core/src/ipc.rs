@@ -95,12 +95,15 @@ pub enum IpcRequest {
     FormatSd { regen_pepper: bool },
     Mkdir { path: String },
     Delete { path: String },
+    GetBoardLogs,
+    ClearBoardLogs,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status")]
 pub enum IpcResponse {
     Ok { snapshot: DaemonSnapshot, message: Option<String> },
+    BoardLogs { logs: String },
     Err { error: String },
 }
 

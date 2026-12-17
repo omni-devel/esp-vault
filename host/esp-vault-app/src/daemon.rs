@@ -510,6 +510,13 @@ fn query_device(client: &Arc<Mutex<VaultClient>>) -> Option<(DeviceStatus, Parse
 
 /// Probes a candidate port and fetches its initial status completely outside `DaemonState` lock.
 fn prepare_client(mut client: VaultClient) -> (VaultClient, Option<DeviceStatus>, ParsedIndex) {
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if now_unix > 0 {
+        let _ = client.set_time(now_unix);
+    }
     let mut status = None;
     for _ in 0..3 {
         if let Ok(st) = client.get_status() {
@@ -1205,6 +1212,51 @@ fn process_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) -> IpcRespo
                     IpcResponse::Ok {
                         snapshot: st.snapshot(),
                         message: Some(format!("Deleted '{}'.", clean)),
+                    }
+                }
+                Err(e) => IpcResponse::Err {
+                    error: e.to_string(),
+                },
+            }
+        }
+
+        IpcRequest::GetBoardLogs => {
+            let client = { state.lock().client.clone() };
+            let Some(client) = client else {
+                return IpcResponse::Err {
+                    error: "No device connected".into(),
+                };
+            };
+            let res = {
+                let mut c = client.lock();
+                c.get_board_logs()
+            };
+            match res {
+                Ok(logs) => IpcResponse::BoardLogs { logs },
+                Err(e) => IpcResponse::Err {
+                    error: e.to_string(),
+                },
+            }
+        }
+
+        IpcRequest::ClearBoardLogs => {
+            let client = { state.lock().client.clone() };
+            let Some(client) = client else {
+                return IpcResponse::Err {
+                    error: "No device connected".into(),
+                };
+            };
+            let res = {
+                let mut c = client.lock();
+                c.clear_board_logs()
+            };
+            match res {
+                Ok(()) => {
+                    let mut st = state.lock();
+                    st.log("Cleared board SD logs.");
+                    IpcResponse::Ok {
+                        snapshot: st.snapshot(),
+                        message: Some("Board SD logs cleared.".into()),
                     }
                 }
                 Err(e) => IpcResponse::Err {

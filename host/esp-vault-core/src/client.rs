@@ -107,6 +107,9 @@ impl VaultClient {
             cmd,
             Command::Ping
                 | Command::GetStatus
+                | Command::SetTime
+                | Command::GetLogs
+                | Command::ClearLogs
                 | Command::Unlock
                 | Command::Lock
                 | Command::ListIndex
@@ -347,6 +350,44 @@ impl VaultClient {
     pub fn ping(&mut self) -> Result<DeviceInfo> {
         let p = self.send_and_recv(Command::Ping, &[], Duration::from_millis(600))?;
         Self::parse_ping(&p)
+    }
+
+    pub fn set_time(&mut self, unix_secs: u64) -> Result<()> {
+        self.send_and_recv(
+            Command::SetTime,
+            &unix_secs.to_le_bytes(),
+            Duration::from_secs(2),
+        )?;
+        Ok(())
+    }
+
+    pub fn get_board_logs(&mut self) -> Result<String> {
+        let mut raw = Vec::new();
+        let mut offset = 0u32;
+        loop {
+            let p = self.send_and_recv(
+                Command::GetLogs,
+                &offset.to_le_bytes(),
+                Duration::from_secs(4),
+            )?;
+            if p.len() < 5 {
+                return Err(VaultError::MalformedResponse("Short GET_LOGS".into()));
+            }
+            let _total = u32::from_le_bytes(p[0..4].try_into().unwrap());
+            let more = p[4];
+            let slice = &p[5..];
+            raw.extend_from_slice(slice);
+            offset += slice.len() as u32;
+            if more == 0 || slice.is_empty() {
+                break;
+            }
+        }
+        Ok(String::from_utf8_lossy(&raw).into_owned())
+    }
+
+    pub fn clear_board_logs(&mut self) -> Result<()> {
+        self.send_and_recv(Command::ClearLogs, &[], Duration::from_secs(3))?;
+        Ok(())
     }
 
     pub fn get_status(&mut self) -> Result<DeviceStatus> {

@@ -97,6 +97,7 @@ impl UnlockPromptApp {
             let res = match send_ipc(&req, 30) {
                 Ok(IpcResponse::Ok { snapshot, .. }) => PromptBg::Unlocked(snapshot),
                 Ok(IpcResponse::Err { error }) => PromptBg::Failed(error),
+                Ok(IpcResponse::BoardLogs { .. }) => PromptBg::Failed("Unexpected response".into()),
                 Err(e) => PromptBg::Failed(e.to_string()),
             };
             let _ = tx.send(res);
@@ -207,6 +208,7 @@ impl UnlockPromptApp {
                         ctx.request_repaint();
                         return;
                     }
+                    Ok(IpcResponse::BoardLogs { .. }) => {}
                     Err(e) => {
                         let _ = tx.send(PromptBg::Failed(e.to_string()));
                         ctx.request_repaint();

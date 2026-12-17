@@ -1,4 +1,5 @@
 #include "storage.h"
+#include "board_log.h"
 #include "led.h"
 #include <Arduino.h>
 #include <SD_MMC.h>
@@ -120,6 +121,7 @@ bool VaultStorage::init_sd() {
     if (!mounted || SD_MMC.cardType() == CARD_NONE) {
         SD_MMC.end();
         sd_mounted_ = false;
+        BoardLog::set_sd_ready(false);
         state_ = proto::STATE_NO_SD;
         Ws2812Strip::set_vault_state(VaultLedState::NoSd);
         Ws2812Strip::resume_after_sd_init();
@@ -127,6 +129,7 @@ bool VaultStorage::init_sd() {
     }
 
     sd_mounted_ = true;
+    BoardLog::set_sd_ready(true);
     failed_attempts_ = crypto::load_failed_attempts();
 
     crypto::VaultHeader hdr;
@@ -145,6 +148,7 @@ bool VaultStorage::init_sd() {
 
 void VaultStorage::unmount_sd() {
     lock();
+    BoardLog::set_sd_ready(false);
     if (sd_mounted_) {
         SD_MMC.end();
         sd_mounted_ = false;
@@ -564,6 +568,7 @@ proto::Status VaultStorage::unlock(const uint8_t* pw, size_t pw_len) {
         crypto::zeroize(candidate_dek, sizeof(candidate_dek));
         failed_attempts_++;
         crypto::save_failed_attempts(failed_attempts_);
+        BoardLog::logf("AUTH", "unlock failed (attempts=%lu)", static_cast<unsigned long>(failed_attempts_));
         Ws2812Strip::set_vault_state(VaultLedState::AuthError);
         // Capped persistent anti-bruteforce penalty (max 2.5s so UART never hits host timeout)
         uint32_t backoff = min<uint32_t>(failed_attempts_ * 400, 2500);
@@ -578,6 +583,7 @@ proto::Status VaultStorage::unlock(const uint8_t* pw, size_t pw_len) {
         gcm_.clear();
         crypto::zeroize(dek_, sizeof(dek_));
         Ws2812Strip::set_vault_state(VaultLedState::Locked);
+        BoardLog::log("AUTH", "unlock index/key error");
         return proto::STATUS_ERR_CRYPTO;
     }
 
@@ -590,6 +596,12 @@ proto::Status VaultStorage::unlock(const uint8_t* pw, size_t pw_len) {
     last_lock_reason_ = LOCK_REASON_BOOT;
     Ws2812Strip::set_vault_state(VaultLedState::Unlocked);
     StatusLed::blink(2, 45, 45);
+    BoardLog::logf(
+        "VAULT",
+        "unlocked entries=%lu heap=%lu",
+        static_cast<unsigned long>(index_.size()),
+        static_cast<unsigned long>(ESP.getFreeHeap())
+    );
     return proto::STATUS_OK;
 }
 
@@ -608,6 +620,7 @@ proto::Status VaultStorage::lock(LockReason reason) {
         state_ = proto::STATE_LOCKED;
         last_lock_reason_ = reason;
         Ws2812Strip::set_vault_state(VaultLedState::Locked);
+        BoardLog::logf("VAULT", "locked reason=%d", static_cast<int>(reason));
     }
     StatusLed::blink(1, 80, 0);
     return proto::STATUS_OK;
@@ -917,6 +930,8 @@ proto::Status VaultStorage::read_chunk(uint32_t file_id, uint32_t chunk_idx,
     );
     if (st != proto::STATUS_OK) {
         close_read_cache();
+        BoardLog::logf("READ", "err=%d fid=%lu chunk=%lu", static_cast<int>(st),
+                       static_cast<unsigned long>(file_id), static_cast<unsigned long>(chunk_idx));
         return st;
     }
     if (out_is_last) {
@@ -1017,6 +1032,8 @@ proto::Status VaultStorage::write_chunk(uint32_t file_id, uint32_t chunk_idx,
     proto::Status st = encrypt_and_write_chunk(file_id, chunk_idx, data, len);
     if (st != proto::STATUS_OK) {
         abort_active_write();
+        BoardLog::logf("WRITE", "chunk err=%d fid=%lu chunk=%lu", static_cast<int>(st),
+                       static_cast<unsigned long>(file_id), static_cast<unsigned long>(chunk_idx));
         return st;
     }
 
@@ -1047,6 +1064,7 @@ proto::Status VaultStorage::write_end(uint32_t file_id, uint32_t total_size) {
         write_file_id_ = 0;
         write_path_.clear();
         crypto::zeroize(write_base_nonce_, sizeof(write_base_nonce_));
+        BoardLog::logf("WRITE", "rename err fid=%lu", static_cast<unsigned long>(file_id));
         return proto::STATUS_ERR_IO;
     }
 

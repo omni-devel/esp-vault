@@ -15,6 +15,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use zeroize::Zeroize;
 
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
+    SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+}
+
 /// Injects live Wayland/X11 session variables into spawned GUI child processes.
 fn apply_graphical_env(cmd: &mut std::process::Command) {
     let mut has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
@@ -1287,6 +1293,28 @@ pub fn run_daemon() -> Result<(), String> {
     );
 
     let state = Arc::new(Mutex::new(DaemonState::new()));
+
+    // Cleanly unmount all FUSE endpoints on SIGTERM / SIGINT (e.g. `systemctl --user restart`)
+    // so the next daemon instance never collides with stale mounts held open by file managers.
+    SHUTDOWN_REQUESTED.store(false, Ordering::SeqCst);
+    unsafe {
+        libc::signal(libc::SIGTERM, handle_shutdown_signal as libc::sighandler_t);
+        libc::signal(libc::SIGINT, handle_shutdown_signal as libc::sighandler_t);
+    }
+    let sig_state = Arc::clone(&state);
+    let sig_sock = sock.clone();
+    std::thread::spawn(move || loop {
+        if SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+            log::info!("Shutdown signal received — unmounting all FUSE volumes...");
+            {
+                let mut st = sig_state.lock();
+                st.disconnect_internal(false);
+            }
+            let _ = std::fs::remove_file(&sig_sock);
+            std::process::exit(0);
+        }
+        std::thread::sleep(Duration::from_millis(80));
+    });
 
     // Background polling loop: NEVER holds `DaemonState` mutex while probing serial ports!
     let poll_state = Arc::clone(&state);

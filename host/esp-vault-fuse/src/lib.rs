@@ -16,6 +16,27 @@ pub struct MountedVault {
     _session: BackgroundSession,
 }
 
+/// Checks `/proc/mounts` (lock-free, never blocks on dead FUSE endpoints) to see if
+/// `mountpoint` already has a leftover `fuse.espvault` mount from a previous daemon instance.
+fn has_existing_espvault_mount(mountpoint: &Path) -> bool {
+    let target = mountpoint.to_string_lossy();
+    let Ok(mounts) = std::fs::read_to_string("/proc/mounts") else {
+        return false;
+    };
+    for line in mounts.lines() {
+        let mut parts = line.split_whitespace();
+        let _src = parts.next();
+        let Some(mp) = parts.next() else { continue };
+        let Some(fstype) = parts.next() else { continue };
+        // /proc/mounts escapes spaces as \040
+        let decoded_mp = mp.replace("\\040", " ");
+        if decoded_mp == target.as_ref() && fstype == "fuse.espvault" {
+            return true;
+        }
+    }
+    false
+}
+
 impl MountedVault {
     pub fn mount(
         client: Arc<Mutex<VaultClient>>,
@@ -33,8 +54,15 @@ impl MountedVault {
         control: Arc<VaultFsControl>,
         on_locked_access: Option<UnlockCallback>,
     ) -> Result<Self, VaultError> {
-        // Heal stale unmounted FUSE endpoint if a previous process crashed with SIGKILL
-        if mountpoint.metadata().is_err() {
+        // Proactively lazy-unmount any leftover `fuse.espvault` mount BEFORE calling `stat`/`exists`
+        // (calling `metadata()` on a stale/busy FUSE mount from a restarted daemon can hang!).
+        if has_existing_espvault_mount(&mountpoint) {
+            let _ = Command::new("fusermount3")
+                .args(["-uz"])
+                .arg(&mountpoint)
+                .status();
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        } else if mountpoint.metadata().is_err() {
             let _ = Command::new("fusermount3")
                 .args(["-uz"])
                 .arg(&mountpoint)

@@ -1437,20 +1437,34 @@ pub fn run_daemon() -> Result<(), String> {
                 } else {
                     Duration::from_secs(4)
                 };
-                if !io_active && last_heartbeat.elapsed() >= poll_interval {
+                let now_unix_secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let recent_io = now_unix_secs.saturating_sub(last_seen_io_unix) < 3;
+                if !io_active && !recent_io && last_heartbeat.elapsed() >= poll_interval {
                     last_heartbeat = Instant::now();
                     if let Some(ref c) = connected_client {
                         if let Some(mut guard) = c.try_lock() {
                             if is_unlocked {
                                 if let Ok(dev_st) = guard.get_status() {
                                     if dev_st.state != VaultState::Unlocked {
+                                        let reason_msg = match dev_st.lock_reason {
+                                            2 => "Vault locked via hardware button on ESP32 (RAM buffers wiped, gatekeepers armed).".to_string(),
+                                            1 => "Vault locked by host command (RAM buffers wiped, gatekeepers armed).".to_string(),
+                                            _ => format!(
+                                                "ESP32 unexpectedly reset/locked (state={:?}, reset_reason={}) — RAM buffers wiped, gatekeepers armed.",
+                                                dev_st.state,
+                                                esp_vault_core::protocol::reset_reason_label(dev_st.reset_reason)
+                                            ),
+                                        };
                                         let mut st = poll_state.lock();
                                         st.mark_all_locked();
                                         st.session_expires_at = None;
                                         st.volumes.clear();
                                         st.entries.clear();
                                         st.device_status = Some(dev_st);
-                                        st.log("Vault locked via hardware button on ESP32 (RAM buffers wiped, gatekeepers armed).");
+                                        st.log(reason_msg);
                                     }
                                 }
                             } else {

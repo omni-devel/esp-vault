@@ -2,10 +2,6 @@
 #include "crypto.h"
 #include "protocol.h"
 #include <FS.h>
-#include <freertos/FreeRTOS.h>
-#include <freertos/queue.h>
-#include <freertos/semphr.h>
-#include <freertos/task.h>
 #include <stdint.h>
 #include <string>
 #include <vector>
@@ -24,6 +20,13 @@ struct VaultEntry {
     std::string path;  // "<vol_id>/<relative_path>"
 };
 
+enum LockReason : uint8_t {
+    LOCK_REASON_BOOT      = 0,
+    LOCK_REASON_HOST_CMD  = 1,
+    LOCK_REASON_HW_BUTTON = 2,
+    LOCK_REASON_SD_ERROR  = 3,
+};
+
 struct StorageStatus {
     bool sd_present;
     uint64_t sd_total_bytes;
@@ -31,6 +34,8 @@ struct StorageStatus {
     proto::VaultState state;
     uint32_t failed_attempts;
     uint32_t file_count;
+    uint8_t lock_reason;
+    uint8_t reset_reason;
 };
 
 class VaultStorage {
@@ -41,12 +46,11 @@ public:
     void unmount_sd();
     StorageStatus get_status();
     bool is_unlocked() const { return state_ == proto::STATE_UNLOCKED; }
-    bool is_io_active() const { return write_active_ || write_pending_ > 0 || ra_busy_; }
-    void start_io_worker();
+    bool is_io_active() const { return write_active_; }
 
     proto::Status init_vault(const uint8_t* pw, size_t pw_len);
     proto::Status unlock(const uint8_t* pw, size_t pw_len);
-    proto::Status lock();
+    proto::Status lock(LockReason reason = LOCK_REASON_HOST_CMD);
     proto::Status change_password(const uint8_t* old_pw, size_t old_len,
                                   const uint8_t* new_pw, size_t new_len);
     proto::Status format_sd(bool regen_pepper);
@@ -79,6 +83,7 @@ public:
 private:
     bool sd_mounted_;
     proto::VaultState state_;
+    LockReason last_lock_reason_;
     uint8_t dek_[crypto::KEY_LEN];
     crypto::AesGcmSession gcm_;
     uint32_t failed_attempts_;
@@ -94,7 +99,7 @@ private:
     std::vector<uint8_t> index_cache_;
     bool index_cache_valid_;
 
-    // Active streaming write state
+    // Active streaming write state (runs deterministically on Core 1 — zero cross-core races)
     bool write_active_;
     uint32_t write_file_id_;
     std::string write_path_;
@@ -111,54 +116,11 @@ private:
     uint8_t read_base_nonce_[crypto::NONCE_LEN];
     File read_file_;
 
-    // Dual-core FreeRTOS async I/O pipeline (Core 0: AES-256-GCM + SD_MMC, Core 1: UART)
-    struct WriteSlot {
-        uint32_t file_id;
-        uint32_t chunk_idx;
-        uint16_t len;
-        uint8_t data[proto::CHUNK_SIZE];
-    };
-    struct ReadAheadReq {
-        uint32_t file_id;
-        uint32_t chunk_idx;
-        uint32_t total_size;
-    };
-    struct ReadAheadBuf {
-        volatile bool valid;
-        proto::Status status;
-        uint32_t file_id;
-        uint32_t chunk_idx;
-        uint16_t data_len;
-        uint32_t total_size;
-        uint8_t is_last;
-        uint8_t data[proto::CHUNK_SIZE];
-    };
-
-    crypto::AesGcmSession io_gcm_;
-    TaskHandle_t io_task_;
-    QueueHandle_t write_free_q_;
-    QueueHandle_t write_work_q_;
-    QueueHandle_t ra_req_q_;
-    SemaphoreHandle_t io_done_sem_;
-    portMUX_TYPE io_spinlock_;
-    volatile int write_pending_;
-    volatile proto::Status write_err_;
-    volatile bool ra_busy_;
-    WriteSlot write_slots_[2];
-    ReadAheadBuf ra_;
-
-    static void io_worker_trampoline(void* arg);
-    void io_worker_loop();
     proto::Status encrypt_and_write_chunk(uint32_t file_id, uint32_t chunk_idx,
                                           const uint8_t* data, uint16_t len);
     proto::Status read_and_decrypt_chunk(uint32_t file_id, uint32_t chunk_idx,
                                          uint32_t total_size, uint8_t* out_data,
-                                         uint16_t& out_data_len, uint8_t& out_is_last,
-                                         crypto::AesGcmSession& gcm_sess);
-    void drain_write_pipeline();
-    void wait_ra_idle();
-    void invalidate_read_ahead();
-    void schedule_read_ahead(uint32_t file_id, uint32_t chunk_idx, uint32_t total_size);
+                                         uint16_t& out_data_len, uint8_t& out_is_last);
 
     void clear_index_cache();
     void adjust_cached_usage(int64_t delta);

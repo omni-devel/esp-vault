@@ -338,8 +338,8 @@ private:
 
             uint8_t out_r, out_g, out_b;
             if (i == 0 && sd_busy) {
-                // Instant solid white memory-access indicator (zero animation/smoothing)
-                uint8_t w = clamp_byte(255.0f * global_bri);
+                // Instant solid white memory-access indicator (capped to limit 3-channel current spike)
+                uint8_t w = clamp_byte(180.0f * global_bri);
                 out_r = w;
                 out_g = w;
                 out_b = w;

@@ -112,6 +112,7 @@ impl VaultClient {
                 | Command::ListIndex
                 | Command::ReadChunk
                 | Command::WriteChunk
+                | Command::Setattr
                 | Command::OtaChunk
         )
     }
@@ -132,6 +133,40 @@ impl VaultClient {
         Ok(())
     }
 
+    /// Drains any pending unsolicited serial bytes (e.g. ESP32 Guru Meditation panic backtrace)
+    /// and logs printable ASCII lines before clearing the input buffer.
+    fn drain_and_log_unsolicited(&mut self) {
+        let Ok(avail) = self.port.bytes_to_read() else {
+            return;
+        };
+        if avail == 0 {
+            return;
+        }
+        let to_read = (avail as usize).min(4096);
+        let mut buf = vec![0u8; to_read];
+        if let Ok(n) = self.port.read(&mut buf) {
+            Self::log_serial_noise(&buf[..n]);
+        }
+    }
+
+    fn log_serial_noise(bytes: &[u8]) {
+        let mut text = String::new();
+        for &b in bytes {
+            if b == b'\n' || b == b'\r' || (0x20..=0x7E).contains(&b) {
+                text.push(b as char);
+            }
+        }
+        let trimmed = text.trim();
+        if trimmed.len() >= 6 {
+            for line in trimmed.lines() {
+                let l = line.trim();
+                if !l.is_empty() {
+                    log::warn!("ESP32 serial: {}", l);
+                }
+            }
+        }
+    }
+
     /// Single frame exchange attempt. Returns `Ok(Ok(payload))` on success,
     /// `Ok(Err(STATUS_ERR_CRC_CODE))` if ESP32 rejected the request CRC before executing it,
     /// or `Err(VaultError)` on timeout / response error.
@@ -141,6 +176,7 @@ impl VaultClient {
         payload: &[u8],
         timeout: Duration,
     ) -> Result<std::result::Result<Vec<u8>, u8>> {
+        self.drain_and_log_unsolicited();
         let _ = self.port.clear(serialport::ClearBuffer::Input);
 
         let seq = self.next_seq();
@@ -150,25 +186,46 @@ impl VaultClient {
 
         let deadline = Instant::now() + timeout;
 
-        // Scan for SYNC_0, SYNC_1 (handles consecutive 0xAA bytes and ignores false syncs)
+        // Scan for SYNC_0, SYNC_1 (handles consecutive 0xAA bytes and logs any panic/console text)
         let mut b = [0u8; 1];
         let mut have_sync0 = false;
+        let mut noise: Vec<u8> = Vec::new();
         loop {
             if !have_sync0 {
-                self.read_exact_timeout(&mut b, deadline)?;
+                if let Err(e) = self.read_exact_timeout(&mut b, deadline) {
+                    if !noise.is_empty() {
+                        Self::log_serial_noise(&noise);
+                    }
+                    return Err(e);
+                }
                 if b[0] != SYNC_0 {
+                    if noise.len() < 4096 {
+                        noise.push(b[0]);
+                    }
                     continue;
                 }
             }
             have_sync0 = false;
 
-            self.read_exact_timeout(&mut b, deadline)?;
+            if let Err(e) = self.read_exact_timeout(&mut b, deadline) {
+                if !noise.is_empty() {
+                    Self::log_serial_noise(&noise);
+                }
+                return Err(e);
+            }
             if b[0] == SYNC_0 {
                 have_sync0 = true;
                 continue;
             }
             if b[0] != SYNC_1 {
+                if noise.len() < 4096 {
+                    noise.push(b[0]);
+                }
                 continue;
+            }
+            if !noise.is_empty() {
+                Self::log_serial_noise(&noise);
+                noise.clear();
             }
 
             let mut hdr = [0u8; 4];
@@ -306,6 +363,8 @@ impl VaultClient {
             sd_used_bytes: u64::from_le_bytes(p[10..18].try_into().unwrap()),
             failed_attempts: u32::from_le_bytes(p[18..22].try_into().unwrap()),
             file_count: u32::from_le_bytes(p[22..26].try_into().unwrap()),
+            lock_reason: p.get(26).copied().unwrap_or(0),
+            reset_reason: p.get(27).copied().unwrap_or(0),
         })
     }
 
@@ -427,7 +486,7 @@ impl VaultClient {
         req.extend_from_slice(&file_id.to_le_bytes());
         req.extend_from_slice(&chunk_idx.to_le_bytes());
         req.extend_from_slice(chunk);
-        self.send_and_recv(Command::WriteChunk, &req, Duration::from_secs(4))?;
+        self.send_and_recv(Command::WriteChunk, &req, Duration::from_secs(6))?;
         Ok(())
     }
 
@@ -435,7 +494,7 @@ impl VaultClient {
         let mut end_req = [0u8; 8];
         end_req[0..4].copy_from_slice(&file_id.to_le_bytes());
         end_req[4..8].copy_from_slice(&total_size.to_le_bytes());
-        self.send_and_recv(Command::WriteEnd, &end_req, Duration::from_secs(5))?;
+        self.send_and_recv(Command::WriteEnd, &end_req, Duration::from_secs(8))?;
         Ok(())
     }
 

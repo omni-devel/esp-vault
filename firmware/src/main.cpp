@@ -13,7 +13,7 @@ static VaultStorage vault;
 static proto::Frame rx_frame;
 static uint8_t tx_buf[proto::MAX_PAYLOAD];
 
-static const char* FW_VERSION = "2.1.1";
+static const char* FW_VERSION = "2.1.3";
 static const char* BOARD_NAME = "ESP32-CAM-AI-Thinker";
 
 // Native brick-proof USB Serial OTA state (strictly gated by physical 5s button hold!)
@@ -70,6 +70,8 @@ static void handle_frame(const proto::Frame& f) {
             proto::write_u64_le(tx_buf + o, st.sd_used_bytes); o += 8;
             proto::write_u32_le(tx_buf + o, st.failed_attempts); o += 4;
             proto::write_u32_le(tx_buf + o, st.file_count); o += 4;
+            tx_buf[o++] = st.lock_reason;
+            tx_buf[o++] = st.reset_reason;
             tx_used = static_cast<uint16_t>(o);
             proto::send_response(proto::STATUS_OK, f.seq, tx_buf, tx_used);
             break;
@@ -88,7 +90,7 @@ static void handle_frame(const proto::Frame& f) {
         }
 
         case proto::CMD_LOCK: {
-            proto::Status st = vault.lock();
+            proto::Status st = vault.lock(LOCK_REASON_HOST_CMD);
             proto::send_response(st, f.seq);
             break;
         }
@@ -473,7 +475,6 @@ void setup() {
         delay(250);
         vault.init_sd();
     }
-    vault.start_io_worker();
     StatusLed::blink(2, 40, 50); // Non-blocking!
 }
 
@@ -485,7 +486,7 @@ void loop() {
                 // Short click exits accidental Flash Mode and reboots cleanly
                 esp_restart();
             } else if (vault.is_unlocked()) {
-                vault.lock();
+                vault.lock(LOCK_REASON_HW_BUTTON);
             } else {
                 StatusLed::blink(1, 50, 0);
             }
@@ -520,7 +521,7 @@ void loop() {
     }
     if (proto::read_frame(rx_frame, 350)) {
         handle_frame(rx_frame);
-    } else {
-        delayMicroseconds(50);
+    } else if (Serial.available() == 0) {
+        vTaskDelay(1);
     }
 }

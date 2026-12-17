@@ -82,6 +82,25 @@ pub struct DeviceStatus {
     pub sd_used_bytes: u64,
     pub failed_attempts: u32,
     pub file_count: u32,
+    #[serde(default)]
+    pub lock_reason: u8,
+    #[serde(default)]
+    pub reset_reason: u8,
+}
+
+pub fn reset_reason_label(code: u8) -> &'static str {
+    match code {
+        1 => "POWERON",
+        3 => "SW_RESET",
+        4 => "PANIC",
+        5 => "INT_WDT",
+        6 => "TASK_WDT",
+        7 => "WDT",
+        8 => "DEEPSLEEP",
+        9 => "BROWNOUT",
+        10 => "SDIO",
+        _ => "UNKNOWN",
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -314,6 +314,7 @@ impl ActiveStreamWrite {
                         id
                     }
                     Err(e) => {
+                        log::warn!("FUSE write_begin({}) failed: {}", dev_path, e);
                         failed = Some(e);
                         0
                     }
@@ -341,6 +342,12 @@ impl ActiveStreamWrite {
                                     chunk_cache.lock().insert(ino, chunk_idx, data.clone());
                                 }
                                 Err(e) => {
+                                    log::warn!(
+                                        "FUSE write_chunk({}, chunk={}) failed: {}",
+                                        dev_path,
+                                        chunk_idx,
+                                        e
+                                    );
                                     failed = Some(e);
                                 }
                             }
@@ -379,7 +386,10 @@ impl ActiveStreamWrite {
                         };
                         match final_res {
                             Ok(()) => reply.ok(),
-                            Err(e) => reply.error(err_to_errno(e)),
+                            Err(e) => {
+                                log::warn!("FUSE write_end({}) failed: {}", dev_path, e);
+                                reply.error(err_to_errno(e));
+                            }
                         }
                         break;
                     }
@@ -541,6 +551,12 @@ impl AsyncReadWorker {
                                     chunk_data
                                 }
                                 Err(e) => {
+                                    log::warn!(
+                                        "FUSE read_chunk(file_id={}, chunk={}) failed: {}",
+                                        job.dev_id,
+                                        chunk_idx,
+                                        e
+                                    );
                                     err_no = Some(err_to_errno(e));
                                     break;
                                 }
@@ -857,6 +873,7 @@ impl EspVaultFs {
         let all_entries = match preloaded {
             Some(list) => list,
             None => {
+                let _io = self.control.begin_io();
                 let mut c = lock_meta(&self.client);
                 c.list_index()?.entries
             }
@@ -1256,7 +1273,7 @@ impl Filesystem for EspVaultFs {
 
         let mut meta_changed = false;
         let mut need_flush = false;
-        let (rel_path, new_mode, new_mtime) = {
+        let (rel_path, new_mode, new_mtime, is_unflushed_new_file) = {
             let Some(n) = self.nodes.get_mut(&ino) else {
                 reply.error(ENOENT);
                 return;
@@ -1287,7 +1304,8 @@ impl Filesystem for EspVaultFs {
                     }
                 }
             }
-            (n.rel_path.clone(), n.mode, n.mtime)
+            let unflushed_new = !n.is_dir && n.dirty && n.device_id.load(Ordering::Acquire) == 0;
+            (n.rel_path.clone(), n.mode, n.mtime, unflushed_new)
         };
 
         if need_flush {
@@ -1296,11 +1314,26 @@ impl Filesystem for EspVaultFs {
                 return;
             }
         } else if meta_changed {
-            let dev_path = self.device_path(&rel_path);
-            let mut c = lock_meta(&self.client);
-            if let Err(e) = c.setattr(&dev_path, new_mode, new_mtime) {
-                reply.error(err_to_errno(e));
-                return;
+            // If a streaming write is still in progress on this inode (e.g. `fchmod`/`futimens`
+            // during folder copy before `close()`), finalize it first so the file exists in
+            // ESP32's index and `setattr` doesn't fail with ENOENT or get clobbered by write_end.
+            let was_streaming = self.active_writes.contains_key(&ino);
+            if was_streaming {
+                if let Err(e) = self.finish_active_write_for(ino) {
+                    reply.error(e);
+                    return;
+                }
+            }
+            // If this is a newly created 0-byte/dirty file not yet flushed to ESP32, its updated
+            // mode & mtime are already stored in memory and will be written on flush/write_begin.
+            if was_streaming || !is_unflushed_new_file {
+                let _io = self.control.begin_io();
+                let dev_path = self.device_path(&rel_path);
+                let mut c = lock_meta(&self.client);
+                if let Err(e) = c.setattr(&dev_path, new_mode, new_mtime) {
+                    reply.error(err_to_errno(e));
+                    return;
+                }
             }
         }
 
@@ -1386,6 +1419,7 @@ impl Filesystem for EspVaultFs {
         let mtime = now_unix();
         let dev_path = self.device_path(&rel);
         {
+            let _io = self.control.begin_io();
             let mut c = lock_meta(&self.client);
             if let Err(e) = c.mkdir(&dev_path, perm, mtime) {
                 reply.error(err_to_errno(e));
@@ -1830,6 +1864,7 @@ impl Filesystem for EspVaultFs {
         self.active_writes.remove(&ino);
         self.chunk_cache.lock().invalidate_ino(ino);
         if dev_id != 0 {
+            let _io = self.control.begin_io();
             let dev_path = self.device_path(&rel);
             let mut c = lock_meta(&self.client);
             if let Err(e) = c.delete(&dev_path) {
@@ -1880,6 +1915,7 @@ impl Filesystem for EspVaultFs {
         self.chunk_cache.lock().invalidate_ino(ino);
         let dev_path = self.device_path(&rel);
         {
+            let _io = self.control.begin_io();
             let mut c = lock_meta(&self.client);
             if let Err(e) = c.delete(&dev_path) {
                 reply.error(err_to_errno(e));
@@ -1925,6 +1961,7 @@ impl Filesystem for EspVaultFs {
         let dev_old = self.device_path(&old_rel);
         let dev_new = self.device_path(&new_rel);
         {
+            let _io = self.control.begin_io();
             let mut c = lock_meta(&self.client);
             if let Err(e) = c.rename(&dev_old, &dev_new) {
                 reply.error(err_to_errno(e));

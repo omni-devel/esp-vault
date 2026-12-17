@@ -8,9 +8,9 @@ use libc::{EACCES, EEXIST, EINVAL, EIO, ENOENT, ENOTDIR, ENOTEMPTY};
 use parking_lot::{Condvar, Mutex};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsStr;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Sender, SyncSender};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroize;
@@ -155,7 +155,7 @@ struct Node {
     parent: u64,
     name: String,
     rel_path: String,
-    device_id: u32,
+    device_id: Arc<AtomicU32>,
     is_dir: bool,
     mode: u32,
     size: u32,
@@ -191,11 +191,10 @@ enum WriteJob {
 /// Non-blocking pipelined background stream writer:
 /// NEVER blocks the FUSE event-loop thread! Backpressure is applied strictly to the
 /// writing process by deferring `ReplyWrite` inside the worker when >= 2 chunks are
-/// already queued, so `readdir` / `getattr` / `lookup` stay instant (<0.1ms) while
-/// file managers still display smooth, accurate real-time copy progress!
+/// already queued. Acquires the shared `write_gate` across the full
+/// `write_begin -> write_chunk* -> write_end` transaction so parallel copies across
+/// multiple files or multiple mounted volumes NEVER abort each other with EINVAL!
 struct ActiveStreamWrite {
-    ino: u64,
-    file_id: u32,
     chunks_sent: u32,
     bytes_sent: usize,
     pending: Vec<u8>,
@@ -206,8 +205,12 @@ struct ActiveStreamWrite {
 impl ActiveStreamWrite {
     fn spawn(
         ino: u64,
-        file_id: u32,
+        dev_path: String,
+        mode: u32,
+        mtime: u64,
+        node_dev_id: Arc<AtomicU32>,
         client: Arc<Mutex<VaultClient>>,
+        write_gate: Arc<StdMutex<()>>,
         control: Arc<VaultFsControl>,
         chunk_cache: Arc<Mutex<ChunkCache>>,
     ) -> Self {
@@ -219,7 +222,25 @@ impl ActiveStreamWrite {
 
         std::thread::spawn(move || {
             let _io_guard = io_guard;
+            // Serialize the entire ESP32 write transaction (write_begin..write_end)
+            // against any other parallel file copy on this or another mounted volume.
+            let _gate = write_gate.lock().unwrap_or_else(|e| e.into_inner());
             let mut failed: Option<VaultError> = None;
+            let file_id = {
+                worker_control.touch_io();
+                let mut c = client.lock();
+                match c.write_begin(&dev_path, mode, mtime) {
+                    Ok(id) => {
+                        node_dev_id.store(id, Ordering::Release);
+                        id
+                    }
+                    Err(e) => {
+                        failed = Some(e);
+                        0
+                    }
+                }
+            };
+
             while let Ok(job) = rx.recv() {
                 match job {
                     WriteJob::Chunk {
@@ -285,8 +306,6 @@ impl ActiveStreamWrite {
         });
 
         Self {
-            ino,
-            file_id,
             chunks_sent: 0,
             bytes_sent: 0,
             pending: Vec::with_capacity(CHUNK_SIZE * 2),
@@ -640,6 +659,7 @@ impl Drop for ChunkCache {
 
 pub struct EspVaultFs {
     client: Arc<Mutex<VaultClient>>,
+    write_gate: Arc<StdMutex<()>>,
     volume_id: Option<String>,
     control: Arc<VaultFsControl>,
     on_locked_access: Option<UnlockCallback>,
@@ -649,7 +669,7 @@ pub struct EspVaultFs {
     nodes: HashMap<u64, Node>,
     path_to_ino: HashMap<String, u64>,
     index_loaded: bool,
-    active_write: Option<ActiveStreamWrite>,
+    active_writes: HashMap<u64, ActiveStreamWrite>,
     chunk_cache: Arc<Mutex<ChunkCache>>,
     prefetcher: PrefetchWorker,
     read_worker: AsyncReadWorker,
@@ -665,6 +685,7 @@ impl EspVaultFs {
         let uid = unsafe { libc::geteuid() };
         let gid = unsafe { libc::getegid() };
         let volume_id = volume_id.filter(|s| !s.is_empty());
+        let write_gate = client.lock().write_gate();
         let chunk_cache = Arc::new(Mutex::new(ChunkCache::new(2048))); // 16 MB zeroized chunk cache
         let prefetcher = PrefetchWorker::spawn(
             Arc::clone(&client),
@@ -680,6 +701,7 @@ impl EspVaultFs {
 
         let mut fs = Self {
             client,
+            write_gate,
             volume_id,
             control,
             on_locked_access,
@@ -689,7 +711,7 @@ impl EspVaultFs {
             nodes: HashMap::new(),
             path_to_ino: HashMap::new(),
             index_loaded: false,
-            active_write: None,
+            active_writes: HashMap::new(),
             chunk_cache,
             prefetcher,
             read_worker,
@@ -719,7 +741,7 @@ impl EspVaultFs {
 
     fn reset_to_root(&mut self) {
         // Dropping nodes, stream buffers & chunk cache zeroizes all decrypted RAM buffers.
-        self.active_write = None;
+        self.active_writes.clear();
         self.chunk_cache.lock().clear();
         self.nodes.clear();
         self.path_to_ino.clear();
@@ -734,7 +756,7 @@ impl EspVaultFs {
                 parent: FUSE_ROOT_ID,
                 name: String::new(),
                 rel_path: String::new(),
-                device_id: 0,
+                device_id: Arc::new(AtomicU32::new(0)),
                 is_dir: true,
                 mode: 0o700,
                 size: 0,
@@ -829,7 +851,7 @@ impl EspVaultFs {
                 parent: parent_ino,
                 name,
                 rel_path: rel,
-                device_id: e.id,
+                device_id: Arc::new(AtomicU32::new(e.id)),
                 is_dir: e.is_dir,
                 mode: if e.mode == 0 {
                     if e.is_dir {
@@ -868,7 +890,7 @@ impl EspVaultFs {
                 parent: parent_ino,
                 name,
                 rel_path: rel,
-                device_id: 0,
+                device_id: Arc::new(AtomicU32::new(0)),
                 is_dir: true,
                 mode: 0o700,
                 size: 0,
@@ -910,7 +932,7 @@ impl EspVaultFs {
     fn ensure_loaded(&mut self, ino: u64) -> Result<(), i32> {
         let (is_dir, already_loaded, dev_id) = {
             let n = self.nodes.get(&ino).ok_or(ENOENT)?;
-            (n.is_dir, n.data.is_some(), n.device_id)
+            (n.is_dir, n.data.is_some(), n.device_id.load(Ordering::Acquire))
         };
         if is_dir {
             return Err(EINVAL);
@@ -936,16 +958,14 @@ impl EspVaultFs {
         Ok(())
     }
 
-    /// Finalizes any open pipelined streaming write to ESP32 (flushes tail + WRITE_END).
-    fn finish_active_write(&mut self) -> Result<(), i32> {
-        let Some(w) = self.active_write.take() else {
+    /// Finalizes an open pipelined streaming write for `ino` synchronously (used before
+    /// random-access edits, truncate, read, or rename on the same inode).
+    fn finish_active_write_for(&mut self, ino: u64) -> Result<(), i32> {
+        let Some(w) = self.active_writes.remove(&ino) else {
             return Ok(());
         };
-        let ino = w.ino;
-        let file_id = w.file_id;
         let total_bytes = w.finish_sync().map_err(err_to_errno)?;
         if let Some(n) = self.nodes.get_mut(&ino) {
-            n.device_id = file_id;
             n.size = total_bytes as u32;
             n.dirty = false;
         }
@@ -955,37 +975,68 @@ impl EspVaultFs {
     /// Non-blocking finalization for FUSE `flush` / `release` / `fsync`:
     /// replies asynchronously from the writer thread without stalling the FUSE event loop.
     fn flush_node_async(&mut self, ino: u64, reply: ReplyEmpty) {
-        if self
-            .active_write
-            .as_ref()
-            .map(|w| w.ino == ino)
-            .unwrap_or(false)
-        {
-            if let Some(w) = self.active_write.take() {
-                let file_id = w.file_id;
-                let total_bytes = w.finish_async(reply);
-                if let Some(n) = self.nodes.get_mut(&ino) {
-                    n.device_id = file_id;
-                    n.size = total_bytes as u32;
-                    n.dirty = false;
-                }
+        if let Some(w) = self.active_writes.remove(&ino) {
+            let total_bytes = w.finish_async(reply);
+            if let Some(n) = self.nodes.get_mut(&ino) {
+                n.size = total_bytes as u32;
+                n.dirty = false;
+            }
+            return;
+        }
+        // Fallback (e.g., empty 0-byte `touch` file or random-offset edit): run off-loop under `write_gate`
+        let (dirty, rel_path, mode, mtime, payload, node_dev_id) = {
+            let Some(n) = self.nodes.get(&ino) else {
+                reply.ok();
+                return;
+            };
+            if !n.dirty || n.is_dir {
+                reply.ok();
                 return;
             }
+            let buf = n.data.clone().unwrap_or_default();
+            (
+                n.dirty,
+                n.rel_path.clone(),
+                n.mode,
+                n.mtime,
+                buf,
+                Arc::clone(&n.device_id),
+            )
+        };
+        if !dirty {
+            reply.ok();
+            return;
         }
-        match self.flush_node(ino) {
-            Ok(()) => reply.ok(),
-            Err(e) => reply.error(e),
+        if let Some(n) = self.nodes.get_mut(&ino) {
+            n.dirty = false;
+            n.size = payload.len() as u32;
         }
+        self.chunk_cache.lock().invalidate_ino(ino);
+
+        let dev_path = self.device_path(&rel_path);
+        let client = Arc::clone(&self.client);
+        let write_gate = Arc::clone(&self.write_gate);
+        let control = Arc::clone(&self.control);
+        std::thread::spawn(move || {
+            let _io = control.begin_io();
+            let _gate = write_gate.lock().unwrap_or_else(|e| e.into_inner());
+            let res = {
+                let mut c = client.lock();
+                c.write_file(&dev_path, mode, mtime, &payload)
+            };
+            match res {
+                Ok(dev_id) => {
+                    node_dev_id.store(dev_id, Ordering::Release);
+                    reply.ok();
+                }
+                Err(e) => reply.error(err_to_errno(e)),
+            }
+        });
     }
 
     fn flush_node(&mut self, ino: u64) -> Result<(), i32> {
-        if self
-            .active_write
-            .as_ref()
-            .map(|w| w.ino == ino)
-            .unwrap_or(false)
-        {
-            return self.finish_active_write();
+        if self.active_writes.contains_key(&ino) {
+            return self.finish_active_write_for(ino);
         }
         let (dirty, rel_path, mode, mtime, payload) = {
             let n = self.nodes.get(&ino).ok_or(ENOENT)?;
@@ -998,9 +1049,8 @@ impl EspVaultFs {
         if !dirty {
             return Ok(());
         }
-        // Finalize any other file's streaming write before starting a new write_file
-        self.finish_active_write()?;
         let _io = self.control.begin_io();
+        let _gate = self.write_gate.lock().unwrap_or_else(|e| e.into_inner());
         let dev_path = self.device_path(&rel_path);
         let dev_id = {
             let mut c = self.client.lock();
@@ -1008,7 +1058,7 @@ impl EspVaultFs {
                 .map_err(err_to_errno)?
         };
         if let Some(n) = self.nodes.get_mut(&ino) {
-            n.device_id = dev_id;
+            n.device_id.store(dev_id, Ordering::Release);
             n.size = payload.len() as u32;
             n.dirty = false;
         }
@@ -1114,13 +1164,8 @@ impl Filesystem for EspVaultFs {
         }
 
         if let Some(new_sz) = size {
-            if self
-                .active_write
-                .as_ref()
-                .map(|w| w.ino == ino)
-                .unwrap_or(false)
-            {
-                let _ = self.finish_active_write();
+            if self.active_writes.contains_key(&ino) {
+                let _ = self.finish_active_write_for(ino);
             }
             self.chunk_cache.lock().invalidate_ino(ino);
             if new_sz > 0 {
@@ -1277,7 +1322,7 @@ impl Filesystem for EspVaultFs {
             parent,
             name: name_str.to_string(),
             rel_path: rel.clone(),
-            device_id: 0,
+            device_id: Arc::new(AtomicU32::new(0)),
             is_dir: true,
             mode: perm,
             size: 0,
@@ -1321,18 +1366,10 @@ impl Filesystem for EspVaultFs {
 
         let perm = if mode == 0 { 0o600 } else { mode & 0o7777 };
         let mtime = now_unix();
-        let dev_path = self.device_path(&rel);
-        let dev_id = {
-            let mut c = self.client.lock();
-            match c.write_file(&dev_path, perm, mtime, &[]) {
-                Ok(id) => id,
-                Err(e) => {
-                    reply.error(err_to_errno(e));
-                    return;
-                }
-            }
-        };
 
+        // Defer ESP32 write to the first `write()` (streaming) or `flush()`/`release()`
+        // (for 0-byte `touch` files) so `create()` is instant (<0.01ms) and NEVER aborts
+        // or blocks an ongoing parallel file copy!
         let ino = self.next_ino;
         self.next_ino += 1;
         let node = Node {
@@ -1340,13 +1377,13 @@ impl Filesystem for EspVaultFs {
             parent,
             name: name_str.to_string(),
             rel_path: rel.clone(),
-            device_id: dev_id,
+            device_id: Arc::new(AtomicU32::new(0)),
             is_dir: false,
             mode: perm,
             size: 0,
             mtime,
             data: Some(Vec::new()),
-            dirty: false,
+            dirty: true,
         };
         let attr = self.node_attr(&node);
         self.path_to_ino.insert(rel, ino);
@@ -1389,13 +1426,8 @@ impl Filesystem for EspVaultFs {
             reply.error(e);
             return;
         }
-        if self
-            .active_write
-            .as_ref()
-            .map(|w| w.ino == ino)
-            .unwrap_or(false)
-        {
-            if let Err(e) = self.finish_active_write() {
+        if self.active_writes.contains_key(&ino) {
+            if let Err(e) = self.finish_active_write_for(ino) {
                 reply.error(e);
                 return;
             }
@@ -1410,7 +1442,11 @@ impl Filesystem for EspVaultFs {
                 reply.error(EINVAL);
                 return;
             }
-            (n.data.is_some(), n.device_id, n.size as usize)
+            (
+                n.data.is_some(),
+                n.device_id.load(Ordering::Acquire),
+                n.size as usize,
+            )
         };
 
         let start = offset.max(0) as usize;
@@ -1516,11 +1552,12 @@ impl Filesystem for EspVaultFs {
         let start = offset.max(0) as usize;
 
         // Check if we can stream sequentially directly to ESP32 in 8 KB chunks so
-        // file managers (Nautilus/Dolphin/cp) display smooth real-time copy progress!
+        // file managers (Nautilus/Dolphin/cp) display smooth real-time copy progress,
+        // even when multiple files are copied in parallel across volumes!
         let is_continuing_stream = self
-            .active_write
-            .as_ref()
-            .map(|w| w.ino == ino && start == w.bytes_sent + w.pending.len())
+            .active_writes
+            .get(&ino)
+            .map(|w| start == w.bytes_sent + w.pending.len())
             .unwrap_or(false);
 
         let can_start_stream = !is_continuing_stream
@@ -1533,46 +1570,41 @@ impl Filesystem for EspVaultFs {
 
         if is_continuing_stream || can_start_stream {
             if can_start_stream {
-                if let Err(e) = self.finish_active_write() {
-                    reply.error(e);
-                    return;
-                }
-                let (rel_path, mode, mtime) = {
+                let (rel_path, mode, mtime, node_dev_id) = {
                     let Some(n) = self.nodes.get(&ino) else {
                         reply.error(ENOENT);
                         return;
                     };
-                    (n.rel_path.clone(), n.mode, now_unix())
+                    (
+                        n.rel_path.clone(),
+                        n.mode,
+                        now_unix(),
+                        Arc::clone(&n.device_id),
+                    )
                 };
                 let dev_path = self.device_path(&rel_path);
-                let fid = {
-                    let mut c = self.client.lock();
-                    match c.write_begin(&dev_path, mode, mtime) {
-                        Ok(id) => id,
-                        Err(e) => {
-                            reply.error(err_to_errno(e));
-                            return;
-                        }
-                    }
-                };
                 if let Some(n) = self.nodes.get_mut(&ino) {
-                    n.device_id = fid;
                     n.data = None; // Stream directly to ESP32 without duplicating large files in RAM
                     n.mtime = mtime;
                     n.dirty = true;
                 }
                 self.chunk_cache.lock().invalidate_ino(ino);
-                self.active_write = Some(ActiveStreamWrite::spawn(
+                let writer = ActiveStreamWrite::spawn(
                     ino,
-                    fid,
+                    dev_path,
+                    mode,
+                    mtime,
+                    node_dev_id,
                     Arc::clone(&self.client),
+                    Arc::clone(&self.write_gate),
                     Arc::clone(&self.control),
                     Arc::clone(&self.chunk_cache),
-                ));
+                );
+                self.active_writes.insert(ino, writer);
             }
 
             let mut deferred_reply = Some(reply);
-            if let Some(ref mut w) = self.active_write {
+            if let Some(w) = self.active_writes.get_mut(&ino) {
                 self.control.touch_io();
                 w.pending.extend_from_slice(data);
                 if w.pending.len() >= CHUNK_SIZE {
@@ -1592,7 +1624,7 @@ impl Filesystem for EspVaultFs {
                             None
                         };
                         if let Err(e) = w.enqueue_chunk(chunk, chunk_reply) {
-                            self.active_write = None;
+                            self.active_writes.remove(&ino);
                             if let Some(r) = deferred_reply.take() {
                                 r.error(err_to_errno(e));
                             }
@@ -1619,14 +1651,9 @@ impl Filesystem for EspVaultFs {
         }
 
         // Fallback for non-sequential / random-offset writes: finalize any active stream
-        // first, then apply in-memory random-access edit and flush on close.
-        if self
-            .active_write
-            .as_ref()
-            .map(|w| w.ino == ino)
-            .unwrap_or(false)
-        {
-            if let Err(e) = self.finish_active_write() {
+        // for this inode first, then apply in-memory random-access edit and flush on close.
+        if self.active_writes.contains_key(&ino) {
+            if let Err(e) = self.finish_active_write_for(ino) {
                 reply.error(e);
                 return;
             }
@@ -1711,8 +1738,8 @@ impl Filesystem for EspVaultFs {
             reply.error(ENOENT);
             return;
         };
-        let rel = match self.nodes.get(&ino) {
-            Some(n) if !n.is_dir => n.rel_path.clone(),
+        let (rel, dev_id) = match self.nodes.get(&ino) {
+            Some(n) if !n.is_dir => (n.rel_path.clone(), n.device_id.load(Ordering::Acquire)),
             Some(_) => {
                 reply.error(EACCES);
                 return;
@@ -1722,21 +1749,16 @@ impl Filesystem for EspVaultFs {
                 return;
             }
         };
-        if self
-            .active_write
-            .as_ref()
-            .map(|w| w.ino == ino)
-            .unwrap_or(false)
-        {
-            self.active_write = None;
-        }
+        self.active_writes.remove(&ino);
         self.chunk_cache.lock().invalidate_ino(ino);
-        let dev_path = self.device_path(&rel);
-        {
+        if dev_id != 0 {
+            let dev_path = self.device_path(&rel);
             let mut c = self.client.lock();
             if let Err(e) = c.delete(&dev_path) {
-                reply.error(err_to_errno(e));
-                return;
+                if !matches!(e, VaultError::NotFound) {
+                    reply.error(err_to_errno(e));
+                    return;
+                }
             }
         }
         self.path_to_ino.remove(&rel);
@@ -1776,14 +1798,7 @@ impl Filesystem for EspVaultFs {
             reply.error(ENOTEMPTY);
             return;
         }
-        if self
-            .active_write
-            .as_ref()
-            .map(|w| w.ino == ino)
-            .unwrap_or(false)
-        {
-            self.active_write = None;
-        }
+        self.active_writes.remove(&ino);
         self.chunk_cache.lock().invalidate_ino(ino);
         let dev_path = self.device_path(&rel);
         {

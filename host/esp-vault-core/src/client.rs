@@ -6,6 +6,7 @@ use crate::protocol::{
 };
 use serialport::SerialPort;
 use std::io::{Read, Write};
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use zeroize::Zeroize;
 
@@ -26,6 +27,9 @@ pub struct VaultClient {
     port_name: String,
     port: Box<dyn SerialPort>,
     seq: u8,
+    /// Serializes multi-step write transactions (`write_begin` -> `write_chunk*` -> `write_end`)
+    /// across concurrent FUSE mounts and parallel file copies so two writers never abort each other.
+    write_gate: Arc<StdMutex<()>>,
 }
 
 impl VaultClient {
@@ -54,6 +58,7 @@ impl VaultClient {
             port_name: port_name.to_string(),
             port,
             seq: 1,
+            write_gate: Arc::new(StdMutex::new(())),
         };
 
         // Fast path: if opening the port did NOT reset ESP32, it answers immediately (<15ms)
@@ -83,6 +88,10 @@ impl VaultClient {
 
     pub fn port_name(&self) -> &str {
         &self.port_name
+    }
+
+    pub fn write_gate(&self) -> Arc<StdMutex<()>> {
+        Arc::clone(&self.write_gate)
     }
 
     fn next_seq(&mut self) -> u8 {

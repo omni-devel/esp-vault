@@ -194,6 +194,18 @@ impl DaemonState {
         self.mounted.values().any(|m| m.control().is_unlocked())
     }
 
+    fn any_io_active(&self) -> bool {
+        self.mounted.values().any(|m| m.control().is_io_active())
+    }
+
+    fn latest_io_unix(&self) -> u64 {
+        self.mounted
+            .values()
+            .map(|m| m.control().last_io_unix())
+            .max()
+            .unwrap_or(0)
+    }
+
     fn mark_all_locked(&self) {
         for m in self.mounted.values() {
             m.mark_locked();
@@ -1281,17 +1293,34 @@ pub fn run_daemon() -> Result<(), String> {
     std::thread::spawn(move || {
         let mut port_cache = PortCache::new(poll_state.lock().cached_port.clone());
         let mut last_heartbeat = Instant::now();
+        let mut last_seen_io_unix: u64 = 0;
 
         loop {
             // Step 1: Fast state check under brief lock (<0.05ms)
-            let (connected_port, connected_client, expired_client, missing_status_client, port_mode, cached) = {
+            let (connected_port, connected_client, expired_client, missing_status_client, port_mode, cached, io_active) = {
                 let mut st = poll_state.lock();
+                let active_io = st.any_io_active();
+                let latest_io = st.latest_io_unix();
+                if active_io || latest_io > last_seen_io_unix {
+                    last_seen_io_unix = latest_io;
+                    // Sliding session timeout: keep extending while data is being read/written
+                    if st.session_expires_at.is_some() {
+                        st.start_session_timer();
+                    }
+                }
+
                 let expired = if let Some(exp) = st.session_expires_at {
                     if Instant::now() >= exp {
-                        st.log("Session timeout reached — locking vault (FUSE gatekeepers remain armed).");
-                        st.mark_all_locked();
-                        st.session_expires_at = None;
-                        st.client.clone()
+                        if active_io {
+                            // Never auto-lock mid-transfer!
+                            st.start_session_timer();
+                            None
+                        } else {
+                            st.log("Session timeout reached — locking vault (FUSE gatekeepers remain armed).");
+                            st.mark_all_locked();
+                            st.session_expires_at = None;
+                            st.client.clone()
+                        }
                     } else {
                         None
                     }
@@ -1312,6 +1341,7 @@ pub fn run_daemon() -> Result<(), String> {
                     missing_st,
                     st.config.port_mode.clone(),
                     st.cached_port.clone(),
+                    active_io,
                 )
             };
 
@@ -1379,7 +1409,7 @@ pub fn run_daemon() -> Result<(), String> {
                 } else {
                     Duration::from_secs(4)
                 };
-                if last_heartbeat.elapsed() >= poll_interval {
+                if !io_active && last_heartbeat.elapsed() >= poll_interval {
                     last_heartbeat = Instant::now();
                     if let Some(ref c) = connected_client {
                         if let Some(mut guard) = c.try_lock() {

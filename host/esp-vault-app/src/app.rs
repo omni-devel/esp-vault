@@ -1300,8 +1300,18 @@ impl EspVaultApp {
         }
 
         if !self.daemon_connected {
+            let io_active = self
+                .direct_mounted
+                .values()
+                .any(|m| m.control().is_io_active());
+            if io_active && self.config.session_timeout_minutes > 0 {
+                self.direct_session_expires = Some(
+                    Instant::now()
+                        + Duration::from_secs(self.config.session_timeout_minutes * 60),
+                );
+            }
             if let Some(exp) = self.direct_session_expires {
-                if Instant::now() >= exp {
+                if Instant::now() >= exp && !io_active {
                     self.direct_session_expires = None;
                     self.session_remaining_secs = None;
                     self.start_lock(ctx);

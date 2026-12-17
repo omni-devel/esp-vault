@@ -13,7 +13,7 @@ static VaultStorage vault;
 static proto::Frame rx_frame;
 static uint8_t tx_buf[proto::MAX_PAYLOAD];
 
-static const char* FW_VERSION = "2.0.0";
+static const char* FW_VERSION = "2.1.0";
 static const char* BOARD_NAME = "ESP32-CAM-AI-Thinker";
 
 // Native brick-proof USB Serial OTA state (strictly gated by physical 5s button hold!)
@@ -432,6 +432,7 @@ static void handle_frame(const proto::Frame& f) {
             }
             ota_in_progress = false;
             proto::send_response(proto::STATUS_OK, f.seq);
+            Serial.flush();
             delay(150);
             esp_restart();
             break;
@@ -461,8 +462,8 @@ void setup() {
 
     StatusLed::init();
     LockButton::init();
-    Serial.setRxBufferSize(10240);
-    Serial.setTxBufferSize(10240);
+    Serial.setRxBufferSize(16384);
+    Serial.setTxBufferSize(16384);
     // 921600 baud provides rock-solid framing across CH340/CP2102 USB-UART bridges
     Serial.begin(921600);
 
@@ -472,6 +473,7 @@ void setup() {
         delay(250);
         vault.init_sd();
     }
+    vault.start_io_worker();
     StatusLed::blink(2, 40, 50); // Non-blocking!
 }
 

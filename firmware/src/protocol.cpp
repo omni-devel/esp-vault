@@ -147,7 +147,8 @@ void send_response(uint8_t status, uint8_t seq, const uint8_t* payload, uint16_t
         Serial.write(payload, len);
     }
     Serial.write(crc_buf, 4);
-    Serial.flush();
+    // Do NOT call Serial.flush() here: ESP32's UART TX ISR drains the 16 KB TX ringbuffer
+    // asynchronously in hardware while Core 0/1 immediately prepare the next chunk!
 }
 
 } // namespace proto

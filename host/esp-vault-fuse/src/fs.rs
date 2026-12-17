@@ -8,8 +8,10 @@ use libc::{EACCES, EEXIST, EINVAL, EIO, ENOENT, ENOTDIR, ENOTEMPTY};
 use parking_lot::{Condvar, Mutex};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsStr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroize;
 
@@ -17,12 +19,27 @@ const TTL: Duration = Duration::from_secs(10);
 
 pub type UnlockCallback = Arc<dyn Fn() + Send + Sync>;
 
+/// RAII guard that marks an active FUSE read/write transfer so the daemon
+/// never auto-locks the vault mid-transfer and automatically extends the session.
+pub struct IoActivityGuard {
+    control: Arc<VaultFsControl>,
+}
+
+impl Drop for IoActivityGuard {
+    fn drop(&mut self) {
+        self.control.touch_io();
+        self.control.active_io.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Shared lock & telemetry handle allowing lock-free `statfs`, blocking-until-unlock
-/// on locked mountpoint access, and instant lock/unlock transitions.
+/// on locked mountpoint access, I/O activity tracking, and instant lock/unlock transitions.
 pub struct VaultFsControl {
     unlocked: AtomicBool,
     needs_wipe: AtomicBool,
     needs_reload: AtomicBool,
+    active_io: AtomicUsize,
+    last_io_unix: AtomicU64,
     sd_total_bytes: AtomicU64,
     sd_used_bytes: AtomicU64,
     preloaded_entries: Mutex<Option<Vec<VaultEntry>>>,
@@ -36,12 +53,34 @@ impl VaultFsControl {
             unlocked: AtomicBool::new(initially_unlocked),
             needs_wipe: AtomicBool::new(false),
             needs_reload: AtomicBool::new(false),
+            active_io: AtomicUsize::new(0),
+            last_io_unix: AtomicU64::new(0),
             sd_total_bytes: AtomicU64::new(512 * 1024 * 1024),
             sd_used_bytes: AtomicU64::new(0),
             preloaded_entries: Mutex::new(None),
             wait_gen: Mutex::new(0),
             wait_cv: Condvar::new(),
         }
+    }
+
+    pub fn begin_io(self: &Arc<Self>) -> IoActivityGuard {
+        self.active_io.fetch_add(1, Ordering::AcqRel);
+        self.touch_io();
+        IoActivityGuard {
+            control: Arc::clone(self),
+        }
+    }
+
+    pub fn touch_io(&self) {
+        self.last_io_unix.store(now_unix(), Ordering::Relaxed);
+    }
+
+    pub fn is_io_active(&self) -> bool {
+        self.active_io.load(Ordering::Acquire) > 0
+    }
+
+    pub fn last_io_unix(&self) -> u64 {
+        self.last_io_unix.load(Ordering::Relaxed)
     }
 
     pub fn update_sd_usage(&self, total_bytes: u64, used_bytes: u64) {
@@ -133,17 +172,214 @@ impl Drop for Node {
     }
 }
 
+enum WriteJob {
+    Chunk { chunk_idx: u32, data: Vec<u8> },
+    Finish { total_bytes: u32 },
+}
+
+/// Pipelined background stream writer: decouples Linux FUSE `write()` calls from
+/// UART/SD latency with a bounded 6-chunk (48 KB) queue so file managers remain
+/// responsive and show smooth real-time copy progress.
 struct ActiveStreamWrite {
     ino: u64,
     file_id: u32,
     chunks_sent: u32,
     bytes_sent: usize,
     pending: Vec<u8>,
+    tx: Option<SyncSender<WriteJob>>,
+    done_rx: Receiver<Result<(), VaultError>>,
+    worker: Option<JoinHandle<()>>,
+    _io_guard: IoActivityGuard,
+}
+
+impl ActiveStreamWrite {
+    fn spawn(
+        ino: u64,
+        file_id: u32,
+        client: Arc<Mutex<VaultClient>>,
+        control: Arc<VaultFsControl>,
+        chunk_cache: Arc<Mutex<ChunkCache>>,
+    ) -> Self {
+        let (tx, rx) = mpsc::sync_channel::<WriteJob>(6);
+        let (done_tx, done_rx) = mpsc::sync_channel::<Result<(), VaultError>>(1);
+        let io_guard = control.begin_io();
+        let worker_control = Arc::clone(&control);
+
+        let worker = std::thread::spawn(move || {
+            let mut failed: Option<VaultError> = None;
+            let mut finished = false;
+            while let Ok(job) = rx.recv() {
+                match job {
+                    WriteJob::Chunk { chunk_idx, mut data } => {
+                        if failed.is_none() {
+                            worker_control.touch_io();
+                            let res = {
+                                let mut c = client.lock();
+                                c.write_chunk(file_id, chunk_idx, &data)
+                            };
+                            match res {
+                                Ok(()) => {
+                                    chunk_cache.lock().insert(ino, chunk_idx, data.clone());
+                                }
+                                Err(e) => {
+                                    failed = Some(e);
+                                }
+                            }
+                        }
+                        data.zeroize();
+                    }
+                    WriteJob::Finish { total_bytes } => {
+                        finished = true;
+                        let final_res = if let Some(err) = failed.take() {
+                            Err(err)
+                        } else {
+                            worker_control.touch_io();
+                            let mut c = client.lock();
+                            c.write_end(file_id, total_bytes)
+                        };
+                        let _ = done_tx.send(final_res);
+                        break;
+                    }
+                }
+            }
+            if !finished {
+                let _ = done_tx.send(failed.map(Err).unwrap_or(Ok(())));
+            }
+        });
+
+        Self {
+            ino,
+            file_id,
+            chunks_sent: 0,
+            bytes_sent: 0,
+            pending: Vec::with_capacity(CHUNK_SIZE * 2),
+            tx: Some(tx),
+            done_rx,
+            worker: Some(worker),
+            _io_guard: io_guard,
+        }
+    }
+
+    fn enqueue_chunk(&mut self, chunk: Vec<u8>) -> Result<(), VaultError> {
+        let idx = self.chunks_sent;
+        let len = chunk.len();
+        if let Some(ref tx) = self.tx {
+            tx.send(WriteJob::Chunk {
+                chunk_idx: idx,
+                data: chunk,
+            })
+            .map_err(|_| VaultError::DeviceIo)?;
+        }
+        self.chunks_sent += 1;
+        self.bytes_sent += len;
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<usize, VaultError> {
+        if !self.pending.is_empty() {
+            let tail = std::mem::take(&mut self.pending);
+            self.enqueue_chunk(tail)?;
+        }
+        let total = self.bytes_sent;
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(WriteJob::Finish {
+                total_bytes: total as u32,
+            });
+        }
+        let res = self.done_rx.recv().unwrap_or(Ok(()));
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
+        }
+        res.map(|()| total)
+    }
 }
 
 impl Drop for ActiveStreamWrite {
     fn drop(&mut self) {
         self.pending.zeroize();
+        // Close channel so background writer exits cleanly if dropped on abort/unlink
+        self.tx.take();
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+struct PrefetchReq {
+    ino: u64,
+    file_id: u32,
+    start_chunk: u32,
+    count: u32,
+    total_chunks: u32,
+}
+
+/// Asynchronous read-ahead worker thread that pre-fetches upcoming 8 KB chunks
+/// into the shared zeroized `ChunkCache` while the caller processes the current chunk.
+struct PrefetchWorker {
+    tx: Option<SyncSender<PrefetchReq>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl PrefetchWorker {
+    fn spawn(
+        client: Arc<Mutex<VaultClient>>,
+        control: Arc<VaultFsControl>,
+        chunk_cache: Arc<Mutex<ChunkCache>>,
+    ) -> Self {
+        let (tx, rx) = mpsc::sync_channel::<PrefetchReq>(4);
+        let handle = std::thread::spawn(move || {
+            while let Ok(req) = rx.recv() {
+                if !control.is_unlocked() {
+                    continue;
+                }
+                let _io = control.begin_io();
+                for offset in 0..req.count {
+                    let cidx = req.start_chunk + offset;
+                    if cidx >= req.total_chunks || !control.is_unlocked() {
+                        break;
+                    }
+                    if chunk_cache.lock().get(req.ino, cidx).is_some() {
+                        continue;
+                    }
+                    // Yield to foreground FUSE calls if UART client is busy
+                    let Some(mut guard) = client.try_lock() else {
+                        break;
+                    };
+                    control.touch_io();
+                    match guard.read_chunk(req.file_id, cidx) {
+                        Ok((data, _total, is_last)) => {
+                            drop(guard);
+                            if control.is_unlocked() {
+                                chunk_cache.lock().insert(req.ino, cidx, data);
+                            }
+                            if is_last {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+        });
+        Self {
+            tx: Some(tx),
+            handle: Some(handle),
+        }
+    }
+
+    fn request(&self, req: PrefetchReq) {
+        if let Some(ref tx) = self.tx {
+            let _ = tx.try_send(req);
+        }
+    }
+}
+
+impl Drop for PrefetchWorker {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
     }
 }
 
@@ -225,7 +461,8 @@ pub struct EspVaultFs {
     path_to_ino: HashMap<String, u64>,
     index_loaded: bool,
     active_write: Option<ActiveStreamWrite>,
-    chunk_cache: ChunkCache,
+    chunk_cache: Arc<Mutex<ChunkCache>>,
+    prefetcher: PrefetchWorker,
 }
 
 impl EspVaultFs {
@@ -238,6 +475,12 @@ impl EspVaultFs {
         let uid = unsafe { libc::geteuid() };
         let gid = unsafe { libc::getegid() };
         let volume_id = volume_id.filter(|s| !s.is_empty());
+        let chunk_cache = Arc::new(Mutex::new(ChunkCache::new(2048))); // 16 MB zeroized chunk cache
+        let prefetcher = PrefetchWorker::spawn(
+            Arc::clone(&client),
+            Arc::clone(&control),
+            Arc::clone(&chunk_cache),
+        );
 
         let mut fs = Self {
             client,
@@ -251,7 +494,8 @@ impl EspVaultFs {
             path_to_ino: HashMap::new(),
             index_loaded: false,
             active_write: None,
-            chunk_cache: ChunkCache::new(2048), // 16 MB zeroized chunk cache
+            chunk_cache,
+            prefetcher,
         };
 
         fs.reset_to_root();
@@ -279,7 +523,7 @@ impl EspVaultFs {
     fn reset_to_root(&mut self) {
         // Dropping nodes, stream buffers & chunk cache zeroizes all decrypted RAM buffers.
         self.active_write = None;
-        self.chunk_cache.clear();
+        self.chunk_cache.lock().clear();
         self.nodes.clear();
         self.path_to_ino.clear();
         self.next_ino = 2;
@@ -483,6 +727,7 @@ impl EspVaultFs {
             }
             return Ok(());
         }
+        let _io = self.control.begin_io();
         let bytes = {
             let mut c = self.client.lock();
             c.read_file(dev_id).map_err(err_to_errno)?
@@ -494,29 +739,17 @@ impl EspVaultFs {
         Ok(())
     }
 
-    /// Finalizes any open streaming write to ESP32 (sends final <8KB tail + WRITE_END).
+    /// Finalizes any open pipelined streaming write to ESP32 (flushes tail + WRITE_END).
     fn finish_active_write(&mut self) -> Result<(), i32> {
-        let Some(mut w) = self.active_write.take() else {
+        let Some(w) = self.active_write.take() else {
             return Ok(());
         };
-        {
-            let mut c = self.client.lock();
-            if !w.pending.is_empty() {
-                c.write_chunk(w.file_id, w.chunks_sent, &w.pending)
-                    .map_err(err_to_errno)?;
-                self.chunk_cache
-                    .insert(w.ino, w.chunks_sent, w.pending.clone());
-                w.bytes_sent += w.pending.len();
-                w.chunks_sent += 1;
-                w.pending.zeroize();
-                w.pending.clear();
-            }
-            c.write_end(w.file_id, w.bytes_sent as u32)
-                .map_err(err_to_errno)?;
-        }
-        if let Some(n) = self.nodes.get_mut(&w.ino) {
-            n.device_id = w.file_id;
-            n.size = w.bytes_sent as u32;
+        let ino = w.ino;
+        let file_id = w.file_id;
+        let total_bytes = w.finish().map_err(err_to_errno)?;
+        if let Some(n) = self.nodes.get_mut(&ino) {
+            n.device_id = file_id;
+            n.size = total_bytes as u32;
             n.dirty = false;
         }
         Ok(())
@@ -544,6 +777,7 @@ impl EspVaultFs {
         }
         // Finalize any other file's streaming write before starting a new write_file
         self.finish_active_write()?;
+        let _io = self.control.begin_io();
         let dev_path = self.device_path(&rel_path);
         let dev_id = {
             let mut c = self.client.lock();
@@ -555,7 +789,7 @@ impl EspVaultFs {
             n.size = payload.len() as u32;
             n.dirty = false;
         }
-        self.chunk_cache.invalidate_ino(ino);
+        self.chunk_cache.lock().invalidate_ino(ino);
         Ok(())
     }
 
@@ -665,7 +899,7 @@ impl Filesystem for EspVaultFs {
             {
                 let _ = self.finish_active_write();
             }
-            self.chunk_cache.invalidate_ino(ino);
+            self.chunk_cache.lock().invalidate_ino(ino);
             if new_sz > 0 {
                 if let Err(e) = self.ensure_loaded(ino) {
                     reply.error(e);
@@ -980,49 +1214,70 @@ impl Filesystem for EspVaultFs {
         }
 
         // Stream only the exact 8 KB chunk(s) covering [start..end], caching them in the
-        // 16 MB zeroized ChunkCache so media players (Decibels/GStreamer) seeking across
-        // headers/ID3 tags/frames never re-read the same UART chunks!
+        // 16 MB zeroized ChunkCache and asynchronously prefetching upcoming chunks!
+        let _io = self.control.begin_io();
+        let total_chunks = ((file_size + CHUNK_SIZE - 1) / CHUNK_SIZE) as u32;
         let mut out = Vec::with_capacity(end - start);
         let mut pos = start;
+        let mut last_chunk_read = 0u32;
         while pos < end {
             let chunk_idx = (pos / CHUNK_SIZE) as u32;
             let in_chunk_off = pos % CHUNK_SIZE;
+            last_chunk_read = chunk_idx;
 
-            if self.chunk_cache.get(ino, chunk_idx).is_none() {
-                let (chunk_data, total_sz, is_last) = {
-                    let mut c = self.client.lock();
-                    match c.read_chunk(dev_id, chunk_idx) {
-                        Ok(res) => res,
-                        Err(e) => {
-                            out.zeroize();
-                            reply.error(err_to_errno(e));
-                            return;
+            let cached_hit = {
+                let cache = self.chunk_cache.lock();
+                cache.get(ino, chunk_idx).map(|s| s.to_vec())
+            };
+
+            let chunk_buf = match cached_hit {
+                Some(b) => b,
+                None => {
+                    self.control.touch_io();
+                    let (chunk_data, total_sz, is_last) = {
+                        let mut c = self.client.lock();
+                        match c.read_chunk(dev_id, chunk_idx) {
+                            Ok(res) => res,
+                            Err(e) => {
+                                out.zeroize();
+                                reply.error(err_to_errno(e));
+                                return;
+                            }
+                        }
+                    };
+                    // Small files (<= 8 KB, e.g. SSH keys) stay cached in Node.data
+                    if chunk_idx == 0 && is_last && total_sz <= CHUNK_SIZE {
+                        if let Some(n) = self.nodes.get_mut(&ino) {
+                            n.size = chunk_data.len() as u32;
+                            n.data = Some(chunk_data.clone());
                         }
                     }
-                };
-                // Small files (<= 8 KB, e.g. SSH keys) stay cached in Node.data
-                if chunk_idx == 0 && is_last && total_sz <= CHUNK_SIZE {
-                    if let Some(n) = self.nodes.get_mut(&ino) {
-                        n.size = chunk_data.len() as u32;
-                        n.data = Some(chunk_data.clone());
-                    }
+                    self.chunk_cache.lock().insert(ino, chunk_idx, chunk_data.clone());
+                    chunk_data
                 }
-                self.chunk_cache.insert(ino, chunk_idx, chunk_data);
-            }
-
-            let Some(chunk_slice) = self.chunk_cache.get(ino, chunk_idx) else {
-                break;
             };
-            if in_chunk_off >= chunk_slice.len() {
+
+            if in_chunk_off >= chunk_buf.len() {
                 break;
             }
-            let avail = chunk_slice.len() - in_chunk_off;
+            let avail = chunk_buf.len() - in_chunk_off;
             let take = (end - pos).min(avail);
-            out.extend_from_slice(&chunk_slice[in_chunk_off..in_chunk_off + take]);
+            out.extend_from_slice(&chunk_buf[in_chunk_off..in_chunk_off + take]);
             pos += take;
             if take == 0 {
                 break;
             }
+        }
+
+        // Kick background read-ahead for the next 2 chunks while the app processes `out`
+        if last_chunk_read + 1 < total_chunks {
+            self.prefetcher.request(PrefetchReq {
+                ino,
+                file_id: dev_id,
+                start_chunk: last_chunk_read + 1,
+                count: 2,
+                total_chunks,
+            });
         }
 
         reply.data(&out);
@@ -1094,32 +1349,29 @@ impl Filesystem for EspVaultFs {
                     n.mtime = mtime;
                     n.dirty = true;
                 }
-                self.chunk_cache.invalidate_ino(ino);
-                self.active_write = Some(ActiveStreamWrite {
+                self.chunk_cache.lock().invalidate_ino(ino);
+                self.active_write = Some(ActiveStreamWrite::spawn(
                     ino,
-                    file_id: fid,
-                    chunks_sent: 0,
-                    bytes_sent: 0,
-                    pending: Vec::with_capacity(CHUNK_SIZE * 2),
-                });
+                    fid,
+                    Arc::clone(&self.client),
+                    Arc::clone(&self.control),
+                    Arc::clone(&self.chunk_cache),
+                ));
             }
 
             if let Some(ref mut w) = self.active_write {
+                self.control.touch_io();
                 w.pending.extend_from_slice(data);
                 if w.pending.len() >= CHUNK_SIZE {
-                    let mut c = self.client.lock();
                     let mut offset_in_pending = 0usize;
                     while w.pending.len() - offset_in_pending >= CHUNK_SIZE {
-                        let chunk = &w.pending[offset_in_pending..offset_in_pending + CHUNK_SIZE];
-                        if let Err(e) = c.write_chunk(w.file_id, w.chunks_sent, chunk) {
-                            drop(c);
+                        let chunk =
+                            w.pending[offset_in_pending..offset_in_pending + CHUNK_SIZE].to_vec();
+                        if let Err(e) = w.enqueue_chunk(chunk) {
                             self.active_write = None;
                             reply.error(err_to_errno(e));
                             return;
                         }
-                        self.chunk_cache.insert(ino, w.chunks_sent, chunk.to_vec());
-                        w.chunks_sent += 1;
-                        w.bytes_sent += CHUNK_SIZE;
                         offset_in_pending += CHUNK_SIZE;
                     }
                     if offset_in_pending > 0 {
@@ -1259,7 +1511,7 @@ impl Filesystem for EspVaultFs {
         {
             self.active_write = None;
         }
-        self.chunk_cache.invalidate_ino(ino);
+        self.chunk_cache.lock().invalidate_ino(ino);
         let dev_path = self.device_path(&rel);
         {
             let mut c = self.client.lock();
@@ -1313,7 +1565,7 @@ impl Filesystem for EspVaultFs {
         {
             self.active_write = None;
         }
-        self.chunk_cache.invalidate_ino(ino);
+        self.chunk_cache.lock().invalidate_ino(ino);
         let dev_path = self.device_path(&rel);
         {
             let mut c = self.client.lock();

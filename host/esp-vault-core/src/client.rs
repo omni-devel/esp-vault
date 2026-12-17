@@ -42,7 +42,7 @@ impl VaultClient {
 
     fn connect_internal(port_name: &str, rounds: usize) -> Result<(Self, DeviceInfo)> {
         let mut port = serialport::new(port_name, DEFAULT_BAUD)
-            .timeout(Duration::from_millis(120))
+            .timeout(Duration::from_millis(20))
             .open()?;
 
         // Release DTR/RTS so ESP32 is not held in reset/bootloader mode

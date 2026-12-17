@@ -17,6 +17,85 @@ use zeroize::Zeroize;
 
 const TTL: Duration = Duration::from_secs(10);
 
+
+/// Number of metadata operations (mkdir/unlink/rename/setattr/index reload) currently waiting
+/// for the single shared UART link. Bulk transfers yield to them so the (single-threaded)
+/// FUSE event loop is never stuck behind a long file copy and the desktop never freezes.
+static META_PENDING: AtomicUsize = AtomicUsize::new(0);
+
+/// Locks the UART client for a bulk chunk transfer, politely yielding while any
+/// latency-critical metadata operation is waiting (bounded to 400 ms).
+fn lock_bulk(client: &Arc<Mutex<VaultClient>>) -> MutexGuard<'_, VaultClient> {
+    let start = Instant::now();
+    while META_PENDING.load(Ordering::Acquire) > 0 && start.elapsed() < Duration::from_millis(400)
+    {
+        std::thread::sleep(Duration::from_micros(500));
+    }
+    client.lock()
+}
+
+/// Locks the UART client for a latency-critical metadata operation (gets the link
+/// right after the in-flight chunk instead of waiting behind the whole transfer).
+fn lock_meta(client: &Arc<Mutex<VaultClient>>) -> MutexGuard<'_, VaultClient> {
+    META_PENDING.fetch_add(1, Ordering::AcqRel);
+    let g = client.lock();
+    META_PENDING.fetch_sub(1, Ordering::AcqRel);
+    g
+}
+
+/// Reads a whole file chunk-by-chunk, releasing the UART lock (fairly) between chunks
+/// so concurrent directory browsing and other I/O interleave instead of stalling.
+fn read_file_chunked(
+    client: &Arc<Mutex<VaultClient>>,
+    file_id: u32,
+) -> Result<Vec<u8>, VaultError> {
+    let mut data = Vec::new();
+    let mut chunk_idx = 0u32;
+    loop {
+        let res = {
+            let mut c = lock_bulk(client);
+            let r = c.read_chunk(file_id, chunk_idx);
+            MutexGuard::unlock_fair(c);
+            r
+        };
+        let (chunk, _total, is_last) = res?;
+        data.extend_from_slice(&chunk);
+        if is_last {
+            break;
+        }
+        chunk_idx += 1;
+    }
+    Ok(data)
+}
+
+/// Writes a whole file chunk-by-chunk (begin/chunks/end), releasing the UART lock between
+/// chunks. The caller must already hold the shared `write_gate`.
+fn write_file_chunked(
+    client: &Arc<Mutex<VaultClient>>,
+    path: &str,
+    mode: u32,
+    mtime: u64,
+    data: &[u8],
+) -> Result<u32, VaultError> {
+    let file_id = {
+        let mut c = lock_bulk(client);
+        let r = c.write_begin(path, mode, mtime);
+        MutexGuard::unlock_fair(c);
+        r?
+    };
+    for (idx, chunk) in data.chunks(CHUNK_SIZE).enumerate() {
+        let mut c = lock_bulk(client);
+        let r = c.write_chunk(file_id, idx as u32, chunk);
+        MutexGuard::unlock_fair(c);
+        r?;
+    }
+    let mut c = lock_bulk(client);
+    let r = c.write_end(file_id, data.len() as u32);
+    MutexGuard::unlock_fair(c);
+    r?;
+    Ok(file_id)
+}
+
 pub type UnlockCallback = Arc<dyn Fn() + Send + Sync>;
 
 /// RAII guard that marks an active FUSE read/write transfer so the daemon
@@ -228,7 +307,7 @@ impl ActiveStreamWrite {
             let mut failed: Option<VaultError> = None;
             let file_id = {
                 worker_control.touch_io();
-                let mut c = client.lock();
+                let mut c = lock_bulk(&client);
                 match c.write_begin(&dev_path, mode, mtime) {
                     Ok(id) => {
                         node_dev_id.store(id, Ordering::Release);
@@ -251,7 +330,7 @@ impl ActiveStreamWrite {
                         if failed.is_none() {
                             worker_control.touch_io();
                             let res = {
-                                let mut c = client.lock();
+                                let mut c = lock_bulk(&client);
                                 let r = c.write_chunk(file_id, chunk_idx, &data);
                                 // Fair FIFO handoff so GUI/daemon management IPC & reads never starve!
                                 MutexGuard::unlock_fair(c);
@@ -284,7 +363,7 @@ impl ActiveStreamWrite {
                             Err(err)
                         } else {
                             worker_control.touch_io();
-                            let mut c = client.lock();
+                            let mut c = lock_bulk(&client);
                             c.write_end(file_id, total_bytes)
                         };
                         let _ = done_tx.send(final_res);
@@ -295,7 +374,7 @@ impl ActiveStreamWrite {
                             Err(err)
                         } else {
                             worker_control.touch_io();
-                            let mut c = client.lock();
+                            let mut c = lock_bulk(&client);
                             c.write_end(file_id, total_bytes)
                         };
                         match final_res {
@@ -447,7 +526,7 @@ impl AsyncReadWorker {
                         None => {
                             control.touch_io();
                             let res = {
-                                let mut c = client.lock();
+                                let mut c = lock_bulk(&client);
                                 let r = c.read_chunk(job.dev_id, chunk_idx);
                                 MutexGuard::unlock_fair(c);
                                 r
@@ -551,7 +630,7 @@ impl PrefetchWorker {
                         continue;
                     }
                     // Yield to foreground FUSE calls if UART client is busy
-                    let Some(mut guard) = client.try_lock() else {
+                    let Some(mut guard) = (if META_PENDING.load(Ordering::Acquire) > 0 { None } else { client.try_lock() }) else {
                         break;
                     };
                     control.touch_io();
@@ -778,7 +857,7 @@ impl EspVaultFs {
         let all_entries = match preloaded {
             Some(list) => list,
             None => {
-                let mut c = self.client.lock();
+                let mut c = lock_meta(&self.client);
                 c.list_index()?.entries
             }
         };
@@ -953,8 +1032,8 @@ impl EspVaultFs {
         }
         let _io = self.control.begin_io();
         let bytes = {
-            let mut c = self.client.lock();
-            c.read_file(dev_id).map_err(err_to_errno)?
+            read_file_chunked(&self.client, dev_id).map_err(err_to_errno)?
+
         };
         if let Some(n) = self.nodes.get_mut(&ino) {
             n.size = bytes.len() as u32;
@@ -1025,10 +1104,7 @@ impl EspVaultFs {
         std::thread::spawn(move || {
             let _io = control.begin_io();
             let _gate = write_gate.lock().unwrap_or_else(|e| e.into_inner());
-            let res = {
-                let mut c = client.lock();
-                c.write_file(&dev_path, mode, mtime, &payload)
-            };
+            let res = write_file_chunked(&client, &dev_path, mode, mtime, &payload);
             match res {
                 Ok(dev_id) => {
                     node_dev_id.store(dev_id, Ordering::Release);
@@ -1057,11 +1133,8 @@ impl EspVaultFs {
         let _io = self.control.begin_io();
         let _gate = self.write_gate.lock().unwrap_or_else(|e| e.into_inner());
         let dev_path = self.device_path(&rel_path);
-        let dev_id = {
-            let mut c = self.client.lock();
-            c.write_file(&dev_path, mode, mtime, &payload)
-                .map_err(err_to_errno)?
-        };
+        let dev_id = write_file_chunked(&self.client, &dev_path, mode, mtime, &payload)
+            .map_err(err_to_errno)?;
         if let Some(n) = self.nodes.get_mut(&ino) {
             n.device_id.store(dev_id, Ordering::Release);
             n.size = payload.len() as u32;
@@ -1224,7 +1297,7 @@ impl Filesystem for EspVaultFs {
             }
         } else if meta_changed {
             let dev_path = self.device_path(&rel_path);
-            let mut c = self.client.lock();
+            let mut c = lock_meta(&self.client);
             if let Err(e) = c.setattr(&dev_path, new_mode, new_mtime) {
                 reply.error(err_to_errno(e));
                 return;
@@ -1313,7 +1386,7 @@ impl Filesystem for EspVaultFs {
         let mtime = now_unix();
         let dev_path = self.device_path(&rel);
         {
-            let mut c = self.client.lock();
+            let mut c = lock_meta(&self.client);
             if let Err(e) = c.mkdir(&dev_path, perm, mtime) {
                 reply.error(err_to_errno(e));
                 return;
@@ -1758,7 +1831,7 @@ impl Filesystem for EspVaultFs {
         self.chunk_cache.lock().invalidate_ino(ino);
         if dev_id != 0 {
             let dev_path = self.device_path(&rel);
-            let mut c = self.client.lock();
+            let mut c = lock_meta(&self.client);
             if let Err(e) = c.delete(&dev_path) {
                 if !matches!(e, VaultError::NotFound) {
                     reply.error(err_to_errno(e));
@@ -1807,7 +1880,7 @@ impl Filesystem for EspVaultFs {
         self.chunk_cache.lock().invalidate_ino(ino);
         let dev_path = self.device_path(&rel);
         {
-            let mut c = self.client.lock();
+            let mut c = lock_meta(&self.client);
             if let Err(e) = c.delete(&dev_path) {
                 reply.error(err_to_errno(e));
                 return;
@@ -1852,7 +1925,7 @@ impl Filesystem for EspVaultFs {
         let dev_old = self.device_path(&old_rel);
         let dev_new = self.device_path(&new_rel);
         {
-            let mut c = self.client.lock();
+            let mut c = lock_meta(&self.client);
             if let Err(e) = c.rename(&dev_old, &dev_new) {
                 reply.error(err_to_errno(e));
                 return;

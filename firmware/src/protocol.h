@@ -16,6 +16,7 @@ constexpr uint8_t READ_BATCH_CHUNKS = 6;
 // Capability bits advertised at the end of PING response (ignored by older hosts)
 constexpr uint32_t CAP_FAST_BAUD   = 1u << 0;
 constexpr uint32_t CAP_BATCH_READ  = 1u << 1;
+constexpr uint32_t CAP_MULTI_WRITE = 1u << 2;
 
 enum Cmd : uint8_t {
     CMD_PING            = 0x01,

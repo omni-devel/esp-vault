@@ -15,7 +15,7 @@ static VaultStorage vault;
 static proto::Frame rx_frame;
 static uint8_t tx_buf[proto::MAX_PAYLOAD];
 
-static const char* FW_VERSION = "2.1.8";
+static const char* FW_VERSION = "2.1.9";
 static const char* BOARD_NAME = "ESP32-CAM-AI-Thinker";
 
 static constexpr uint32_t BOOT_BAUD = 921600;
@@ -82,7 +82,7 @@ static void handle_frame(const proto::Frame& f) {
             uint8_t blen = static_cast<uint8_t>(strlen(BOARD_NAME));
             tx_buf[o++] = blen;
             memcpy(tx_buf + o, BOARD_NAME, blen); o += blen;
-            uint32_t caps = proto::CAP_FAST_BAUD | proto::CAP_BATCH_READ;
+            uint32_t caps = proto::CAP_FAST_BAUD | proto::CAP_BATCH_READ | proto::CAP_MULTI_WRITE;
             proto::write_u32_le(tx_buf + o, caps); o += 4;
             tx_used = static_cast<uint16_t>(o);
             proto::send_response(proto::STATUS_OK, f.seq, tx_buf, tx_used);

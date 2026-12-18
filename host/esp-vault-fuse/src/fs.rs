@@ -325,6 +325,7 @@ impl ActiveStreamWrite {
         node_dev_id: Arc<AtomicU32>,
         client: Arc<Mutex<VaultClient>>,
         write_gate: Arc<StdMutex<()>>,
+        multi_write: bool,
         control: Arc<VaultFsControl>,
         chunk_cache: Arc<Mutex<ChunkCache>>,
     ) -> Self {
@@ -336,9 +337,15 @@ impl ActiveStreamWrite {
 
         std::thread::spawn(move || {
             let _io_guard = io_guard;
-            // Serialize the entire ESP32 write transaction (write_begin..write_end)
-            // against any other parallel file copy on this or another mounted volume.
-            let _gate = write_gate.lock().unwrap_or_else(|e| e.into_inner());
+            // FW v2.1.9+ supports multiple simultaneous file-write slots on the
+            // device, so an idle open file (e.g. a VM disk/log) must not hold the
+            // global gate and block writes to other files. Keep the old serialization
+            // for older firmware that only has a single active-write slot.
+            let _gate = if multi_write {
+                None
+            } else {
+                Some(write_gate.lock().unwrap_or_else(|e| e.into_inner()))
+            };
             let mut failed: Option<VaultError> = None;
             let mut write_started = false;
             let mut device_completed = false;
@@ -771,6 +778,7 @@ impl Drop for ChunkCache {
 pub struct EspVaultFs {
     client: Arc<Mutex<VaultClient>>,
     write_gate: Arc<StdMutex<()>>,
+    multi_write: bool,
     volume_id: Option<String>,
     control: Arc<VaultFsControl>,
     on_locked_access: Option<UnlockCallback>,
@@ -795,7 +803,10 @@ impl EspVaultFs {
         let uid = unsafe { libc::geteuid() };
         let gid = unsafe { libc::getegid() };
         let volume_id = volume_id.filter(|s| !s.is_empty());
-        let write_gate = client.lock().write_gate();
+        let (write_gate, multi_write) = {
+            let c = client.lock();
+            (c.write_gate(), c.supports_multi_write())
+        };
         let chunk_cache = Arc::new(Mutex::new(ChunkCache::new(2048))); // 16 MB zeroized chunk cache
         let read_worker = AsyncReadWorker::spawn(
             Arc::clone(&client),
@@ -806,6 +817,7 @@ impl EspVaultFs {
         let mut fs = Self {
             client,
             write_gate,
+            multi_write,
             volume_id,
             control,
             on_locked_access,
@@ -1724,6 +1736,7 @@ impl Filesystem for EspVaultFs {
                     node_dev_id,
                     Arc::clone(&self.client),
                     Arc::clone(&self.write_gate),
+                    self.multi_write,
                     Arc::clone(&self.control),
                     Arc::clone(&self.chunk_cache),
                 );

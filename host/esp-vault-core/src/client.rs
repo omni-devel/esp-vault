@@ -1,7 +1,7 @@
 use crate::error::{Result, VaultError};
 use crate::protocol::{
     crc32_frame, encode_frame, parse_index_plain, status_to_error, Command, DeviceInfo,
-    DeviceStatus, ParsedIndex, VaultState, CAP_BATCH_READ, CAP_FAST_BAUD,
+    DeviceStatus, ParsedIndex, VaultState, CAP_BATCH_READ, CAP_FAST_BAUD, CAP_MULTI_WRITE,
     CHUNK_SIZE, DEFAULT_BAUD, FAST_BAUD, MAX_PAYLOAD, READ_BATCH_CHUNKS, SYNC_0, SYNC_1,
 };
 use serialport::SerialPort;
@@ -186,6 +186,10 @@ impl VaultClient {
 
     pub fn write_gate(&self) -> Arc<StdMutex<()>> {
         Arc::clone(&self.write_gate)
+    }
+
+    pub fn supports_multi_write(&self) -> bool {
+        self.capabilities & CAP_MULTI_WRITE != 0
     }
 
     fn next_seq(&mut self) -> u8 {

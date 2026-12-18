@@ -46,7 +46,7 @@ public:
     void unmount_sd();
     StorageStatus get_status();
     bool is_unlocked() const { return state_ == proto::STATE_UNLOCKED; }
-    bool is_io_active() const { return write_active_; }
+    bool is_io_active() const;
 
     proto::Status init_vault(const uint8_t* pw, size_t pw_len);
     proto::Status unlock(const uint8_t* pw, size_t pw_len);
@@ -102,18 +102,24 @@ private:
     std::vector<VaultVolume> volumes_;
     std::vector<VaultEntry> index_;
 
-    // Active streaming write state (runs deterministically on Core 1 — zero cross-core races)
-    bool write_active_;
-    uint32_t write_file_id_;
-    std::string write_path_;
-    uint32_t write_mode_;
-    uint64_t write_mtime_;
-    uint8_t write_base_nonce_[crypto::NONCE_LEN];
-    uint32_t write_expected_chunk_;
-    uint32_t write_total_bytes_;
+    // Multiple simultaneous streaming writes (one slot per open file) so a host
+    // keeping one file open (e.g. a VM disk or log) never blocks writes to another.
+    static constexpr uint8_t MAX_WRITE_SLOTS = 8;
+    struct WriteSlot {
+        bool active = false;
+        uint32_t file_id = 0;
+        std::string path;
+        uint32_t mode = 0600;
+        uint64_t mtime = 0;
+        uint8_t base_nonce[crypto::NONCE_LEN] = {};
+        uint32_t expected_chunk = 0;
+        uint32_t total_bytes = 0;
+        File file;
+    };
+    WriteSlot write_slots_[MAX_WRITE_SLOTS];
+    int write_buf_slot_;
     uint16_t write_buf_chunks_;
     size_t write_buf_disk_len_;
-    File write_file_;
 
     // Cached read handle for fast sequential chunk reads
     bool read_active_;
@@ -121,7 +127,7 @@ private:
     uint8_t read_base_nonce_[crypto::NONCE_LEN];
     File read_file_;
 
-    proto::Status append_chunk_to_buffer(uint32_t file_id, uint32_t chunk_idx,
+    proto::Status append_chunk_to_buffer(int slot, uint32_t file_id, uint32_t chunk_idx,
                                          const uint8_t* data, uint16_t len);
     proto::Status flush_write_buffer();
     proto::Status read_and_decrypt_chunk(uint32_t file_id, uint32_t chunk_idx,
@@ -131,7 +137,11 @@ private:
     void adjust_cached_usage(int64_t delta);
     static void backoff_sleep(uint32_t ms);
 
-    void abort_active_write();
+    int find_write_slot(uint32_t file_id) const;
+    int alloc_write_slot() const;
+    void clear_write_slot_state(int slot);
+    void abort_write_slot(int slot);
+    void abort_all_writes();
     void close_read_cache();
     bool read_vault_header(crypto::VaultHeader& out_hdr);
     bool write_vault_header(const crypto::VaultHeader& hdr);

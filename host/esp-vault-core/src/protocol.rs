@@ -14,6 +14,7 @@ pub const READ_BATCH_CHUNKS: usize = 6;
 // Capability bits advertised at the end of PING response (FW v2.1.7+)
 pub const CAP_FAST_BAUD: u32 = 1 << 0;
 pub const CAP_BATCH_READ: u32 = 1 << 1;
+pub const CAP_MULTI_WRITE: u32 = 1 << 2;
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

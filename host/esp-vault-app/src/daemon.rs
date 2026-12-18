@@ -1454,7 +1454,7 @@ pub fn run_daemon() -> Result<(), String> {
 
         loop {
             // Step 1: Fast state check under brief lock (<0.05ms)
-            let (connected_port, connected_client, expired_client, missing_status_client, port_mode, cached, io_active) = {
+            let (connected_port, connected_client, expired_client, missing_status_client, port_mode, cached, _io_active) = {
                 let mut st = poll_state.lock();
                 let active_io = st.any_io_active();
                 let latest_io = st.latest_io_unix();
@@ -1575,7 +1575,10 @@ pub fn run_daemon() -> Result<(), String> {
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
                 let recent_io = now_unix_secs.saturating_sub(last_seen_io_unix) < 3;
-                if !io_active && !recent_io && last_heartbeat.elapsed() >= poll_interval {
+                // Keep the link alive even if an open write stream is idle (e.g. a VM disk
+                // file kept open between guest writes); otherwise ESP32 marks the host
+                // disconnected after 10s and LED 0 turns red.
+                if !recent_io && last_heartbeat.elapsed() >= poll_interval {
                     last_heartbeat = Instant::now();
                     if let Some(ref c) = connected_client {
                         if let Some(mut guard) = c.try_lock() {

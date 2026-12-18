@@ -15,7 +15,7 @@ static VaultStorage vault;
 static proto::Frame rx_frame;
 static uint8_t tx_buf[proto::MAX_PAYLOAD];
 
-static const char* FW_VERSION = "2.1.9";
+static const char* FW_VERSION = "2.2.1";
 static const char* BOARD_NAME = "ESP32-CAM-AI-Thinker";
 
 static constexpr uint32_t BOOT_BAUD = 921600;
@@ -82,7 +82,7 @@ static void handle_frame(const proto::Frame& f) {
             uint8_t blen = static_cast<uint8_t>(strlen(BOARD_NAME));
             tx_buf[o++] = blen;
             memcpy(tx_buf + o, BOARD_NAME, blen); o += blen;
-            uint32_t caps = proto::CAP_FAST_BAUD | proto::CAP_BATCH_READ | proto::CAP_MULTI_WRITE;
+            uint32_t caps = proto::CAP_FAST_BAUD | proto::CAP_BATCH_READ | proto::CAP_MULTI_WRITE | proto::CAP_READ_RANGE | proto::CAP_REWRITE;
             proto::write_u32_le(tx_buf + o, caps); o += 4;
             tx_used = static_cast<uint16_t>(o);
             proto::send_response(proto::STATUS_OK, f.seq, tx_buf, tx_used);
@@ -296,6 +296,44 @@ static void handle_frame(const proto::Frame& f) {
             break;
         }
 
+        case proto::CMD_READ_RANGE: {
+            if (f.len != 12) {
+                proto::send_response(proto::STATUS_ERR_INVALID_ARGS, f.seq);
+                break;
+            }
+            uint32_t fid = proto::read_u32_le(f.payload);
+            uint32_t cidx = proto::read_u32_le(f.payload + 4);
+            uint16_t off = proto::read_u16_le(f.payload + 8);
+            uint16_t req_len = proto::read_u16_le(f.payload + 10);
+            if (req_len == 0 || off >= proto::CHUNK_SIZE ||
+                static_cast<uint32_t>(off) + req_len > proto::CHUNK_SIZE) {
+                proto::send_response(proto::STATUS_ERR_INVALID_ARGS, f.seq);
+                break;
+            }
+            uint32_t total_size = 0;
+            uint8_t is_last = 0;
+            uint16_t data_len = 0;
+            proto::Status st = vault.read_chunk(fid, cidx, tx_buf + 5, data_len, total_size, is_last);
+            if (st != proto::STATUS_OK) {
+                proto::send_response(st, f.seq);
+                break;
+            }
+            uint16_t slice_len = 0;
+            if (off < data_len) {
+                uint16_t avail = data_len - off;
+                slice_len = (req_len < avail) ? req_len : avail;
+                memmove(tx_buf + 5, tx_buf + 5 + off, slice_len);
+            }
+            if (slice_len < data_len) {
+                crypto::zeroize(tx_buf + 5 + slice_len, data_len - slice_len);
+            }
+            proto::write_u32_le(tx_buf, total_size);
+            tx_buf[4] = is_last;
+            tx_used = static_cast<uint16_t>(5 + slice_len);
+            proto::send_response(proto::STATUS_OK, f.seq, tx_buf, tx_used);
+            break;
+        }
+
         case proto::CMD_WRITE_BEGIN: {
             if (f.len < 14) {
                 proto::send_response(proto::STATUS_ERR_INVALID_ARGS, f.seq);
@@ -498,6 +536,75 @@ static void handle_frame(const proto::Frame& f) {
             }
             std::string vol_id(reinterpret_cast<const char*>(f.payload + 2), ilen);
             proto::Status st = vault.delete_volume(vol_id);
+            proto::send_response(st, f.seq);
+            break;
+        }
+
+        case proto::CMD_REWRITE_BEGIN: {
+            if (f.len != 20) {
+                proto::send_response(proto::STATUS_ERR_INVALID_ARGS, f.seq);
+                break;
+            }
+            uint32_t fid = proto::read_u32_le(f.payload);
+            uint32_t new_size = proto::read_u32_le(f.payload + 4);
+            uint32_t mode = proto::read_u32_le(f.payload + 8);
+            uint64_t mtime = proto::read_u64_le(f.payload + 12);
+            proto::Status st = vault.rewrite_begin(fid, new_size, mode, mtime);
+            proto::send_response(st, f.seq);
+            break;
+        }
+
+        case proto::CMD_REWRITE_CHUNK: {
+            if (f.len < 8) {
+                proto::send_response(proto::STATUS_ERR_INVALID_ARGS, f.seq);
+                break;
+            }
+            uint32_t fid = proto::read_u32_le(f.payload);
+            uint32_t cidx = proto::read_u32_le(f.payload + 4);
+            uint16_t dlen = static_cast<uint16_t>(f.len - 8);
+            proto::Status st = vault.rewrite_chunk(fid, cidx, f.payload + 8, dlen);
+            proto::send_response(st, f.seq);
+            break;
+        }
+
+        case proto::CMD_REWRITE_PATCH: {
+            if (f.len < 13) {
+                proto::send_response(proto::STATUS_ERR_INVALID_ARGS, f.seq);
+                break;
+            }
+            uint32_t fid = proto::read_u32_le(f.payload);
+            uint32_t cidx = proto::read_u32_le(f.payload + 4);
+            uint16_t off = proto::read_u16_le(f.payload + 8);
+            uint16_t dlen = proto::read_u16_le(f.payload + 10);
+            uint8_t flags = f.payload[12];
+            if (static_cast<uint32_t>(13) + dlen != f.len) {
+                proto::send_response(proto::STATUS_ERR_INVALID_ARGS, f.seq);
+                break;
+            }
+            proto::Status st = vault.rewrite_patch(fid, cidx, off, f.payload + 13, dlen,
+                                                    (flags & 1u) != 0);
+            proto::send_response(st, f.seq);
+            break;
+        }
+
+        case proto::CMD_REWRITE_END: {
+            if (f.len != 4) {
+                proto::send_response(proto::STATUS_ERR_INVALID_ARGS, f.seq);
+                break;
+            }
+            uint32_t fid = proto::read_u32_le(f.payload);
+            proto::Status st = vault.rewrite_end(fid);
+            proto::send_response(st, f.seq);
+            break;
+        }
+
+        case proto::CMD_REWRITE_ABORT: {
+            if (f.len != 4) {
+                proto::send_response(proto::STATUS_ERR_INVALID_ARGS, f.seq);
+                break;
+            }
+            uint32_t fid = proto::read_u32_le(f.payload);
+            proto::Status st = vault.rewrite_abort(fid);
             proto::send_response(st, f.seq);
             break;
         }

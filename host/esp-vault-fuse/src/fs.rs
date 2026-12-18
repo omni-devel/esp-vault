@@ -7,7 +7,7 @@ use fuser::{
 };
 use libc::{EACCES, EEXIST, EINVAL, EIO, ENOENT, ENOTDIR, ENOTEMPTY};
 use parking_lot::{Condvar, Mutex, MutexGuard};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsStr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender, SyncSender};
@@ -27,6 +27,67 @@ static META_PENDING: AtomicUsize = AtomicUsize::new(0);
 /// any mounted volume. The daemon/GUI compares it between polls so even a very
 /// short read/write always refreshes the session lock timer.
 static GLOBAL_IO_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Applies `data` at byte offset `off` into a sorted list of non-overlapping
+/// per-chunk patch ranges, splitting/overwriting old ranges as needed.
+fn apply_overlay_ranges(ranges: &mut Vec<(usize, Vec<u8>)>, off: usize, data: &[u8]) {
+    if data.is_empty() { return; }
+    let new_start = off;
+    let new_end = off + data.len();
+    let mut out: Vec<(usize, Vec<u8>)> = Vec::new();
+    for (s, mut b) in ranges.drain(..) {
+        let e = s + b.len();
+        if e <= new_start || s >= new_end {
+            out.push((s, b));
+        } else {
+            if s < new_start { out.push((s, b[..new_start - s].to_vec())); }
+            if e > new_end { out.push((new_end, b[new_end - s..].to_vec())); }
+            b.zeroize();
+        }
+    }
+    out.push((new_start, data.to_vec()));
+    out.sort_by_key(|(s, _)| *s);
+    let mut merged: Vec<(usize, Vec<u8>)> = Vec::new();
+    for (s, mut b) in out {
+        if let Some((ps, pb)) = merged.last_mut() {
+            if *ps + pb.len() == s {
+                pb.extend_from_slice(&b);
+                b.zeroize();
+                continue;
+            }
+        }
+        merged.push((s, b));
+    }
+    *ranges = merged;
+}
+
+fn truncate_overlay_ranges(ranges: &mut Vec<(usize, Vec<u8>)>, max_len: usize) {
+    let mut out: Vec<(usize, Vec<u8>)> = Vec::new();
+    for (s, mut b) in ranges.drain(..) {
+        if s >= max_len { b.zeroize(); continue; }
+        let keep = (max_len - s).min(b.len());
+        if keep < b.len() {
+            for x in &mut b[keep..] { *x = 0; }
+            b.truncate(keep);
+        }
+        if keep > 0 { out.push((s, b)); } else { b.zeroize(); }
+    }
+    *ranges = out;
+}
+
+/// Desktop indexers (GNOME LocalSearch/Tracker) must not read decrypted vault
+/// contents: besides leaking plaintext into their index, they would saturate
+/// the UART with background scans. Deny their open/read/readdir cheaply.
+fn is_background_indexer(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    if let Ok(comm) = std::fs::read_to_string(format!("/proc/{}/comm", pid)) {
+        let c = comm.trim();
+        return c.starts_with("localsearch") || c.starts_with("tracker");
+    }
+    false
+}
 
 /// Locks the UART client for a bulk chunk transfer, politely yielding while any
 /// latency-critical metadata operation is waiting (bounded to 400 ms).
@@ -272,14 +333,25 @@ struct Node {
     mode: u32,
     size: u32,
     mtime: u64,
-    data: Option<Vec<u8>>, // dirty/edited working buffer (zeroized on Drop)
+    data: Option<Vec<u8>>, // dirty/edited working buffer for new files (zeroized on Drop)
     dirty: bool,
+    // Sparse plaintext chunk overlay for random writes to existing device files.
+    // Each buffer is a full CHUNK_SIZE plaintext chunk (zero-padded); flushed via
+    // device-side EVF1 rekey so unchanged chunks never cross the UART.
+    overlay: BTreeMap<u32, Vec<(usize, Vec<u8>)>>,
+    overlay_active: bool,
+    overlay_base_size: u32,
 }
 
 impl Drop for Node {
     fn drop(&mut self) {
         if let Some(ref mut d) = self.data {
             d.zeroize();
+        }
+        for (_, ranges) in std::mem::take(&mut self.overlay) {
+            for (_, mut buf) in ranges {
+                buf.zeroize();
+            }
         }
     }
 }
@@ -572,6 +644,8 @@ struct ReadJob {
     file_size: usize,
     start: usize,
     end: usize,
+    overlay: Vec<(u32, Vec<(usize, Vec<u8>)>)>,
+    overlay_base_size: Option<usize>,
     reply: ReplyData,
 }
 
@@ -598,58 +672,168 @@ impl AsyncReadWorker {
                 let mut out = Vec::with_capacity(job.end.saturating_sub(job.start));
                 let mut pos = job.start;
                 let mut err_no: Option<i32> = None;
+                let mut overlay_map: HashMap<u32, Vec<(usize, Vec<u8>)>> = job.overlay.into_iter().collect();
+                let overlay_base = job.overlay_base_size;
 
-                while pos < job.end {
-                    let chunk_idx = (pos / CHUNK_SIZE) as u32;
-                    let last_needed = ((job.end - 1) / CHUNK_SIZE) as u32;
-                    let run = ((last_needed - chunk_idx + 1) as usize).min(READ_BATCH_CHUNKS);
-                    control.touch_io();
-                    let res = {
-                        let mut c = lock_bulk(&client);
-                        let r = c.read_chunks(job.dev_id, chunk_idx, run);
-                        MutexGuard::unlock_fair(c);
-                        r
-                    };
-                    match res {
-                        Ok(chunks) => {
-                            let first_idx = chunk_idx;
-                            let mut advanced_to = pos;
-                            for (i, (mut chunk_data, _total_sz, is_last)) in
-                                chunks.into_iter().enumerate()
-                            {
-                                let cidx = first_idx + i as u32;
-                                let chunk_start = cidx as usize * CHUNK_SIZE;
-                                let chunk_end = chunk_start + chunk_data.len();
-                                if chunk_end > advanced_to && chunk_start < job.end {
-                                    let s = advanced_to.max(chunk_start);
-                                    let e = job.end.min(chunk_end);
-                                    if s < e {
-                                        out.extend_from_slice(
-                                            &chunk_data[s - chunk_start..e - chunk_start],
-                                        );
-                                        advanced_to = e;
-                                    }
+                if overlay_base.is_some() || !overlay_map.is_empty() {
+                    let base = overlay_base.unwrap_or(0);
+                    while pos < job.end {
+                        let cidx = (pos / CHUNK_SIZE) as u32;
+                        let in_off = pos % CHUNK_SIZE;
+                        let want = (job.end - pos).min(CHUNK_SIZE - in_off);
+                        let ranges = overlay_map.get(&cidx);
+                        let covered = ranges
+                            .map(|rs| {
+                                let end = in_off + want;
+                                let mut cur = in_off;
+                                for (s, b) in rs {
+                                    let e = s + b.len();
+                                    if *s > cur { break; }
+                                    if e > cur { cur = e; }
+                                    if cur >= end { break; }
                                 }
-                                chunk_data.zeroize();
-                                if is_last {
+                                cur >= end
+                            })
+                            .unwrap_or(false);
+                        if covered {
+                            let rs = ranges.unwrap();
+                            let target_end = in_off + want;
+                            let mut cur = in_off;
+                            for (s, b) in rs {
+                                let start = (*s).max(cur);
+                                let end = (s + b.len()).min(target_end);
+                                if end > start {
+                                    out.extend_from_slice(&b[start - s..end - s]);
+                                    cur = end;
+                                }
+                                if cur >= target_end { break; }
+                            }
+                            pos += want;
+                            continue;
+                        }
+                        let cstart = cidx as usize * CHUNK_SIZE;
+                        let mut base_data = if cstart >= base {
+                            vec![0u8; want]
+                        } else {
+                            control.touch_io();
+                            let res = {
+                                let mut c = lock_bulk(&client);
+                                let r = c.read_range(job.dev_id, cidx, in_off, want);
+                                MutexGuard::unlock_fair(c);
+                                r
+                            };
+                            match res {
+                                Ok((mut data, _total_sz, _is_last)) => {
+                                    if data.len() < want { data.resize(want, 0); }
+                                    data.truncate(want);
+                                    data
+                                }
+                                Err(e) => {
+                                    log::warn!(
+                                        "FUSE read_range(file_id={}, chunk={}, off={}, len={}) failed: {}",
+                                        job.dev_id, cidx, in_off, want, e
+                                    );
+                                    err_no = Some(err_to_errno(e));
                                     break;
                                 }
                             }
-                            if advanced_to <= pos {
-                                break;
+                        };
+                        if let Some(rs) = ranges {
+                            let range_end = in_off + want;
+                            for (s, b) in rs {
+                                let start = (*s).max(in_off);
+                                let end = (s + b.len()).min(range_end);
+                                if end > start {
+                                    base_data[start - in_off..end - in_off]
+                                        .copy_from_slice(&b[start - s..end - s]);
+                                }
                             }
-                            pos = advanced_to;
                         }
-                        Err(e) => {
-                            log::warn!(
-                                "FUSE read_chunks(file_id={}, chunk={}, count={}) failed: {}",
-                                job.dev_id,
-                                chunk_idx,
-                                run,
-                                e
-                            );
-                            err_no = Some(err_to_errno(e));
-                            break;
+                        out.extend_from_slice(&base_data);
+                        base_data.zeroize();
+                        pos += want;
+                    }
+                } else {
+                    while pos < job.end {
+                        let cidx = (pos / CHUNK_SIZE) as u32;
+                        let in_off = pos % CHUNK_SIZE;
+                        let want = (job.end - pos).min(CHUNK_SIZE - in_off);
+                        if in_off == 0 && want == CHUNK_SIZE {
+                            // Batch full aligned chunks into READ_CHUNKS.
+                            let full_total =
+                                ((job.end / CHUNK_SIZE) as u32).saturating_sub(cidx) as usize;
+                            let run = full_total.max(1).min(READ_BATCH_CHUNKS);
+                            control.touch_io();
+                            let res = {
+                                let mut c = lock_bulk(&client);
+                                let r = c.read_chunks(job.dev_id, cidx, run);
+                                MutexGuard::unlock_fair(c);
+                                r
+                            };
+                            match res {
+                                Ok(chunks) => {
+                                    let mut advanced = pos;
+                                    for (i, (mut chunk_data, _total_sz, is_last)) in
+                                        chunks.into_iter().enumerate()
+                                    {
+                                        let cstart = (cidx + i as u32) as usize * CHUNK_SIZE;
+                                        let cend = cstart + chunk_data.len();
+                                        if cend > advanced && cstart < job.end {
+                                            let s = advanced.max(cstart);
+                                            let e = job.end.min(cend);
+                                            if s < e {
+                                                out.extend_from_slice(
+                                                    &chunk_data[s - cstart..e - cstart],
+                                                );
+                                                advanced = e;
+                                            }
+                                        }
+                                        chunk_data.zeroize();
+                                        if is_last {
+                                            break;
+                                        }
+                                    }
+                                    if advanced <= pos {
+                                        break;
+                                    }
+                                    pos = advanced;
+                                }
+                                Err(e) => {
+                                    log::warn!(
+                                        "FUSE read_chunks(file_id={}, chunk={}, count={}) failed: {}",
+                                        job.dev_id, cidx, run, e
+                                    );
+                                    err_no = Some(err_to_errno(e));
+                                    break;
+                                }
+                            }
+                        } else {
+                            control.touch_io();
+                            let res = {
+                                let mut c = lock_bulk(&client);
+                                let r = c.read_range(job.dev_id, cidx, in_off, want);
+                                MutexGuard::unlock_fair(c);
+                                r
+                            };
+                            match res {
+                                Ok((mut data, _total_sz, _is_last)) => {
+                                    let take = data.len().min(want);
+                                    if take == 0 {
+                                        break;
+                                    }
+                                    out.extend_from_slice(&data[..take]);
+                                    data.zeroize();
+                                    pos += take;
+                                }
+                                Err(e) => {
+                                    log::warn!(
+                                        "FUSE read_range(file_id={}, chunk={}, off={}, len={}) failed: {}",
+                                        job.dev_id, cidx, in_off, want, e
+                                    );
+                                    err_no = Some(err_to_errno(e));
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
@@ -776,6 +960,9 @@ impl EspVaultFs {
                 mtime: now,
                 data: None,
                 dirty: false,
+                overlay: BTreeMap::new(),
+                overlay_active: false,
+                overlay_base_size: 0,
             },
         );
         self.path_to_ino.insert(String::new(), FUSE_ROOT_ID);
@@ -880,6 +1067,9 @@ impl EspVaultFs {
                 mtime: e.mtime,
                 data: None,
                 dirty: false,
+                overlay: BTreeMap::new(),
+                overlay_active: false,
+                overlay_base_size: 0,
             },
         );
     }
@@ -911,6 +1101,9 @@ impl EspVaultFs {
                 mtime: now_unix(),
                 data: None,
                 dirty: false,
+                overlay: BTreeMap::new(),
+                overlay_active: false,
+                overlay_base_size: 0,
             },
         );
         ino
@@ -997,6 +1190,52 @@ impl EspVaultFs {
             }
             return;
         }
+        let overlay_job = if let Some(n) = self.nodes.get_mut(&ino) {
+            let fid = n.device_id.load(Ordering::Acquire);
+            if fid != 0 && n.overlay_active {
+                let patches: Vec<(u32, usize, Vec<u8>)> = std::mem::take(&mut n.overlay)
+                    .into_iter()
+                    .flat_map(|(cidx, ranges)| {
+                        ranges.into_iter().map(move |(off, buf)| (cidx, off, buf))
+                    })
+                    .collect();
+                let job = (fid, n.size, n.mode, n.mtime, patches);
+                n.overlay_active = false;
+                n.overlay_base_size = 0;
+                n.dirty = false;
+                Some(job)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some((fid, size, mode, mtime, mut patches)) = overlay_job {
+            let client = Arc::clone(&self.client);
+            let write_gate = Arc::clone(&self.write_gate);
+            let control = Arc::clone(&self.control);
+            std::thread::spawn(move || {
+                let _io = control.begin_io();
+                let _gate = write_gate.lock().unwrap_or_else(|e| e.into_inner());
+                let res = {
+                    let mut c = lock_bulk(&client);
+                    let r = c.rewrite_file(fid, size, mode, mtime, &patches);
+                    MutexGuard::unlock_fair(c);
+                    r
+                };
+                for (_, _, mut b) in patches.drain(..) {
+                    b.zeroize();
+                }
+                match res {
+                    Ok(()) => reply.ok(),
+                    Err(e) => {
+                        log::warn!("FUSE rewrite_file(fid={}) failed: {}", fid, e);
+                        reply.error(err_to_errno(e));
+                    }
+                }
+            });
+            return;
+        }
         // Fallback (e.g., empty 0-byte `touch` file or random-offset edit): run off-loop under `write_gate`
         let (dirty, rel_path, mode, mtime, payload, node_dev_id) = {
             let Some(n) = self.nodes.get(&ino) else {
@@ -1051,6 +1290,40 @@ impl EspVaultFs {
         if self.active_writes.contains_key(&ino) {
             return self.finish_active_write_for(ino);
         }
+        let overlay_job = if let Some(n) = self.nodes.get_mut(&ino) {
+            let fid = n.device_id.load(Ordering::Acquire);
+            if fid != 0 && n.overlay_active {
+                let patches: Vec<(u32, usize, Vec<u8>)> = std::mem::take(&mut n.overlay)
+                    .into_iter()
+                    .flat_map(|(cidx, ranges)| {
+                        ranges.into_iter().map(move |(off, buf)| (cidx, off, buf))
+                    })
+                    .collect();
+                let job = (fid, n.size, n.mode, n.mtime, patches);
+                n.overlay_active = false;
+                n.overlay_base_size = 0;
+                n.dirty = false;
+                Some(job)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some((fid, size, mode, mtime, mut patches)) = overlay_job {
+            let _io = self.control.begin_io();
+            let _gate = self.write_gate.lock().unwrap_or_else(|e| e.into_inner());
+            let res = {
+                let mut c = lock_bulk(&self.client);
+                let r = c.rewrite_file(fid, size, mode, mtime, &patches);
+                MutexGuard::unlock_fair(c);
+                r
+            };
+            for (_, _, mut b) in patches.drain(..) {
+                b.zeroize();
+            }
+            return res.map_err(err_to_errno);
+        }
         let (dirty, rel_path, mode, mtime, payload) = {
             let n = self.nodes.get(&ino).ok_or(ENOENT)?;
             if !n.dirty || n.is_dir {
@@ -1075,6 +1348,34 @@ impl EspVaultFs {
                 old.zeroize();
             }
         }
+        Ok(())
+    }
+
+    fn overlay_write(&mut self, ino: u64, start: usize, data: &[u8]) -> Result<(), i32> {
+        if data.is_empty() { return Ok(()); }
+        let Some(n) = self.nodes.get_mut(&ino) else { return Err(ENOENT); };
+        if n.device_id.load(Ordering::Acquire) == 0 { return Err(EIO); }
+        if !n.overlay_active {
+            n.overlay_base_size = n.size;
+            n.overlay_active = true;
+        }
+        let end = start + data.len();
+        let first_chunk = (start / CHUNK_SIZE) as u32;
+        let last_chunk = ((end - 1) / CHUNK_SIZE) as u32;
+        for cidx in first_chunk..=last_chunk {
+            let cstart = cidx as usize * CHUNK_SIZE;
+            let seg_start = start.max(cstart);
+            let seg_end = end.min(cstart + CHUNK_SIZE);
+            if seg_end <= seg_start { continue; }
+            let off = seg_start - cstart;
+            let src = seg_start - start;
+            let len = seg_end - seg_start;
+            let ranges = n.overlay.entry(cidx).or_default();
+            apply_overlay_ranges(ranges, off, &data[src..src + len]);
+        }
+        if end as u32 > n.size { n.size = end as u32; }
+        n.mtime = now_unix();
+        n.dirty = true;
         Ok(())
     }
 
@@ -1187,7 +1488,12 @@ impl Filesystem for EspVaultFs {
             if self.active_writes.contains_key(&ino) {
                 let _ = self.finish_active_write_for(ino);
             }
-            if new_sz > 0 {
+            let is_new_file = self
+                .nodes
+                .get(&ino)
+                .map(|n| n.device_id.load(Ordering::Acquire) == 0)
+                .unwrap_or(true);
+            if is_new_file && new_sz > 0 {
                 if let Err(e) = self.ensure_loaded(ino) {
                     reply.error(e);
                     return;
@@ -1218,9 +1524,34 @@ impl Filesystem for EspVaultFs {
             }
             if let Some(new_sz) = size {
                 if !n.is_dir {
-                    let data = n.data.get_or_insert_with(Vec::new);
-                    data.resize(new_sz as usize, 0);
-                    n.size = new_sz as u32;
+                    let dev_id = n.device_id.load(Ordering::Acquire);
+                    if dev_id != 0 {
+                        if !n.overlay_active {
+                            n.overlay_base_size = n.size;
+                            n.overlay_active = true;
+                        }
+                        let keys: Vec<u32> = n.overlay.keys().copied().collect();
+                        for k in keys {
+                            let cstart = k as u64 * CHUNK_SIZE as u64;
+                            if cstart >= new_sz {
+                                if let Some(ranges) = n.overlay.remove(&k) {
+                                    for (_, mut b) in ranges { b.zeroize(); }
+                                }
+                            } else {
+                                let keep = (new_sz - cstart) as usize;
+                                if keep < CHUNK_SIZE {
+                                    if let Some(ranges) = n.overlay.get_mut(&k) {
+                                        truncate_overlay_ranges(ranges, keep);
+                                    }
+                                }
+                            }
+                        }
+                        n.size = new_sz as u32;
+                    } else {
+                        let data = n.data.get_or_insert_with(Vec::new);
+                        data.resize(new_sz as usize, 0);
+                        n.size = new_sz as u32;
+                    }
                     n.mtime = now_unix();
                     n.dirty = true;
                     if fh.is_none() {
@@ -1276,6 +1607,10 @@ impl Filesystem for EspVaultFs {
         offset: i64,
         mut reply: ReplyDirectory,
     ) {
+        if is_background_indexer(_req.pid()) {
+            reply.ok();
+            return;
+        }
         if !self.control.is_unlocked() {
             // Never block directory enumeration while locked: desktop volume monitors
             // (gvfs-udisks2) opendir every mount at login, and blocking here hangs GNOME.
@@ -1375,6 +1710,9 @@ impl Filesystem for EspVaultFs {
             mtime,
             data: None,
             dirty: false,
+            overlay: BTreeMap::new(),
+            overlay_active: false,
+            overlay_base_size: 0,
         };
         let attr = self.node_attr(&node);
         self.path_to_ino.insert(rel, ino);
@@ -1430,6 +1768,9 @@ impl Filesystem for EspVaultFs {
             mtime,
             data: Some(Vec::new()),
             dirty: true,
+            overlay: BTreeMap::new(),
+            overlay_active: false,
+            overlay_base_size: 0,
         };
         let attr = self.node_attr(&node);
         self.path_to_ino.insert(rel, ino);
@@ -1438,6 +1779,10 @@ impl Filesystem for EspVaultFs {
     }
 
     fn open(&mut self, _req: &Request<'_>, ino: u64, _flags: i32, reply: ReplyOpen) {
+        if is_background_indexer(_req.pid()) {
+            reply.error(EACCES);
+            return;
+        }
         if let Err(e) = self.ensure_unlocked() {
             reply.error(e);
             return;
@@ -1465,6 +1810,10 @@ impl Filesystem for EspVaultFs {
         _lock_owner: Option<u64>,
         reply: ReplyData,
     ) {
+        if is_background_indexer(_req.pid()) {
+            reply.error(EACCES);
+            return;
+        }
         if let Err(e) = self.ensure_unlocked() {
             reply.error(e);
             return;
@@ -1501,7 +1850,7 @@ impl Filesystem for EspVaultFs {
         }
         let end = (start + size as usize).min(file_size);
 
-        // Dirty/edited file held in the in-memory working buffer (not a read cache).
+        // Dirty/edited new-file working buffer (not a read cache).
         if has_ram_data {
             if let Some(n) = self.nodes.get(&ino) {
                 let data = n.data.as_deref().unwrap_or(&[]);
@@ -1517,13 +1866,32 @@ impl Filesystem for EspVaultFs {
             return;
         }
 
-        // Always execute UART reads asynchronously on `AsyncReadWorker`.
+        let first_chunk = (start / CHUNK_SIZE) as u32;
+        let last_chunk = ((end - 1) / CHUNK_SIZE) as u32;
+        let (overlay, overlay_base_size) = {
+            let Some(n) = self.nodes.get(&ino) else {
+                reply.error(ENOENT);
+                return;
+            };
+            if n.overlay_active {
+                let mut ov = Vec::new();
+                for (&cidx, ranges) in n.overlay.range(first_chunk..=last_chunk) {
+                    ov.push((cidx, ranges.clone()));
+                }
+                (ov, Some(n.overlay_base_size as usize))
+            } else {
+                (Vec::new(), None)
+            }
+        };
+
         self.read_worker.dispatch(ReadJob {
             ino,
             dev_id,
             file_size,
             start,
             end,
+            overlay,
+            overlay_base_size,
             reply,
         });
     }
@@ -1563,7 +1931,7 @@ impl Filesystem for EspVaultFs {
             && self
                 .nodes
                 .get(&ino)
-                .map(|n| !n.is_dir && n.size == 0)
+                .map(|n| !n.is_dir && n.size == 0 && !n.overlay_active)
                 .unwrap_or(false);
 
         if is_continuing_stream || can_start_stream {
@@ -1654,6 +2022,18 @@ impl Filesystem for EspVaultFs {
                 reply.error(e);
                 return;
             }
+        }
+        let fallback_dev_id = self
+            .nodes
+            .get(&ino)
+            .map(|n| n.device_id.load(Ordering::Acquire))
+            .unwrap_or(0);
+        if fallback_dev_id != 0 {
+            match self.overlay_write(ino, start, data) {
+                Ok(()) => reply.written(data.len() as u32),
+                Err(e) => reply.error(e),
+            }
+            return;
         }
         if let Err(e) = self.ensure_loaded(ino) {
             reply.error(e);

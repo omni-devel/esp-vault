@@ -20,6 +20,7 @@ static const uint8_t FILE_MAGIC[4]     = {'E','V','F','1'};
 
 static uint8_t read_io_buf[2 + proto::CHUNK_SIZE + crypto::TAG_LEN];
 static uint8_t write_batch_buf[proto::WRITE_BATCH_CHUNKS * (2 + proto::CHUNK_SIZE + crypto::TAG_LEN)];
+static uint8_t rewrite_plain_buf[proto::CHUNK_SIZE];
 
 static bool is_valid_vault_path(const std::string& p) {
     if (p.empty() || p.size() > 240) return false;
@@ -54,13 +55,30 @@ VaultStorage::VaultStorage()
       write_buf_slot_(-1),
       write_buf_chunks_(0),
       write_buf_disk_len_(0),
+      rewrite_active_(false),
+      rewrite_file_id_(0),
+      rewrite_old_size_(0),
+      rewrite_new_size_(0),
+      rewrite_next_chunk_(0),
+      rewrite_pending_chunk_(-1),
+      rewrite_old_chunks_(0),
+      rewrite_new_chunks_(0),
+      rewrite_batch_buf_(nullptr),
+      rewrite_batch_len_(0),
+      rewrite_batch_chunks_(0),
+      rewrite_batch_capacity_(0),
+      rewrite_mode_(0600),
+      rewrite_mtime_(0),
       read_active_(false),
       read_file_id_(0) {
     crypto::zeroize(dek_, sizeof(dek_));
     crypto::zeroize(read_base_nonce_, sizeof(read_base_nonce_));
+    crypto::zeroize(rewrite_base_nonce_, sizeof(rewrite_base_nonce_));
+    crypto::zeroize(rewrite_old_base_nonce_, sizeof(rewrite_old_base_nonce_));
 }
 
 bool VaultStorage::is_io_active() const {
+    if (rewrite_active_) return true;
     for (uint8_t i = 0; i < MAX_WRITE_SLOTS; ++i) {
         if (write_slots_[i].active) return true;
     }
@@ -119,6 +137,35 @@ void VaultStorage::abort_all_writes() {
     write_buf_chunks_ = 0;
     write_buf_disk_len_ = 0;
     crypto::zeroize(write_batch_buf, sizeof(write_batch_buf));
+}
+
+void VaultStorage::abort_rewrite() {
+    if (!rewrite_active_) return;
+    rewrite_old_file_.close();
+    rewrite_new_file_.close();
+    std::string tmp = data_file_path(rewrite_file_id_, true);
+    SD_MMC.remove(tmp.c_str());
+    rewrite_active_ = false;
+    rewrite_file_id_ = 0;
+    rewrite_old_size_ = 0;
+    rewrite_new_size_ = 0;
+    rewrite_next_chunk_ = 0;
+    rewrite_pending_chunk_ = -1;
+    rewrite_old_chunks_ = 0;
+    rewrite_new_chunks_ = 0;
+    if (rewrite_batch_buf_) {
+        size_t cap = static_cast<size_t>(rewrite_batch_capacity_) * (2 + proto::CHUNK_SIZE + crypto::TAG_LEN);
+        crypto::zeroize(rewrite_batch_buf_, cap);
+        free(rewrite_batch_buf_);
+        rewrite_batch_buf_ = nullptr;
+    }
+    rewrite_batch_len_ = 0;
+    rewrite_batch_chunks_ = 0;
+    rewrite_batch_capacity_ = 0;
+    rewrite_path_.clear();
+    crypto::zeroize(rewrite_base_nonce_, sizeof(rewrite_base_nonce_));
+    crypto::zeroize(rewrite_old_base_nonce_, sizeof(rewrite_old_base_nonce_));
+    crypto::zeroize(rewrite_plain_buf, sizeof(rewrite_plain_buf));
 }
 
 void VaultStorage::adjust_cached_usage(int64_t delta) {
@@ -885,6 +932,7 @@ proto::Status VaultStorage::unlock(const uint8_t* pw, size_t pw_len) {
 }
 
 proto::Status VaultStorage::lock(LockReason reason) {
+    abort_rewrite();
     abort_all_writes();
     close_read_cache();
     gcm_.clear();
@@ -995,6 +1043,7 @@ bool VaultStorage::wipe_dir_recursive(const char* dir_path, bool remove_self) {
 }
 
 proto::Status VaultStorage::format_sd(bool regen_pepper) {
+    abort_rewrite();
     abort_all_writes();
     close_read_cache();
     gcm_.clear();
@@ -1291,6 +1340,7 @@ proto::Status VaultStorage::write_begin(const std::string& path, uint32_t mode,
     if (existing >= 0) {
         if (index_[existing].is_dir) return proto::STATUS_ERR_ALREADY_EXISTS;
         fid = index_[existing].id;
+        if (rewrite_active_ && rewrite_file_id_ == fid) abort_rewrite();
         int old_slot = find_write_slot(fid);
         if (old_slot >= 0) abort_write_slot(old_slot);
     } else {
@@ -1456,6 +1506,317 @@ proto::Status VaultStorage::write_abort(uint32_t file_id) {
     return proto::STATUS_OK;
 }
 
+static uint32_t rewrite_chunk_count(uint32_t size) {
+    return (size + proto::CHUNK_SIZE - 1) / proto::CHUNK_SIZE;
+}
+
+static uint16_t rewrite_chunk_len(uint32_t total_size, uint32_t chunk_idx) {
+    uint32_t rem = total_size - chunk_idx * proto::CHUNK_SIZE;
+    return static_cast<uint16_t>(rem > proto::CHUNK_SIZE ? proto::CHUNK_SIZE : rem);
+}
+
+bool VaultStorage::rewrite_flush_batch() {
+    if (rewrite_batch_len_ == 0) return true;
+    if (!rewrite_batch_buf_) return false;
+    bool ok = rewrite_new_file_.write(rewrite_batch_buf_, rewrite_batch_len_) == rewrite_batch_len_;
+    crypto::zeroize(rewrite_batch_buf_, rewrite_batch_len_);
+    rewrite_batch_len_ = 0;
+    rewrite_batch_chunks_ = 0;
+    return ok;
+}
+
+bool VaultStorage::rewrite_write_chunk_plain(uint32_t chunk_idx, const uint8_t* plain, uint16_t len) {
+    if (!rewrite_batch_buf_ || rewrite_batch_capacity_ == 0) return false;
+    size_t disk_bytes = 2 + static_cast<size_t>(len) + crypto::TAG_LEN;
+    if (rewrite_batch_chunks_ >= rewrite_batch_capacity_ ||
+        rewrite_batch_len_ + disk_bytes > static_cast<size_t>(rewrite_batch_capacity_) * (2 + proto::CHUNK_SIZE + crypto::TAG_LEN)) {
+        if (!rewrite_flush_batch()) return false;
+    }
+    uint8_t nonce[crypto::NONCE_LEN];
+    uint8_t aad[8];
+    make_chunk_nonce(rewrite_base_nonce_, chunk_idx, nonce);
+    make_chunk_aad(rewrite_file_id_, chunk_idx, aad);
+    uint8_t* dst = rewrite_batch_buf_ + rewrite_batch_len_;
+    proto::write_u16_le(dst, len);
+    if (!gcm_.encrypt(nonce, aad, sizeof(aad), plain, len, dst + 2, dst + 2 + len)) {
+        return false;
+    }
+    rewrite_batch_len_ += disk_bytes;
+    rewrite_batch_chunks_++;
+    if (rewrite_batch_chunks_ >= rewrite_batch_capacity_) {
+        return rewrite_flush_batch();
+    }
+    return true;
+}
+
+bool VaultStorage::rewrite_load_old_chunk_plain(uint32_t chunk_idx) {
+    const size_t full_chunk_disk = 2 + proto::CHUNK_SIZE + crypto::TAG_LEN;
+    memset(rewrite_plain_buf, 0, proto::CHUNK_SIZE);
+    if (chunk_idx >= rewrite_old_chunks_) return true;
+    SdActivityLed led(15);
+    size_t seek_pos = 16 + static_cast<size_t>(chunk_idx) * full_chunk_disk;
+    if (rewrite_old_file_.position() != seek_pos && !rewrite_old_file_.seek(seek_pos)) {
+        return false;
+    }
+    uint8_t len_buf[2];
+    if (rewrite_old_file_.read(len_buf, 2) != 2) return false;
+    uint16_t ct_len = proto::read_u16_le(len_buf);
+    if (ct_len > proto::CHUNK_SIZE) return false;
+    size_t to_read = static_cast<size_t>(ct_len) + crypto::TAG_LEN;
+    if (rewrite_old_file_.read(read_io_buf, to_read) != to_read) return false;
+    uint8_t nonce[crypto::NONCE_LEN];
+    uint8_t aad[8];
+    make_chunk_nonce(rewrite_old_base_nonce_, chunk_idx, nonce);
+    make_chunk_aad(rewrite_file_id_, chunk_idx, aad);
+    if (!gcm_.decrypt(nonce, aad, sizeof(aad), read_io_buf, ct_len,
+                      read_io_buf + ct_len, rewrite_plain_buf)) {
+        return false;
+    }
+    return true;
+}
+
+bool VaultStorage::rewrite_finalize_pending() {
+    if (rewrite_pending_chunk_ < 0) return true;
+    uint32_t cidx = static_cast<uint32_t>(rewrite_pending_chunk_);
+    uint16_t target_len = rewrite_chunk_len(rewrite_new_size_, cidx);
+    bool ok = rewrite_write_chunk_plain(cidx, rewrite_plain_buf, target_len);
+    crypto::zeroize(rewrite_plain_buf, sizeof(rewrite_plain_buf));
+    if (!ok) return false;
+    rewrite_next_chunk_ = cidx + 1;
+    rewrite_pending_chunk_ = -1;
+    return true;
+}
+
+bool VaultStorage::rewrite_copy_old_chunk(uint32_t chunk_idx) {
+    if (!rewrite_load_old_chunk_plain(chunk_idx)) return false;
+    uint16_t target_len = rewrite_chunk_len(rewrite_new_size_, chunk_idx);
+    bool ok = rewrite_write_chunk_plain(chunk_idx, rewrite_plain_buf, target_len);
+    crypto::zeroize(rewrite_plain_buf, sizeof(rewrite_plain_buf));
+    return ok;
+}
+
+proto::Status VaultStorage::rewrite_begin(uint32_t file_id, uint32_t new_size,
+                                          uint32_t mode, uint64_t mtime) {
+    if (state_ != proto::STATE_UNLOCKED) return proto::STATUS_ERR_LOCKED;
+    abort_rewrite();
+    int idx = find_entry_by_id(file_id);
+    if (idx < 0) return proto::STATUS_ERR_NOT_FOUND;
+    if (index_[idx].is_dir) return proto::STATUS_ERR_INVALID_ARGS;
+    if (find_write_slot(file_id) >= 0) return proto::STATUS_ERR_INVALID_ARGS;
+    close_read_cache();
+
+    SdActivityLed led;
+    std::string final_path = data_file_path(file_id, false);
+    std::string tmp_path = data_file_path(file_id, true);
+    File old_f = SD_MMC.open(final_path.c_str(), FILE_READ);
+    if (!old_f) return proto::STATUS_ERR_IO;
+    uint8_t hdr[16];
+    if (old_f.read(hdr, 16) != 16 || memcmp(hdr, FILE_MAGIC, 4) != 0) {
+        old_f.close();
+        return proto::STATUS_ERR_IO;
+    }
+    uint8_t old_nonce[crypto::NONCE_LEN];
+    memcpy(old_nonce, hdr + 4, crypto::NONCE_LEN);
+
+    File new_f = SD_MMC.open(tmp_path.c_str(), FILE_WRITE);
+    if (!new_f) {
+        old_f.close();
+        return proto::STATUS_ERR_IO;
+    }
+    uint8_t new_nonce[crypto::NONCE_LEN];
+    crypto::random_bytes(new_nonce, sizeof(new_nonce));
+    memcpy(hdr, FILE_MAGIC, 4);
+    memcpy(hdr + 4, new_nonce, crypto::NONCE_LEN);
+    if (new_f.write(hdr, 16) != 16) {
+        new_f.close();
+        old_f.close();
+        SD_MMC.remove(tmp_path.c_str());
+        return proto::STATUS_ERR_IO;
+    }
+
+    size_t one_chunk = 2 + proto::CHUNK_SIZE + crypto::TAG_LEN;
+    uint8_t cap = proto::WRITE_BATCH_CHUNKS;
+    rewrite_batch_buf_ = static_cast<uint8_t*>(malloc(one_chunk * cap));
+    if (!rewrite_batch_buf_) {
+        cap = 2;
+        rewrite_batch_buf_ = static_cast<uint8_t*>(malloc(one_chunk * cap));
+    }
+    if (!rewrite_batch_buf_) {
+        new_f.close();
+        old_f.close();
+        SD_MMC.remove(tmp_path.c_str());
+        return proto::STATUS_ERR_IO;
+    }
+    rewrite_batch_capacity_ = cap;
+    rewrite_batch_len_ = 0;
+    rewrite_batch_chunks_ = 0;
+
+    rewrite_active_ = true;
+    rewrite_file_id_ = file_id;
+    rewrite_old_size_ = index_[idx].size;
+    rewrite_new_size_ = new_size;
+    rewrite_next_chunk_ = 0;
+    rewrite_pending_chunk_ = -1;
+    rewrite_old_chunks_ = rewrite_chunk_count(rewrite_old_size_);
+    rewrite_new_chunks_ = rewrite_chunk_count(new_size);
+    rewrite_mode_ = mode;
+    rewrite_mtime_ = mtime;
+    rewrite_path_ = index_[idx].path;
+    memcpy(rewrite_base_nonce_, new_nonce, crypto::NONCE_LEN);
+    memcpy(rewrite_old_base_nonce_, old_nonce, crypto::NONCE_LEN);
+    rewrite_old_file_ = old_f;
+    rewrite_new_file_ = new_f;
+    return proto::STATUS_OK;
+}
+
+proto::Status VaultStorage::rewrite_chunk(uint32_t file_id, uint32_t chunk_idx,
+                                          const uint8_t* data, uint16_t len) {
+    if (state_ != proto::STATE_UNLOCKED) return proto::STATUS_ERR_LOCKED;
+    if (!rewrite_active_ || rewrite_file_id_ != file_id) return proto::STATUS_ERR_INVALID_ARGS;
+    if (chunk_idx < rewrite_next_chunk_ || chunk_idx >= rewrite_new_chunks_) {
+        return proto::STATUS_ERR_INVALID_ARGS;
+    }
+    uint16_t expected = rewrite_chunk_len(rewrite_new_size_, chunk_idx);
+    if (len != expected) return proto::STATUS_ERR_INVALID_ARGS;
+    while (rewrite_next_chunk_ < chunk_idx) {
+        if (!rewrite_copy_old_chunk(rewrite_next_chunk_)) {
+            abort_rewrite();
+            return proto::STATUS_ERR_IO;
+        }
+        rewrite_next_chunk_++;
+    }
+    if (!rewrite_write_chunk_plain(chunk_idx, data, len)) {
+        abort_rewrite();
+        return proto::STATUS_ERR_IO;
+    }
+    rewrite_next_chunk_ = chunk_idx + 1;
+    return proto::STATUS_OK;
+}
+
+proto::Status VaultStorage::rewrite_patch(uint32_t file_id, uint32_t chunk_idx,
+                                           uint16_t offset, const uint8_t* data,
+                                           uint16_t len, bool final_for_chunk) {
+    if (state_ != proto::STATE_UNLOCKED) return proto::STATUS_ERR_LOCKED;
+    if (!rewrite_active_ || rewrite_file_id_ != file_id) return proto::STATUS_ERR_INVALID_ARGS;
+    if (chunk_idx < rewrite_next_chunk_ || chunk_idx >= rewrite_new_chunks_) {
+        return proto::STATUS_ERR_INVALID_ARGS;
+    }
+    uint16_t target_len = rewrite_chunk_len(rewrite_new_size_, chunk_idx);
+    if (static_cast<uint32_t>(offset) + len > target_len) {
+        return proto::STATUS_ERR_INVALID_ARGS;
+    }
+    if (rewrite_pending_chunk_ >= 0 &&
+        static_cast<uint32_t>(rewrite_pending_chunk_) != chunk_idx) {
+        if (!rewrite_finalize_pending()) {
+            abort_rewrite();
+            return proto::STATUS_ERR_IO;
+        }
+    }
+    if (rewrite_pending_chunk_ < 0) {
+        while (rewrite_next_chunk_ < chunk_idx) {
+            if (!rewrite_copy_old_chunk(rewrite_next_chunk_)) {
+                abort_rewrite();
+                return proto::STATUS_ERR_IO;
+            }
+            rewrite_next_chunk_++;
+        }
+        if (!rewrite_load_old_chunk_plain(chunk_idx)) {
+            abort_rewrite();
+            return proto::STATUS_ERR_IO;
+        }
+        rewrite_pending_chunk_ = static_cast<int32_t>(chunk_idx);
+    }
+    if (len > 0) {
+        memcpy(rewrite_plain_buf + offset, data, len);
+    }
+    if (final_for_chunk) {
+        if (!rewrite_finalize_pending()) {
+            abort_rewrite();
+            return proto::STATUS_ERR_IO;
+        }
+    }
+    return proto::STATUS_OK;
+}
+
+proto::Status VaultStorage::rewrite_end(uint32_t file_id) {
+    if (state_ != proto::STATE_UNLOCKED) return proto::STATUS_ERR_LOCKED;
+    if (!rewrite_active_ || rewrite_file_id_ != file_id) return proto::STATUS_ERR_INVALID_ARGS;
+    if (rewrite_pending_chunk_ >= 0) {
+        if (!rewrite_finalize_pending()) {
+            abort_rewrite();
+            return proto::STATUS_ERR_IO;
+        }
+    }
+    while (rewrite_next_chunk_ < rewrite_new_chunks_) {
+        if (!rewrite_copy_old_chunk(rewrite_next_chunk_)) {
+            abort_rewrite();
+            return proto::STATUS_ERR_IO;
+        }
+        rewrite_next_chunk_++;
+    }
+    if (!rewrite_flush_batch()) {
+        abort_rewrite();
+        return proto::STATUS_ERR_IO;
+    }
+
+    SdActivityLed led;
+    rewrite_new_file_.flush();
+    rewrite_new_file_.close();
+    rewrite_old_file_.close();
+    std::string tmp_path = data_file_path(file_id, true);
+    std::string final_path = data_file_path(file_id, false);
+    if (SD_MMC.exists(final_path.c_str())) {
+        SD_MMC.remove(final_path.c_str());
+    }
+    if (!SD_MMC.rename(tmp_path.c_str(), final_path.c_str())) {
+        abort_rewrite();
+        return proto::STATUS_ERR_IO;
+    }
+
+    int idx = find_entry_by_id(file_id);
+    if (idx < 0) {
+        abort_rewrite();
+        return proto::STATUS_ERR_NOT_FOUND;
+    }
+    uint64_t old_disk = estimate_encrypted_size(index_[idx].size);
+    uint64_t new_disk = estimate_encrypted_size(rewrite_new_size_);
+    index_[idx].size = rewrite_new_size_;
+    index_[idx].mode = rewrite_mode_;
+    index_[idx].mtime = rewrite_mtime_;
+    adjust_cached_usage(static_cast<int64_t>(new_disk) - static_cast<int64_t>(old_disk));
+
+    rewrite_active_ = false;
+    rewrite_file_id_ = 0;
+    rewrite_old_size_ = 0;
+    rewrite_new_size_ = 0;
+    rewrite_next_chunk_ = 0;
+    rewrite_pending_chunk_ = -1;
+    rewrite_old_chunks_ = 0;
+    rewrite_new_chunks_ = 0;
+    if (rewrite_batch_buf_) {
+        size_t cap = static_cast<size_t>(rewrite_batch_capacity_) * (2 + proto::CHUNK_SIZE + crypto::TAG_LEN);
+        crypto::zeroize(rewrite_batch_buf_, cap);
+        free(rewrite_batch_buf_);
+        rewrite_batch_buf_ = nullptr;
+    }
+    rewrite_batch_len_ = 0;
+    rewrite_batch_chunks_ = 0;
+    rewrite_batch_capacity_ = 0;
+    rewrite_path_.clear();
+    crypto::zeroize(rewrite_base_nonce_, sizeof(rewrite_base_nonce_));
+    crypto::zeroize(rewrite_old_base_nonce_, sizeof(rewrite_old_base_nonce_));
+    crypto::zeroize(rewrite_plain_buf, sizeof(rewrite_plain_buf));
+
+    return save_index() ? proto::STATUS_OK : proto::STATUS_ERR_IO;
+}
+
+proto::Status VaultStorage::rewrite_abort(uint32_t file_id) {
+    if (state_ != proto::STATE_UNLOCKED) return proto::STATUS_ERR_LOCKED;
+    if (rewrite_active_ && rewrite_file_id_ != file_id) return proto::STATUS_ERR_INVALID_ARGS;
+    abort_rewrite();
+    return proto::STATUS_OK;
+}
+
 proto::Status VaultStorage::mkdir_entry(const std::string& path, uint32_t mode, uint64_t mtime) {
     if (state_ != proto::STATE_UNLOCKED) return proto::STATUS_ERR_LOCKED;
     if (!is_valid_vault_path(path)) return proto::STATUS_ERR_INVALID_ARGS;
@@ -1477,6 +1838,9 @@ proto::Status VaultStorage::delete_entry(const std::string& path) {
     int idx = find_entry_by_path(path);
     if (idx < 0) return proto::STATUS_ERR_NOT_FOUND;
 
+    if (!index_[idx].is_dir && rewrite_active_ && rewrite_file_id_ == index_[idx].id) {
+        abort_rewrite();
+    }
     if (index_[idx].is_dir) {
         std::string prefix = path + "/";
         for (const auto& e : index_) {
@@ -1603,6 +1967,7 @@ proto::Status VaultStorage::delete_volume(const std::string& vol_id) {
     int vidx = find_volume_by_id(vol_id);
     if (vidx < 0) return proto::STATUS_ERR_NOT_FOUND;
 
+    abort_rewrite();
     abort_all_writes();
     close_read_cache();
 

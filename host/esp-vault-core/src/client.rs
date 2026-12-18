@@ -2,6 +2,7 @@ use crate::error::{Result, VaultError};
 use crate::protocol::{
     crc32_frame, encode_frame, parse_index_plain, status_to_error, Command, DeviceInfo,
     DeviceStatus, ParsedIndex, VaultState, CAP_BATCH_READ, CAP_FAST_BAUD, CAP_MULTI_WRITE,
+    CAP_READ_RANGE, CAP_REWRITE,
     CHUNK_SIZE, DEFAULT_BAUD, FAST_BAUD, MAX_PAYLOAD, READ_BATCH_CHUNKS, SYNC_0, SYNC_1,
 };
 use serialport::SerialPort;
@@ -213,6 +214,7 @@ impl VaultClient {
                 | Command::ListIndex
                 | Command::ReadChunk
                 | Command::ReadChunks
+                | Command::ReadRange
                 | Command::WriteChunk
                 | Command::WriteAbort
                 | Command::Setattr
@@ -740,6 +742,39 @@ impl VaultClient {
         }
     }
 
+    /// Reads a byte range inside a single encrypted chunk. Firmware decrypts the
+    /// whole chunk but transmits only the requested slice, making small random reads
+    /// dramatically faster over the UART. Falls back to READ_CHUNK on old firmware.
+    pub fn read_range(
+        &mut self,
+        file_id: u32,
+        chunk_idx: u32,
+        offset: usize,
+        len: usize,
+    ) -> Result<(Vec<u8>, usize, bool)> {
+        if len == 0 {
+            return Ok((Vec::new(), 0, false));
+        }
+        if self.capabilities & CAP_READ_RANGE == 0 || offset >= CHUNK_SIZE || offset + len > CHUNK_SIZE {
+            let (chunk, total, is_last) = self.read_chunk(file_id, chunk_idx)?;
+            let end = (offset + len).min(chunk.len());
+            let slice = if offset < end { chunk[offset..end].to_vec() } else { Vec::new() };
+            return Ok((slice, total, is_last));
+        }
+        let mut req = [0u8; 12];
+        req[0..4].copy_from_slice(&file_id.to_le_bytes());
+        req[4..8].copy_from_slice(&chunk_idx.to_le_bytes());
+        req[8..10].copy_from_slice(&(offset as u16).to_le_bytes());
+        req[10..12].copy_from_slice(&(len as u16).to_le_bytes());
+        let p = self.send_and_recv(Command::ReadRange, &req, Duration::from_secs(4))?;
+        if p.len() < 5 {
+            return Err(VaultError::MalformedResponse("Short READ_RANGE".into()));
+        }
+        let total_size = u32::from_le_bytes(p[0..4].try_into().unwrap()) as usize;
+        let is_last = p[4] != 0;
+        Ok((p[5..].to_vec(), total_size, is_last))
+    }
+
     pub fn read_file(&mut self, file_id: u32) -> Result<Vec<u8>> {
         let mut data = Vec::new();
         let mut chunk_idx = 0u32;
@@ -816,6 +851,87 @@ impl VaultClient {
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// Re-encrypts an existing file on the device with a fresh base nonce while applying
+    /// sparse host patches (chunk_idx, offset_in_chunk, bytes) in ascending chunk order.
+    /// Unchanged chunks are copied locally on the SD card, avoiding UART roundtrips.
+    pub fn rewrite_file(
+        &mut self,
+        file_id: u32,
+        new_size: u32,
+        mode: u32,
+        mtime: u64,
+        patches: &[(u32, usize, Vec<u8>)],
+    ) -> Result<()> {
+        if self.capabilities & CAP_REWRITE == 0 {
+            return Err(VaultError::DeviceIo);
+        }
+        let mut begin = [0u8; 20];
+        begin[0..4].copy_from_slice(&file_id.to_le_bytes());
+        begin[4..8].copy_from_slice(&new_size.to_le_bytes());
+        begin[8..12].copy_from_slice(&mode.to_le_bytes());
+        begin[12..20].copy_from_slice(&mtime.to_le_bytes());
+        if let Err(e) = self.send_and_recv(Command::RewriteBegin, &begin, Duration::from_secs(20)) {
+            let _ = self.send_and_recv(
+                Command::RewriteAbort,
+                &file_id.to_le_bytes(),
+                Duration::from_secs(5),
+            );
+            return Err(e);
+        }
+        let total_chunks = ((new_size as usize) + CHUNK_SIZE - 1) / CHUNK_SIZE;
+        let mut result: Result<()> = Ok(());
+        for (i, (chunk_idx, offset, buf)) in patches.iter().enumerate() {
+            let ci = *chunk_idx as usize;
+            if ci >= total_chunks || *offset + buf.len() > CHUNK_SIZE || buf.is_empty() {
+                result = Err(VaultError::DeviceIo);
+                break;
+            }
+            let chunk_len = if ci + 1 == total_chunks {
+                new_size as usize - ci * CHUNK_SIZE
+            } else {
+                CHUNK_SIZE
+            };
+            if *offset + buf.len() > chunk_len {
+                result = Err(VaultError::DeviceIo);
+                break;
+            }
+            let last_for_chunk = patches
+                .get(i + 1)
+                .map(|(next_idx, _, _)| *next_idx != *chunk_idx)
+                .unwrap_or(true);
+            let mut req = Vec::with_capacity(13 + buf.len());
+            req.extend_from_slice(&file_id.to_le_bytes());
+            req.extend_from_slice(&chunk_idx.to_le_bytes());
+            req.extend_from_slice(&(*offset as u16).to_le_bytes());
+            req.extend_from_slice(&(buf.len() as u16).to_le_bytes());
+            req.push(if last_for_chunk { 1 } else { 0 });
+            req.extend_from_slice(buf);
+            if let Err(e) =
+                self.send_and_recv(Command::RewritePatch, &req, Duration::from_secs(600))
+            {
+                result = Err(e);
+                break;
+            }
+        }
+        if result.is_ok() {
+            result = self
+                .send_and_recv(
+                    Command::RewriteEnd,
+                    &file_id.to_le_bytes(),
+                    Duration::from_secs(600),
+                )
+                .map(|_| ());
+        }
+        if result.is_err() {
+            let _ = self.send_and_recv(
+                Command::RewriteAbort,
+                &file_id.to_le_bytes(),
+                Duration::from_secs(10),
+            );
+        }
+        result
     }
 
     pub fn write_file(&mut self, path: &str, mode: u32, mtime: u64, data: &[u8]) -> Result<u32> {

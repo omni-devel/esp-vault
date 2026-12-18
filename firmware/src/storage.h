@@ -74,6 +74,12 @@ public:
                                      const uint8_t* data, uint16_t len);
     proto::Status write_end(uint32_t file_id, uint32_t total_size);
     proto::Status write_abort(uint32_t file_id);
+    proto::Status rewrite_begin(uint32_t file_id, uint32_t new_size, uint32_t mode, uint64_t mtime);
+    proto::Status rewrite_chunk(uint32_t file_id, uint32_t chunk_idx, const uint8_t* data, uint16_t len);
+    proto::Status rewrite_patch(uint32_t file_id, uint32_t chunk_idx, uint16_t offset,
+                                const uint8_t* data, uint16_t len, bool final_for_chunk);
+    proto::Status rewrite_end(uint32_t file_id);
+    proto::Status rewrite_abort(uint32_t file_id);
 
     proto::Status mkdir_entry(const std::string& path, uint32_t mode, uint64_t mtime);
     proto::Status delete_entry(const std::string& path);
@@ -121,6 +127,28 @@ private:
     uint16_t write_buf_chunks_;
     size_t write_buf_disk_len_;
 
+    // Device-side full-file rekey/rewrite with host patch chunks (preserves EVF1 format,
+    // avoids sending unchanged chunks over UART for random writes).
+    bool rewrite_active_;
+    uint32_t rewrite_file_id_;
+    uint32_t rewrite_old_size_;
+    uint32_t rewrite_new_size_;
+    uint32_t rewrite_next_chunk_;
+    int32_t rewrite_pending_chunk_;
+    uint32_t rewrite_old_chunks_;
+    uint32_t rewrite_new_chunks_;
+    uint8_t* rewrite_batch_buf_;
+    size_t rewrite_batch_len_;
+    uint8_t rewrite_batch_chunks_;
+    uint8_t rewrite_batch_capacity_;
+    uint32_t rewrite_mode_;
+    uint64_t rewrite_mtime_;
+    std::string rewrite_path_;
+    uint8_t rewrite_base_nonce_[crypto::NONCE_LEN];
+    uint8_t rewrite_old_base_nonce_[crypto::NONCE_LEN];
+    File rewrite_old_file_;
+    File rewrite_new_file_;
+
     // Cached read handle for fast sequential chunk reads
     bool read_active_;
     uint32_t read_file_id_;
@@ -142,6 +170,12 @@ private:
     void clear_write_slot_state(int slot);
     void abort_write_slot(int slot);
     void abort_all_writes();
+    void abort_rewrite();
+    bool rewrite_write_chunk_plain(uint32_t chunk_idx, const uint8_t* plain, uint16_t len);
+    bool rewrite_flush_batch();
+    bool rewrite_load_old_chunk_plain(uint32_t chunk_idx);
+    bool rewrite_finalize_pending();
+    bool rewrite_copy_old_chunk(uint32_t chunk_idx);
     void close_read_cache();
     bool read_vault_header(crypto::VaultHeader& out_hdr);
     bool write_vault_header(const crypto::VaultHeader& hdr);

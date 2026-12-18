@@ -15,6 +15,8 @@ pub const READ_BATCH_CHUNKS: usize = 6;
 pub const CAP_FAST_BAUD: u32 = 1 << 0;
 pub const CAP_BATCH_READ: u32 = 1 << 1;
 pub const CAP_MULTI_WRITE: u32 = 1 << 2;
+pub const CAP_READ_RANGE: u32 = 1 << 3;
+pub const CAP_REWRITE: u32 = 1 << 4;
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,6 +41,7 @@ pub enum Command {
     WriteEnd = 0x24,
     WriteAbort = 0x2C,
     ReadChunks = 0x2E,
+    ReadRange = 0x2F,
     Mkdir = 0x25,
     Delete = 0x26,
     Rename = 0x27,
@@ -50,6 +53,11 @@ pub enum Command {
     OtaBegin = 0x30,
     OtaChunk = 0x31,
     OtaEnd = 0x32,
+    RewriteBegin = 0x33,
+    RewriteChunk = 0x34,
+    RewriteEnd = 0x35,
+    RewriteAbort = 0x36,
+    RewritePatch = 0x37,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

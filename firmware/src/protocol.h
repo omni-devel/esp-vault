@@ -17,6 +17,8 @@ constexpr uint8_t READ_BATCH_CHUNKS = 6;
 constexpr uint32_t CAP_FAST_BAUD   = 1u << 0;
 constexpr uint32_t CAP_BATCH_READ  = 1u << 1;
 constexpr uint32_t CAP_MULTI_WRITE = 1u << 2;
+constexpr uint32_t CAP_READ_RANGE  = 1u << 3;
+constexpr uint32_t CAP_REWRITE     = 1u << 4;
 
 enum Cmd : uint8_t {
     CMD_PING            = 0x01,
@@ -39,6 +41,7 @@ enum Cmd : uint8_t {
     CMD_WRITE_END       = 0x24,
     CMD_WRITE_ABORT     = 0x2C,
     CMD_READ_CHUNKS     = 0x2E,
+    CMD_READ_RANGE      = 0x2F,
     CMD_MKDIR           = 0x25,
     CMD_DELETE          = 0x26,
     CMD_RENAME          = 0x27,
@@ -51,6 +54,11 @@ enum Cmd : uint8_t {
     CMD_OTA_BEGIN       = 0x30,
     CMD_OTA_CHUNK       = 0x31,
     CMD_OTA_END         = 0x32,
+    CMD_REWRITE_BEGIN   = 0x33,
+    CMD_REWRITE_CHUNK   = 0x34,
+    CMD_REWRITE_END     = 0x35,
+    CMD_REWRITE_ABORT   = 0x36,
+    CMD_REWRITE_PATCH   = 0x37,
 };
 
 enum Status : uint8_t {

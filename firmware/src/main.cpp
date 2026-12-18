@@ -14,7 +14,7 @@ static VaultStorage vault;
 static proto::Frame rx_frame;
 static uint8_t tx_buf[proto::MAX_PAYLOAD];
 
-static const char* FW_VERSION = "2.1.4";
+static const char* FW_VERSION = "2.1.5";
 static const char* BOARD_NAME = "ESP32-CAM-AI-Thinker";
 
 // Native brick-proof USB Serial OTA state (strictly gated by physical 5s button hold!)

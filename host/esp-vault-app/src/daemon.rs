@@ -501,7 +501,7 @@ fn query_device(client: &Arc<Mutex<VaultClient>>) -> Option<(DeviceStatus, Parse
     let mut c = client.lock();
     let st = c.get_status().ok()?;
     let parsed = if st.state == VaultState::Unlocked {
-        c.list_index().unwrap_or_default()
+        c.list_index().ok()?
     } else {
         ParsedIndex::default()
     };
@@ -525,11 +525,19 @@ fn prepare_client(mut client: VaultClient) -> (VaultClient, Option<DeviceStatus>
         }
         std::thread::sleep(Duration::from_millis(250));
     }
-    let parsed = if status.as_ref().map(|s| s.state) == Some(VaultState::Unlocked) {
-        client.list_index().unwrap_or_default()
-    } else {
-        ParsedIndex::default()
-    };
+    let mut parsed = ParsedIndex::default();
+    if status.as_ref().map(|s| s.state) == Some(VaultState::Unlocked) {
+        match client.list_index() {
+            Ok(p) => parsed = p,
+            Err(e) => {
+                log::warn!(
+                    "Failed to read vault index during connect ({}); will retry in background",
+                    e
+                );
+                status = None;
+            }
+        }
+    }
     (client, status, parsed)
 }
 
@@ -732,16 +740,32 @@ fn process_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) -> IpcRespo
             // Run PBKDF2 on ESP32 WITHOUT holding DaemonState mutex!
             let res = client.lock().unlock(&password);
             password.zeroize();
-            let queried = query_device(&client);
+            let queried = if res.is_ok() {
+                query_device(&client)
+            } else {
+                None
+            };
 
             let mut st = state.lock();
-            if let Some((dev_st, parsed)) = queried {
-                st.device_status = Some(dev_st);
-                st.volumes = parsed.volumes;
-                st.entries = parsed.entries;
-            }
             match res {
                 Ok(()) => {
+                    let Some((dev_st, parsed)) = queried else {
+                        return IpcResponse::Err {
+                            error: "Vault unlocked on ESP32, but reading the encrypted index failed (device may have reset).".into(),
+                        };
+                    };
+                    if dev_st.state != VaultState::Unlocked {
+                        st.device_status = Some(dev_st);
+                        st.volumes.clear();
+                        st.entries.clear();
+                        return IpcResponse::Err {
+                            error: "ESP32 reset or locked while transferring the vault index; mounts were left untouched.".into(),
+                        };
+                    }
+                    st.device_status = Some(dev_st);
+                    st.volumes = parsed.volumes;
+                    st.entries = parsed.entries;
+
                     // Legacy fallback if caller passed a single mount_point and there is 1 unmapped volume
                     if let Some(mp) = mount_point {
                         let mp_trim = mp.trim();

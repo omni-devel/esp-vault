@@ -51,7 +51,6 @@ VaultStorage::VaultStorage()
       sd_total_bytes_(0),
       sd_used_bytes_(0),
       next_id_(1),
-      index_cache_valid_(false),
       write_active_(false),
       write_file_id_(0),
       write_mode_(0600),
@@ -63,15 +62,6 @@ VaultStorage::VaultStorage()
     crypto::zeroize(dek_, sizeof(dek_));
     crypto::zeroize(write_base_nonce_, sizeof(write_base_nonce_));
     crypto::zeroize(read_base_nonce_, sizeof(read_base_nonce_));
-}
-
-void VaultStorage::clear_index_cache() {
-    if (!index_cache_.empty()) {
-        crypto::zeroize(index_cache_.data(), index_cache_.size());
-        index_cache_.clear();
-        index_cache_.shrink_to_fit();
-    }
-    index_cache_valid_ = false;
 }
 
 void VaultStorage::adjust_cached_usage(int64_t delta) {
@@ -253,172 +243,351 @@ int VaultStorage::find_volume_by_id(const std::string& vol_id) const {
     return -1;
 }
 
-std::vector<uint8_t> VaultStorage::serialize_index_plain() const {
-    std::vector<uint8_t> out;
-    out.reserve(16 + volumes_.size() * 40 + index_.size() * 56);
+namespace {
 
-    // EVI2: magic(4) + next_id(4) + vol_count(4) + volumes[] + entry_count(4) + entries[]
-    out.insert(out.end(), INDEX_MAGIC_V2, INDEX_MAGIC_V2 + 4);
-    uint8_t buf8[8];
-    proto::write_u32_le(buf8, next_id_);
-    out.insert(out.end(), buf8, buf8 + 4);
-    proto::write_u32_le(buf8, static_cast<uint32_t>(volumes_.size()));
-    out.insert(out.end(), buf8, buf8 + 4);
+constexpr size_t INDEX_STREAM_CHUNK = 256;
 
-    for (const auto& v : volumes_) {
+// Writes index bytes directly into the requested [start, end) window of the caller's buffer.
+struct IndexSliceSink {
+    uint8_t* buf;
+    uint32_t start;
+    uint32_t end;
+    uint32_t pos;
+
+    void write(const uint8_t* data, size_t len) {
+        if (len == 0) return;
+        uint32_t seg_start = pos;
+        uint32_t seg_end = pos + static_cast<uint32_t>(len);
+        pos = seg_end;
+        if (seg_end <= start || seg_start >= end) return;
+        uint32_t from = (start > seg_start) ? (start - seg_start) : 0;
+        uint32_t to = (end < seg_end) ? (end - seg_start) : static_cast<uint32_t>(len);
+        if (to > from) {
+            memcpy(buf + (seg_start + from - start), data + from, to - from);
+        }
+    }
+    void write_u8(uint8_t v) { write(&v, 1); }
+    void write_u16(uint16_t v) { uint8_t b[2]; proto::write_u16_le(b, v); write(b, 2); }
+    void write_u32(uint32_t v) { uint8_t b[4]; proto::write_u32_le(b, v); write(b, 4); }
+    void write_u64(uint64_t v) { uint8_t b[8]; proto::write_u64_le(b, v); write(b, 8); }
+};
+
+// EVI2: magic(4) + next_id(4) + vol_count(4) + volumes[] + entry_count(4) + entries[]
+template <typename Sink>
+void emit_index_plain(const std::vector<VaultVolume>& volumes,
+                      const std::vector<VaultEntry>& entries,
+                      uint32_t next_id,
+                      Sink& sink) {
+    static const uint8_t magic[4] = {'E','V','I','2'};
+    sink.write(magic, 4);
+    sink.write_u32(next_id);
+    sink.write_u32(static_cast<uint32_t>(volumes.size()));
+    for (const auto& v : volumes) {
         uint16_t ilen = static_cast<uint16_t>(v.id.size());
-        proto::write_u16_le(buf8, ilen);
-        out.insert(out.end(), buf8, buf8 + 2);
-        out.insert(out.end(), v.id.begin(), v.id.end());
-
+        sink.write_u16(ilen);
+        sink.write(reinterpret_cast<const uint8_t*>(v.id.data()), ilen);
         uint16_t llen = static_cast<uint16_t>(v.label.size());
-        proto::write_u16_le(buf8, llen);
-        out.insert(out.end(), buf8, buf8 + 2);
-        out.insert(out.end(), v.label.begin(), v.label.end());
+        sink.write_u16(llen);
+        sink.write(reinterpret_cast<const uint8_t*>(v.label.data()), llen);
     }
-
-    proto::write_u32_le(buf8, static_cast<uint32_t>(index_.size()));
-    out.insert(out.end(), buf8, buf8 + 4);
-
-    for (const auto& e : index_) {
-        proto::write_u32_le(buf8, e.id);
-        out.insert(out.end(), buf8, buf8 + 4);
-        out.push_back(e.is_dir ? 1 : 0);
-        proto::write_u32_le(buf8, e.mode);
-        out.insert(out.end(), buf8, buf8 + 4);
-        proto::write_u32_le(buf8, e.size);
-        out.insert(out.end(), buf8, buf8 + 4);
-        proto::write_u64_le(buf8, e.mtime);
-        out.insert(out.end(), buf8, buf8 + 8);
+    sink.write_u32(static_cast<uint32_t>(entries.size()));
+    for (const auto& e : entries) {
+        sink.write_u32(e.id);
+        sink.write_u8(e.is_dir ? 1 : 0);
+        sink.write_u32(e.mode);
+        sink.write_u32(e.size);
+        sink.write_u64(e.mtime);
         uint16_t plen = static_cast<uint16_t>(e.path.size());
-        proto::write_u16_le(buf8, plen);
-        out.insert(out.end(), buf8, buf8 + 2);
-        out.insert(out.end(), e.path.begin(), e.path.end());
+        sink.write_u16(plen);
+        sink.write(reinterpret_cast<const uint8_t*>(e.path.data()), plen);
     }
-    return out;
 }
 
-bool VaultStorage::deserialize_index_plain(const uint8_t* buf, size_t len, bool& out_migrated) {
-    out_migrated = false;
-    if (len < 12) return false;
+uint64_t index_plain_size(const std::vector<VaultVolume>& volumes,
+                          const std::vector<VaultEntry>& entries) {
+    uint64_t n = 4 + 4 + 4 + 4;
+    for (const auto& v : volumes) {
+        n += 2 + v.id.size() + 2 + v.label.size();
+    }
+    for (const auto& e : entries) {
+        n += 4 + 1 + 4 + 4 + 8 + 2 + e.path.size();
+    }
+    return n;
+}
 
-    bool is_v2 = (memcmp(buf, INDEX_MAGIC_V2, 4) == 0);
-    bool is_v1 = (memcmp(buf, INDEX_MAGIC_V1, 4) == 0);
-    if (!is_v2 && !is_v1) {
-        return false;
+// Streams encrypted index plaintext into a file using fixed-size buffers (no heap allocation).
+struct IndexEncryptSink {
+    File* f;
+    crypto::AesGcmSession* gcm;
+    uint8_t plain_buf[INDEX_STREAM_CHUNK];
+    uint8_t cipher_buf[INDEX_STREAM_CHUNK];
+    size_t used = 0;
+    bool ok = true;
+
+    void flush_full_block() {
+        if (!ok || used == 0) return;
+        if (!gcm->encrypt_stream_update(plain_buf, used, cipher_buf)) {
+            ok = false;
+            return;
+        }
+        if (f->write(cipher_buf, used) != used) {
+            ok = false;
+            return;
+        }
+        crypto::zeroize(plain_buf, used);
+        crypto::zeroize(cipher_buf, used);
+        used = 0;
     }
 
-    size_t o = 4;
-    uint32_t nid = proto::read_u32_le(buf + o); o += 4;
+    void write(const uint8_t* data, size_t len) {
+        if (!ok) return;
+        while (len > 0) {
+            size_t space = sizeof(plain_buf) - used;
+            size_t take = (len < space) ? len : space;
+            memcpy(plain_buf + used, data, take);
+            used += take;
+            data += take;
+            len -= take;
+            if (used == sizeof(plain_buf)) {
+                flush_full_block();
+                if (!ok) return;
+            }
+        }
+    }
+    void write_u8(uint8_t v) { write(&v, 1); }
+    void write_u16(uint16_t v) { uint8_t b[2]; proto::write_u16_le(b, v); write(b, 2); }
+    void write_u32(uint32_t v) { uint8_t b[4]; proto::write_u32_le(b, v); write(b, 4); }
+    void write_u64(uint64_t v) { uint8_t b[8]; proto::write_u64_le(b, v); write(b, 8); }
 
-    std::vector<VaultVolume> parsed_vols;
+    bool finish(uint8_t out_tag[crypto::TAG_LEN]) {
+        if (!ok) {
+            wipe();
+            return false;
+        }
+        if (used > 0) {
+            if (!gcm->encrypt_stream_update(plain_buf, used, cipher_buf)) {
+                ok = false;
+                wipe();
+                return false;
+            }
+            if (f->write(cipher_buf, used) != used) {
+                ok = false;
+                wipe();
+                return false;
+            }
+            crypto::zeroize(plain_buf, used);
+            crypto::zeroize(cipher_buf, used);
+            used = 0;
+        }
+        if (!gcm->encrypt_stream_finish(out_tag)) {
+            ok = false;
+            wipe();
+            return false;
+        }
+        wipe();
+        return true;
+    }
+
+    void wipe() {
+        crypto::zeroize(plain_buf, sizeof(plain_buf));
+        crypto::zeroize(cipher_buf, sizeof(cipher_buf));
+        used = 0;
+    }
+};
+
+// Incrementally decrypts and reads index bytes from SD without holding the whole index in RAM.
+struct IndexDecryptReader {
+    File* f;
+    crypto::AesGcmSession* gcm;
+    size_t ct_remaining;
+    uint8_t ct_buf[INDEX_STREAM_CHUNK];
+    uint8_t pt_buf[INDEX_STREAM_CHUNK];
+    size_t pos = 0;
+    size_t len = 0;
+    bool ok = true;
+
+    bool fill() {
+        if (!ok) return false;
+        if (pos < len) return true;
+        if (ct_remaining == 0) {
+            ok = false;
+            return false;
+        }
+        size_t want = (ct_remaining < sizeof(ct_buf)) ? ct_remaining : sizeof(ct_buf);
+        if (f->read(ct_buf, want) != want) {
+            ok = false;
+            return false;
+        }
+        ct_remaining -= want;
+        if (!gcm->decrypt_stream_update(ct_buf, want, pt_buf)) {
+            ok = false;
+            return false;
+        }
+        pos = 0;
+        len = want;
+        return true;
+    }
+
+    bool read_bytes(uint8_t* out, size_t n) {
+        while (n > 0) {
+            if (pos >= len) {
+                if (!fill()) return false;
+            }
+            size_t take = (n < (len - pos)) ? n : (len - pos);
+            memcpy(out, pt_buf + pos, take);
+            pos += take;
+            out += take;
+            n -= take;
+        }
+        return true;
+    }
+    bool read_u8(uint8_t& v) { return read_bytes(&v, 1); }
+    bool read_u16(uint16_t& v) {
+        uint8_t b[2];
+        if (!read_bytes(b, 2)) return false;
+        v = proto::read_u16_le(b);
+        return true;
+    }
+    bool read_u32(uint32_t& v) {
+        uint8_t b[4];
+        if (!read_bytes(b, 4)) return false;
+        v = proto::read_u32_le(b);
+        return true;
+    }
+    bool read_u64(uint64_t& v) {
+        uint8_t b[8];
+        if (!read_bytes(b, 8)) return false;
+        v = proto::read_u64_le(b);
+        return true;
+    }
+    bool read_string(std::string& out, uint16_t n) {
+        if (n > 1024) return false;
+        out.resize(n);
+        if (n == 0) return true;
+        return read_bytes(reinterpret_cast<uint8_t*>(&out[0]), n);
+    }
+    bool drain_remaining() {
+        if (!ok) return false;
+        pos = len;
+        while (ct_remaining > 0) {
+            size_t want = (ct_remaining < sizeof(ct_buf)) ? ct_remaining : sizeof(ct_buf);
+            if (f->read(ct_buf, want) != want) {
+                ok = false;
+                return false;
+            }
+            ct_remaining -= want;
+            if (!gcm->decrypt_stream_update(ct_buf, want, pt_buf)) {
+                ok = false;
+                return false;
+            }
+        }
+        return ok;
+    }
+    void wipe() {
+        crypto::zeroize(ct_buf, sizeof(ct_buf));
+        crypto::zeroize(pt_buf, sizeof(pt_buf));
+    }
+};
+
+bool parse_index_stream(IndexDecryptReader& r,
+                        std::vector<VaultVolume>& parsed_vols,
+                        std::vector<VaultEntry>& parsed,
+                        uint32_t& out_next_id,
+                        bool& out_is_v1) {
+    out_is_v1 = false;
+    uint8_t magic[4];
+    if (!r.read_bytes(magic, 4)) return false;
+
+    bool is_v2 = (memcmp(magic, INDEX_MAGIC_V2, 4) == 0);
+    bool is_v1 = (memcmp(magic, INDEX_MAGIC_V1, 4) == 0);
+    if (!is_v2 && !is_v1) return false;
+    out_is_v1 = is_v1;
+
+    uint32_t nid = 0;
+    if (!r.read_u32(nid)) return false;
+
     if (is_v2) {
-        if (o + 4 > len) return false;
-        uint32_t vcnt = proto::read_u32_le(buf + o); o += 4;
-        if (vcnt > 256) return false;
-        parsed_vols.reserve(vcnt);
+        uint32_t vcnt = 0;
+        if (!r.read_u32(vcnt) || vcnt > 256) return false;
         for (uint32_t i = 0; i < vcnt; ++i) {
-            if (o + 2 > len) return false;
-            uint16_t ilen = proto::read_u16_le(buf + o); o += 2;
-            if (o + ilen + 2 > len) return false;
+            uint16_t ilen = 0;
+            if (!r.read_u16(ilen)) return false;
             VaultVolume v;
-            v.id.assign(reinterpret_cast<const char*>(buf + o), ilen);
-            o += ilen;
-            uint16_t llen = proto::read_u16_le(buf + o); o += 2;
-            if (o + llen > len) return false;
-            v.label.assign(reinterpret_cast<const char*>(buf + o), llen);
-            o += llen;
+            if (!r.read_string(v.id, ilen)) return false;
+            uint16_t llen = 0;
+            if (!r.read_u16(llen)) return false;
+            if (!r.read_string(v.label, llen)) return false;
             parsed_vols.push_back(std::move(v));
         }
     }
 
-    if (o + 4 > len) return false;
-    uint32_t cnt = proto::read_u32_le(buf + o); o += 4;
-
-    std::vector<VaultEntry> parsed;
-    parsed.reserve(min<uint32_t>(cnt, 4096));
+    uint32_t cnt = 0;
+    if (!r.read_u32(cnt) || cnt > 65535) return false;
+    parsed.reserve(cnt <= 512 ? cnt : 512);
 
     for (uint32_t i = 0; i < cnt; ++i) {
-        if (o + 23 > len) return false;
         VaultEntry e;
-        e.id = proto::read_u32_le(buf + o); o += 4;
-        e.is_dir = (buf[o++] != 0);
-        e.mode = proto::read_u32_le(buf + o); o += 4;
-        e.size = proto::read_u32_le(buf + o); o += 4;
-        e.mtime = proto::read_u64_le(buf + o); o += 8;
-        uint16_t plen = proto::read_u16_le(buf + o); o += 2;
-        if (o + plen > len) return false;
-        e.path.assign(reinterpret_cast<const char*>(buf + o), plen);
-        o += plen;
+        uint8_t is_dir = 0;
+        uint16_t plen = 0;
+        if (!r.read_u32(e.id) || !r.read_u8(is_dir) ||
+            !r.read_u32(e.mode) || !r.read_u32(e.size) || !r.read_u64(e.mtime) ||
+            !r.read_u16(plen)) {
+            return false;
+        }
+        e.is_dir = (is_dir != 0);
+        if (!r.read_string(e.path, plen)) return false;
         parsed.push_back(std::move(e));
     }
 
-    if (is_v1) {
-        // Lossless automatic migration from EVI1 -> EVI2:
-        // Create a Default Vault with a fresh hardware-TRNG ID and scope all existing entries under "<vol_id>/".
-        VaultVolume def_vol;
-        def_vol.id = generate_volume_id();
-        def_vol.label = "Default Vault";
-        std::string prefix = def_vol.id + "/";
-        for (auto& e : parsed) {
-            e.path = prefix + e.path;
-        }
-        parsed_vols.push_back(std::move(def_vol));
-        out_migrated = true;
-    } else if (parsed_vols.empty()) {
-        VaultVolume def_vol;
-        def_vol.id = generate_volume_id();
-        def_vol.label = "Default Vault";
-        parsed_vols.push_back(std::move(def_vol));
-        out_migrated = true;
-    }
-
-    next_id_ = (nid == 0) ? 1 : nid;
-    volumes_ = std::move(parsed_vols);
-    index_ = std::move(parsed);
+    out_next_id = (nid == 0) ? 1 : nid;
     return true;
 }
 
+} // namespace
+
 bool VaultStorage::save_index() {
     SdActivityLed led;
-    clear_index_cache();
-
-    // Serialize into a single temporary buffer and encrypt in-place (mbedTLS AES-GCM supports
-    // input == output) to avoid holding two full copies of the index in RAM simultaneously.
-    std::vector<uint8_t> buf = serialize_index_plain();
 
     uint8_t nonce[crypto::NONCE_LEN];
     uint8_t tag[crypto::TAG_LEN];
     crypto::random_bytes(nonce, sizeof(nonce));
 
     static const uint8_t aad[] = {'I','N','D','E','X','1'};
-    bool ok = gcm_.encrypt(
-        nonce,
-        aad, sizeof(aad),
-        buf.data(), buf.size(),
-        buf.data(), tag
-    );
-    if (!ok) {
-        crypto::zeroize(buf.data(), buf.size());
+    if (!gcm_.encrypt_stream_begin(nonce, aad, sizeof(aad))) {
         return false;
     }
 
     File f = SD_MMC.open(PATH_INDEX_TMP, FILE_WRITE);
     if (!f) {
-        crypto::zeroize(buf.data(), buf.size());
         return false;
     }
-    size_t w1 = f.write(nonce, sizeof(nonce));
-    size_t w2 = buf.empty() ? 0 : f.write(buf.data(), buf.size());
-    size_t w3 = f.write(tag, sizeof(tag));
-    f.flush();
-    f.close();
-    crypto::zeroize(buf.data(), buf.size());
-
-    if (w1 != sizeof(nonce) || w2 != buf.size() || w3 != sizeof(tag)) {
+    if (f.write(nonce, sizeof(nonce)) != sizeof(nonce)) {
+        f.close();
         SD_MMC.remove(PATH_INDEX_TMP);
         return false;
     }
+
+    IndexEncryptSink sink;
+    sink.f = &f;
+    sink.gcm = &gcm_;
+    emit_index_plain(volumes_, index_, next_id_, sink);
+
+    if (!sink.finish(tag)) {
+        sink.wipe();
+        f.close();
+        SD_MMC.remove(PATH_INDEX_TMP);
+        return false;
+    }
+    sink.wipe();
+
+    if (f.write(tag, sizeof(tag)) != sizeof(tag)) {
+        f.close();
+        SD_MMC.remove(PATH_INDEX_TMP);
+        return false;
+    }
+    f.flush();
+    f.close();
+
     if (SD_MMC.exists(PATH_INDEX)) {
         SD_MMC.remove(PATH_INDEX);
     }
@@ -427,7 +596,6 @@ bool VaultStorage::save_index() {
 
 bool VaultStorage::load_index() {
     SdActivityLed led;
-    clear_index_cache();
 
     File f = SD_MMC.open(PATH_INDEX, FILE_READ);
     if (!f) return false;
@@ -439,37 +607,103 @@ bool VaultStorage::load_index() {
     uint8_t nonce[crypto::NONCE_LEN];
     uint8_t tag[crypto::TAG_LEN];
     size_t ct_len = fsize - crypto::NONCE_LEN - crypto::TAG_LEN;
-    std::vector<uint8_t> buf(ct_len);
 
-    size_t r1 = f.read(nonce, sizeof(nonce));
-    size_t r2 = ct_len ? f.read(buf.data(), ct_len) : 0;
-    size_t r3 = f.read(tag, sizeof(tag));
-    f.close();
-
-    if (r1 != sizeof(nonce) || r2 != ct_len || r3 != sizeof(tag)) {
+    if (f.read(nonce, sizeof(nonce)) != sizeof(nonce)) {
+        f.close();
+        return false;
+    }
+    if (!f.seek(crypto::NONCE_LEN + ct_len) || f.read(tag, sizeof(tag)) != sizeof(tag)) {
+        f.close();
+        return false;
+    }
+    if (!f.seek(crypto::NONCE_LEN)) {
+        f.close();
         return false;
     }
 
     static const uint8_t aad[] = {'I','N','D','E','X','1'};
-    bool ok = gcm_.decrypt(
-        nonce,
-        aad, sizeof(aad),
-        buf.data(), ct_len,
-        tag, buf.data()
-    );
+
+    // Pass 1: authenticate the whole encrypted index before touching any plaintext data.
+    uint8_t ct[INDEX_STREAM_CHUNK];
+    uint8_t pt[INDEX_STREAM_CHUNK];
+    bool ok = gcm_.decrypt_stream_begin(nonce, aad, sizeof(aad));
+    size_t remaining = ct_len;
+    while (ok && remaining > 0) {
+        size_t want = (remaining < sizeof(ct)) ? remaining : sizeof(ct);
+        if (f.read(ct, want) != want || !gcm_.decrypt_stream_update(ct, want, pt)) {
+            ok = false;
+            break;
+        }
+        remaining -= want;
+    }
+    if (ok) {
+        ok = gcm_.decrypt_stream_finish(tag);
+    }
+    crypto::zeroize(ct, sizeof(ct));
+    crypto::zeroize(pt, sizeof(pt));
     if (!ok) {
-        crypto::zeroize(buf.data(), buf.size());
+        f.close();
         return false;
     }
+
+    // Pass 2: decrypt and parse incrementally without allocating the full index buffer.
+    if (!f.seek(crypto::NONCE_LEN) || !gcm_.decrypt_stream_begin(nonce, aad, sizeof(aad))) {
+        f.close();
+        return false;
+    }
+
+    IndexDecryptReader reader;
+    reader.f = &f;
+    reader.gcm = &gcm_;
+    reader.ct_remaining = ct_len;
+
+    std::vector<VaultVolume> parsed_vols;
+    std::vector<VaultEntry> parsed;
+    uint32_t nid = 1;
+    bool is_v1 = false;
+    bool parsed_ok = parse_index_stream(reader, parsed_vols, parsed, nid, is_v1);
+    if (parsed_ok) {
+        if (!reader.drain_remaining() || !gcm_.decrypt_stream_finish(tag)) {
+            parsed_ok = false;
+        }
+    }
+    reader.wipe();
+    f.close();
+
+    if (!parsed_ok) {
+        return false;
+    }
+
     bool migrated = false;
-    bool parsed = deserialize_index_plain(buf.data(), buf.size(), migrated);
-    crypto::zeroize(buf.data(), buf.size());
-    if (parsed && migrated) {
+    if (is_v1) {
+        // Lossless automatic migration from EVI1 -> EVI2:
+        // Create a Default Vault with a fresh hardware-TRNG ID and scope all existing entries under "<vol_id>/".
+        VaultVolume def_vol;
+        def_vol.id = generate_volume_id();
+        def_vol.label = "Default Vault";
+        std::string prefix = def_vol.id + "/";
+        for (auto& e : parsed) {
+            e.path = prefix + e.path;
+        }
+        parsed_vols.push_back(std::move(def_vol));
+        migrated = true;
+    } else if (parsed_vols.empty()) {
+        VaultVolume def_vol;
+        def_vol.id = generate_volume_id();
+        def_vol.label = "Default Vault";
+        parsed_vols.push_back(std::move(def_vol));
+        migrated = true;
+    }
+
+    next_id_ = nid;
+    volumes_ = std::move(parsed_vols);
+    index_ = std::move(parsed);
+    if (migrated) {
         if (!save_index()) {
             return false;
         }
     }
-    return parsed;
+    return true;
 }
 
 proto::Status VaultStorage::init_vault(const uint8_t* pw, size_t pw_len) {
@@ -608,7 +842,6 @@ proto::Status VaultStorage::unlock(const uint8_t* pw, size_t pw_len) {
 proto::Status VaultStorage::lock(LockReason reason) {
     abort_active_write();
     close_read_cache();
-    clear_index_cache();
     gcm_.clear();
     crypto::zeroize(dek_, sizeof(dek_));
     crypto::zeroize(read_io_buf, sizeof(read_io_buf));
@@ -719,7 +952,6 @@ bool VaultStorage::wipe_dir_recursive(const char* dir_path, bool remove_self) {
 proto::Status VaultStorage::format_sd(bool regen_pepper) {
     abort_active_write();
     close_read_cache();
-    clear_index_cache();
     gcm_.clear();
     crypto::zeroize(dek_, sizeof(dek_));
     crypto::zeroize(read_io_buf, sizeof(read_io_buf));
@@ -815,24 +1047,23 @@ proto::Status VaultStorage::serialize_index_slice(uint32_t offset, uint8_t* out_
                                                   uint16_t max_len, uint16_t& out_len,
                                                   uint32_t& out_total, uint8_t& out_more) {
     if (state_ != proto::STATE_UNLOCKED) return proto::STATUS_ERR_LOCKED;
-    if (!index_cache_valid_) {
-        index_cache_ = serialize_index_plain();
-        index_cache_valid_ = true;
+    uint64_t total64 = index_plain_size(volumes_, index_);
+    if (total64 > 0xFFFFFFFFULL) {
+        return proto::STATUS_ERR_INVALID_ARGS;
     }
-    out_total = static_cast<uint32_t>(index_cache_.size());
-    if (offset >= index_cache_.size()) {
+    uint32_t total = static_cast<uint32_t>(total64);
+    out_total = total;
+    if (offset >= total) {
         out_len = 0;
         out_more = 0;
         return proto::STATUS_OK;
     }
-    size_t rem = index_cache_.size() - offset;
-    size_t take = min<size_t>(rem, max_len);
-    memcpy(out_buf, index_cache_.data() + offset, take);
+    uint32_t rem = total - offset;
+    uint32_t take = (rem < max_len) ? rem : max_len;
+    IndexSliceSink sink{out_buf, offset, offset + take, 0};
+    emit_index_plain(volumes_, index_, next_id_, sink);
     out_len = static_cast<uint16_t>(take);
-    out_more = (offset + take < index_cache_.size()) ? 1 : 0;
-    if (out_more == 0) {
-        clear_index_cache();
-    }
+    out_more = (offset + take < total) ? 1 : 0;
     return proto::STATUS_OK;
 }
 

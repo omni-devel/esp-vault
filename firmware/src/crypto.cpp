@@ -75,6 +75,60 @@ bool AesGcmSession::decrypt(
     ) == 0;
 }
 
+bool AesGcmSession::encrypt_stream_begin(
+    const uint8_t nonce[NONCE_LEN], const uint8_t* aad, size_t aad_len
+) {
+    if (!ready_) return false;
+    return mbedtls_gcm_starts(
+        &ctx_, MBEDTLS_GCM_ENCRYPT, nonce, NONCE_LEN, aad, aad_len
+    ) == 0;
+}
+
+bool AesGcmSession::encrypt_stream_update(
+    const uint8_t* plaintext, size_t len, uint8_t* ciphertext
+) {
+    if (!ready_) return false;
+    if (len == 0) return true;
+    return mbedtls_gcm_update(&ctx_, len, plaintext, ciphertext) == 0;
+}
+
+bool AesGcmSession::encrypt_stream_finish(uint8_t out_tag[TAG_LEN]) {
+    if (!ready_) return false;
+    return mbedtls_gcm_finish(&ctx_, out_tag, TAG_LEN) == 0;
+}
+
+bool AesGcmSession::decrypt_stream_begin(
+    const uint8_t nonce[NONCE_LEN], const uint8_t* aad, size_t aad_len
+) {
+    if (!ready_) return false;
+    return mbedtls_gcm_starts(
+        &ctx_, MBEDTLS_GCM_DECRYPT, nonce, NONCE_LEN, aad, aad_len
+    ) == 0;
+}
+
+bool AesGcmSession::decrypt_stream_update(
+    const uint8_t* ciphertext, size_t len, uint8_t* plaintext
+) {
+    if (!ready_) return false;
+    if (len == 0) return true;
+    return mbedtls_gcm_update(&ctx_, len, ciphertext, plaintext) == 0;
+}
+
+bool AesGcmSession::decrypt_stream_finish(const uint8_t expected_tag[TAG_LEN]) {
+    if (!ready_) return false;
+    uint8_t computed[TAG_LEN];
+    if (mbedtls_gcm_finish(&ctx_, computed, TAG_LEN) != 0) {
+        zeroize(computed, sizeof(computed));
+        return false;
+    }
+    uint8_t diff = 0;
+    for (size_t i = 0; i < TAG_LEN; ++i) {
+        diff |= static_cast<uint8_t>(computed[i] ^ expected_tag[i]);
+    }
+    zeroize(computed, sizeof(computed));
+    return diff == 0;
+}
+
 uint32_t load_failed_attempts() {
     Preferences prefs;
     if (!prefs.begin(NVS_NS, true)) {

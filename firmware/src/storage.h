@@ -96,8 +96,6 @@ private:
     uint32_t next_id_;
     std::vector<VaultVolume> volumes_;
     std::vector<VaultEntry> index_;
-    std::vector<uint8_t> index_cache_;
-    bool index_cache_valid_;
 
     // Active streaming write state (runs deterministically on Core 1 — zero cross-core races)
     bool write_active_;
@@ -122,7 +120,6 @@ private:
                                          uint32_t total_size, uint8_t* out_data,
                                          uint16_t& out_data_len, uint8_t& out_is_last);
 
-    void clear_index_cache();
     void adjust_cached_usage(int64_t delta);
     static void backoff_sleep(uint32_t ms);
 
@@ -132,8 +129,6 @@ private:
     bool write_vault_header(const crypto::VaultHeader& hdr);
     bool load_index();
     bool save_index();
-    std::vector<uint8_t> serialize_index_plain() const;
-    bool deserialize_index_plain(const uint8_t* buf, size_t len, bool& out_migrated);
 
     int find_volume_by_id(const std::string& id) const;
     static std::string generate_volume_id();

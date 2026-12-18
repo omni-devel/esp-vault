@@ -56,6 +56,15 @@ public:
         uint8_t* plaintext
     );
 
+    // Streaming GCM (all update calls except the last before finish must be multiples of 16)
+    bool encrypt_stream_begin(const uint8_t nonce[NONCE_LEN], const uint8_t* aad, size_t aad_len);
+    bool encrypt_stream_update(const uint8_t* plaintext, size_t len, uint8_t* ciphertext);
+    bool encrypt_stream_finish(uint8_t out_tag[TAG_LEN]);
+
+    bool decrypt_stream_begin(const uint8_t nonce[NONCE_LEN], const uint8_t* aad, size_t aad_len);
+    bool decrypt_stream_update(const uint8_t* ciphertext, size_t len, uint8_t* plaintext);
+    bool decrypt_stream_finish(const uint8_t expected_tag[TAG_LEN]);
+
 private:
     mbedtls_gcm_context ctx_;
     bool ready_;

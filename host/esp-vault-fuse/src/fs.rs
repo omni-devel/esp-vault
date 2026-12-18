@@ -7,7 +7,7 @@ use fuser::{
 };
 use libc::{EACCES, EEXIST, EINVAL, EIO, ENOENT, ENOTDIR, ENOTEMPTY};
 use parking_lot::{Condvar, Mutex, MutexGuard};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender, SyncSender};
@@ -24,8 +24,8 @@ const TTL: Duration = Duration::from_secs(10);
 static META_PENDING: AtomicUsize = AtomicUsize::new(0);
 
 /// Monotonic counter bumped on every real/virtual file I/O operation served by
-/// any mounted volume. The daemon/GUI compares it between polls so even a cached
-/// or very short read/write always refreshes the session lock timer.
+/// any mounted volume. The daemon/GUI compares it between polls so even a very
+/// short read/write always refreshes the session lock timer.
 static GLOBAL_IO_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 /// Locks the UART client for a bulk chunk transfer, politely yielding while any
@@ -272,7 +272,7 @@ struct Node {
     mode: u32,
     size: u32,
     mtime: u64,
-    data: Option<Vec<u8>>, // decrypted cache in RAM (zeroized on Drop)
+    data: Option<Vec<u8>>, // dirty/edited working buffer (zeroized on Drop)
     dirty: bool,
 }
 
@@ -318,7 +318,6 @@ struct ActiveStreamWrite {
 
 impl ActiveStreamWrite {
     fn spawn(
-        ino: u64,
         dev_path: String,
         mode: u32,
         mtime: u64,
@@ -327,7 +326,6 @@ impl ActiveStreamWrite {
         write_gate: Arc<StdMutex<()>>,
         multi_write: bool,
         control: Arc<VaultFsControl>,
-        chunk_cache: Arc<Mutex<ChunkCache>>,
     ) -> Self {
         let (tx, rx) = mpsc::channel::<WriteJob>();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -395,9 +393,7 @@ impl ActiveStreamWrite {
                                 r
                             };
                             match res {
-                                Ok(()) => {
-                                    chunk_cache.lock().insert(ino, chunk_idx, data.clone());
-                                }
+                                Ok(()) => {}
                                 Err(e) => {
                                     log::warn!(
                                         "FUSE write_chunk({}, chunk={}) failed: {}",
@@ -590,7 +586,6 @@ impl AsyncReadWorker {
     fn spawn(
         client: Arc<Mutex<VaultClient>>,
         control: Arc<VaultFsControl>,
-        chunk_cache: Arc<Mutex<ChunkCache>>,
     ) -> Self {
         let (tx, rx) = mpsc::channel::<ReadJob>();
         std::thread::spawn(move || {
@@ -600,88 +595,62 @@ impl AsyncReadWorker {
                     continue;
                 }
                 let _io = control.begin_io();
-                let _total_chunks = ((job.file_size + CHUNK_SIZE - 1) / CHUNK_SIZE) as u32;
                 let mut out = Vec::with_capacity(job.end.saturating_sub(job.start));
                 let mut pos = job.start;
                 let mut err_no: Option<i32> = None;
 
                 while pos < job.end {
                     let chunk_idx = (pos / CHUNK_SIZE) as u32;
-                    let in_chunk_off = pos % CHUNK_SIZE;
-
-                    let cached_hit = chunk_cache
-                        .lock()
-                        .get(job.ino, chunk_idx)
-                        .map(|s| s.to_vec());
-
-                    let chunk_buf = match cached_hit {
-                        Some(b) => b,
-                        None => {
-                            // Batch contiguous uncached chunks needed by this read request
-                            // into a single UART READ_CHUNKS call. The firmware streams each
-                            // decrypted chunk back-to-back, overlapping SD/crypto with UART TX.
-                            let last_needed = ((job.end - 1) / CHUNK_SIZE) as u32;
-                            let mut run = 1usize;
+                    let last_needed = ((job.end - 1) / CHUNK_SIZE) as u32;
+                    let run = ((last_needed - chunk_idx + 1) as usize).min(READ_BATCH_CHUNKS);
+                    control.touch_io();
+                    let res = {
+                        let mut c = lock_bulk(&client);
+                        let r = c.read_chunks(job.dev_id, chunk_idx, run);
+                        MutexGuard::unlock_fair(c);
+                        r
+                    };
+                    match res {
+                        Ok(chunks) => {
+                            let first_idx = chunk_idx;
+                            let mut advanced_to = pos;
+                            for (i, (mut chunk_data, _total_sz, is_last)) in
+                                chunks.into_iter().enumerate()
                             {
-                                let cache = chunk_cache.lock();
-                                while run < READ_BATCH_CHUNKS
-                                    && chunk_idx + run as u32 <= last_needed
-                                    && cache.get(job.ino, chunk_idx + run as u32).is_none()
-                                {
-                                    run += 1;
-                                }
-                            }
-                            control.touch_io();
-                            let res = {
-                                let mut c = lock_bulk(&client);
-                                let r = c.read_chunks(job.dev_id, chunk_idx, run);
-                                MutexGuard::unlock_fair(c);
-                                r
-                            };
-                            match res {
-                                Ok(chunks) => {
-                                    let got_current = {
-                                        let mut cache = chunk_cache.lock();
-                                        for (i, (chunk_data, _total_sz, is_last)) in
-                                            chunks.into_iter().enumerate()
-                                        {
-                                            let idx = chunk_idx + i as u32;
-                                            cache.insert(job.ino, idx, chunk_data);
-                                            if is_last {
-                                                break;
-                                            }
-                                        }
-                                        cache.get(job.ino, chunk_idx).map(|s| s.to_vec())
-                                    };
-                                    match got_current {
-                                        Some(b) => b,
-                                        None => break,
+                                let cidx = first_idx + i as u32;
+                                let chunk_start = cidx as usize * CHUNK_SIZE;
+                                let chunk_end = chunk_start + chunk_data.len();
+                                if chunk_end > advanced_to && chunk_start < job.end {
+                                    let s = advanced_to.max(chunk_start);
+                                    let e = job.end.min(chunk_end);
+                                    if s < e {
+                                        out.extend_from_slice(
+                                            &chunk_data[s - chunk_start..e - chunk_start],
+                                        );
+                                        advanced_to = e;
                                     }
                                 }
-                                Err(e) => {
-                                    log::warn!(
-                                        "FUSE read_chunks(file_id={}, chunk={}, count={}) failed: {}",
-                                        job.dev_id,
-                                        chunk_idx,
-                                        run,
-                                        e
-                                    );
-                                    err_no = Some(err_to_errno(e));
+                                chunk_data.zeroize();
+                                if is_last {
                                     break;
                                 }
                             }
+                            if advanced_to <= pos {
+                                break;
+                            }
+                            pos = advanced_to;
                         }
-                    };
-
-                    if in_chunk_off >= chunk_buf.len() {
-                        break;
-                    }
-                    let avail = chunk_buf.len() - in_chunk_off;
-                    let take = (job.end - pos).min(avail);
-                    out.extend_from_slice(&chunk_buf[in_chunk_off..in_chunk_off + take]);
-                    pos += take;
-                    if take == 0 {
-                        break;
+                        Err(e) => {
+                            log::warn!(
+                                "FUSE read_chunks(file_id={}, chunk={}, count={}) failed: {}",
+                                job.dev_id,
+                                chunk_idx,
+                                run,
+                                e
+                            );
+                            err_no = Some(err_to_errno(e));
+                            break;
+                        }
                     }
                 }
 
@@ -709,72 +678,6 @@ impl Drop for AsyncReadWorker {
     }
 }
 
-/// Bounded multi-chunk RAM cache (up to 2048 x 8 KB = 16 MB) so seeking/re-opening
-/// media files (MP3/PDF/video in GStreamer/Decibels) never re-reads the same UART chunks.
-/// All buffers are securely zeroized on eviction, invalidation, lock, or drop.
-struct ChunkCache {
-    map: HashMap<(u64, u32), Vec<u8>>,
-    order: VecDeque<(u64, u32)>,
-    max_chunks: usize,
-}
-
-impl ChunkCache {
-    fn new(max_chunks: usize) -> Self {
-        Self {
-            map: HashMap::new(),
-            order: VecDeque::new(),
-            max_chunks,
-        }
-    }
-
-    fn get(&self, ino: u64, chunk_idx: u32) -> Option<&[u8]> {
-        self.map.get(&(ino, chunk_idx)).map(|v| v.as_slice())
-    }
-
-    fn insert(&mut self, ino: u64, chunk_idx: u32, data: Vec<u8>) {
-        let key = (ino, chunk_idx);
-        if let Some(mut old) = self.map.insert(key, data) {
-            old.zeroize();
-            return;
-        }
-        self.order.push_back(key);
-        while self.map.len() > self.max_chunks {
-            if let Some(evict_key) = self.order.pop_front() {
-                if let Some(mut buf) = self.map.remove(&evict_key) {
-                    buf.zeroize();
-                }
-            } else {
-                break;
-            }
-        }
-    }
-
-    fn invalidate_ino(&mut self, ino: u64) {
-        self.map.retain(|&(k_ino, _), buf| {
-            if k_ino == ino {
-                buf.zeroize();
-                false
-            } else {
-                true
-            }
-        });
-        self.order.retain(|&(k_ino, _)| k_ino != ino);
-    }
-
-    fn clear(&mut self) {
-        for (_, mut buf) in self.map.drain() {
-            buf.zeroize();
-        }
-        self.order.clear();
-    }
-}
-
-impl Drop for ChunkCache {
-    fn drop(&mut self) {
-        self.clear();
-    }
-}
-
 pub struct EspVaultFs {
     client: Arc<Mutex<VaultClient>>,
     write_gate: Arc<StdMutex<()>>,
@@ -789,7 +692,6 @@ pub struct EspVaultFs {
     path_to_ino: HashMap<String, u64>,
     index_loaded: bool,
     active_writes: HashMap<u64, ActiveStreamWrite>,
-    chunk_cache: Arc<Mutex<ChunkCache>>,
     read_worker: AsyncReadWorker,
 }
 
@@ -807,11 +709,9 @@ impl EspVaultFs {
             let c = client.lock();
             (c.write_gate(), c.supports_multi_write())
         };
-        let chunk_cache = Arc::new(Mutex::new(ChunkCache::new(2048))); // 16 MB zeroized chunk cache
         let read_worker = AsyncReadWorker::spawn(
             Arc::clone(&client),
             Arc::clone(&control),
-            Arc::clone(&chunk_cache),
         );
 
         let mut fs = Self {
@@ -828,7 +728,6 @@ impl EspVaultFs {
             path_to_ino: HashMap::new(),
             index_loaded: false,
             active_writes: HashMap::new(),
-            chunk_cache,
             read_worker,
         };
 
@@ -855,9 +754,8 @@ impl EspVaultFs {
     }
 
     fn reset_to_root(&mut self) {
-        // Dropping nodes, stream buffers & chunk cache zeroizes all decrypted RAM buffers.
+        // Dropping nodes & stream buffers zeroizes all decrypted RAM buffers.
         self.active_writes.clear();
-        self.chunk_cache.lock().clear();
         self.nodes.clear();
         self.path_to_ino.clear();
         self.next_ino = 2;
@@ -1126,8 +1024,10 @@ impl EspVaultFs {
         if let Some(n) = self.nodes.get_mut(&ino) {
             n.dirty = false;
             n.size = payload.len() as u32;
+            if let Some(mut old) = n.data.take() {
+                old.zeroize();
+            }
         }
-        self.chunk_cache.lock().invalidate_ino(ino);
 
         let dev_path = self.device_path(&rel_path);
         let client = Arc::clone(&self.client);
@@ -1171,8 +1071,10 @@ impl EspVaultFs {
             n.device_id.store(dev_id, Ordering::Release);
             n.size = payload.len() as u32;
             n.dirty = false;
+            if let Some(mut old) = n.data.take() {
+                old.zeroize();
+            }
         }
-        self.chunk_cache.lock().invalidate_ino(ino);
         Ok(())
     }
 
@@ -1285,7 +1187,6 @@ impl Filesystem for EspVaultFs {
             if self.active_writes.contains_key(&ino) {
                 let _ = self.finish_active_write_for(ino);
             }
-            self.chunk_cache.lock().invalidate_ino(ino);
             if new_sz > 0 {
                 if let Err(e) = self.ensure_loaded(ino) {
                     reply.error(e);
@@ -1543,13 +1444,10 @@ impl Filesystem for EspVaultFs {
         }
         match self.nodes.get(&ino) {
             Some(n) if !n.is_dir => {
-                // Keep Linux kernel page cache across re-opens (e.g. GStreamer discoverer -> player)
-                let open_flags = if !n.dirty {
-                    fuser::consts::FOPEN_KEEP_CACHE
-                } else {
-                    0
-                };
-                reply.opened(ino, open_flags);
+                // Bypass the Linux kernel page cache so every read/write reaches the
+                // daemon and ESP32 (no host-side caching of file contents).
+                let _ = n;
+                reply.opened(ino, fuser::consts::FOPEN_DIRECT_IO);
             }
             Some(_) => reply.error(EINVAL),
             None => reply.error(ENOENT),
@@ -1571,7 +1469,7 @@ impl Filesystem for EspVaultFs {
             reply.error(e);
             return;
         }
-        // Any read() is a file I/O operation, even when served entirely from RAM cache.
+        // Any read() is a file I/O operation and refreshes the session timer.
         self.control.touch_io();
         if self.active_writes.contains_key(&ino) {
             if let Err(e) = self.finish_active_write_for(ino) {
@@ -1603,7 +1501,7 @@ impl Filesystem for EspVaultFs {
         }
         let end = (start + size as usize).min(file_size);
 
-        // Fast path: already cached in RAM (e.g. small SSH key or edited buffer)
+        // Dirty/edited file held in the in-memory working buffer (not a read cache).
         if has_ram_data {
             if let Some(n) = self.nodes.get(&ino) {
                 let data = n.data.as_deref().unwrap_or(&[]);
@@ -1619,46 +1517,7 @@ impl Filesystem for EspVaultFs {
             return;
         }
 
-        // Fast path: check if ALL requested 8 KB chunks are already in ChunkCache.
-        // If any chunk misses, dispatch to `AsyncReadWorker` off the FUSE event loop so
-        // directory browsing (`readdir`/`getattr`/`lookup`) NEVER stalls!
-        let first_chunk = (start / CHUNK_SIZE) as u32;
-        let last_chunk = ((end - 1) / CHUNK_SIZE) as u32;
-
-        let all_cached = {
-            let cache = self.chunk_cache.lock();
-            (first_chunk..=last_chunk).all(|cidx| cache.get(ino, cidx).is_some())
-        };
-
-        if all_cached {
-            let mut out = Vec::with_capacity(end - start);
-            let mut pos = start;
-            {
-                let cache = self.chunk_cache.lock();
-                while pos < end {
-                    let chunk_idx = (pos / CHUNK_SIZE) as u32;
-                    let in_chunk_off = pos % CHUNK_SIZE;
-                    let Some(chunk_buf) = cache.get(ino, chunk_idx) else {
-                        break;
-                    };
-                    if in_chunk_off >= chunk_buf.len() {
-                        break;
-                    }
-                    let avail = chunk_buf.len() - in_chunk_off;
-                    let take = (end - pos).min(avail);
-                    out.extend_from_slice(&chunk_buf[in_chunk_off..in_chunk_off + take]);
-                    pos += take;
-                    if take == 0 {
-                        break;
-                    }
-                }
-            }
-            reply.data(&out);
-            out.zeroize();
-            return;
-        }
-
-        // Cache miss -> execute UART reads asynchronously on `AsyncReadWorker`!
+        // Always execute UART reads asynchronously on `AsyncReadWorker`.
         self.read_worker.dispatch(ReadJob {
             ino,
             dev_id,
@@ -1723,13 +1582,13 @@ impl Filesystem for EspVaultFs {
                 };
                 let dev_path = self.device_path(&rel_path);
                 if let Some(n) = self.nodes.get_mut(&ino) {
-                    n.data = None; // Stream directly to ESP32 without duplicating large files in RAM
+                    if let Some(mut old) = n.data.take() {
+                        old.zeroize();
+                    }
                     n.mtime = mtime;
                     n.dirty = true;
                 }
-                self.chunk_cache.lock().invalidate_ino(ino);
                 let writer = ActiveStreamWrite::spawn(
-                    ino,
                     dev_path,
                     mode,
                     mtime,
@@ -1738,7 +1597,6 @@ impl Filesystem for EspVaultFs {
                     Arc::clone(&self.write_gate),
                     self.multi_write,
                     Arc::clone(&self.control),
-                    Arc::clone(&self.chunk_cache),
                 );
                 self.active_writes.insert(ino, writer);
             }
@@ -1892,7 +1750,6 @@ impl Filesystem for EspVaultFs {
             }
         };
         self.active_writes.remove(&ino);
-        self.chunk_cache.lock().invalidate_ino(ino);
         if dev_id != 0 {
             let _io = self.control.begin_io();
             let dev_path = self.device_path(&rel);
@@ -1942,7 +1799,6 @@ impl Filesystem for EspVaultFs {
             return;
         }
         self.active_writes.remove(&ino);
-        self.chunk_cache.lock().invalidate_ino(ino);
         let dev_path = self.device_path(&rel);
         {
             let _io = self.control.begin_io();

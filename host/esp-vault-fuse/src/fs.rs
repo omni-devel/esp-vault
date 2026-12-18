@@ -1,4 +1,4 @@
-use esp_vault_core::protocol::CHUNK_SIZE;
+use esp_vault_core::protocol::{CHUNK_SIZE, READ_BATCH_CHUNKS, WRITE_BATCH_CHUNKS};
 use esp_vault_core::{VaultClient, VaultEntry, VaultError};
 use fuser::{
     FileAttr, FileType, Filesystem, KernelConfig, ReplyAttr, ReplyCreate, ReplyData,
@@ -12,7 +12,6 @@ use std::ffi::OsStr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender, SyncSender};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroize;
 
@@ -55,16 +54,26 @@ fn read_file_chunked(
     loop {
         let res = {
             let mut c = lock_bulk(client);
-            let r = c.read_chunk(file_id, chunk_idx);
+            let r = c.read_chunks(file_id, chunk_idx, READ_BATCH_CHUNKS);
             MutexGuard::unlock_fair(c);
             r
         };
-        let (chunk, _total, is_last) = res?;
-        data.extend_from_slice(&chunk);
+        let chunks = res?;
+        if chunks.is_empty() {
+            break;
+        }
+        let mut is_last = false;
+        for (chunk, _total, last) in chunks {
+            data.extend_from_slice(&chunk);
+            if last {
+                is_last = true;
+                break;
+            }
+        }
         if is_last {
             break;
         }
-        chunk_idx += 1;
+        chunk_idx = chunk_idx.wrapping_add(READ_BATCH_CHUNKS as u32);
     }
     Ok(data)
 }
@@ -90,9 +99,10 @@ fn write_file_chunked(
         MutexGuard::unlock_fair(c);
         let _ = r;
     };
-    for (idx, chunk) in data.chunks(CHUNK_SIZE).enumerate() {
+    for (batch_idx, batch) in data.chunks(CHUNK_SIZE * WRITE_BATCH_CHUNKS).enumerate() {
+        let chunk_idx = (batch_idx * WRITE_BATCH_CHUNKS) as u32;
         let mut c = lock_bulk(client);
-        let r = c.write_chunk(file_id, idx as u32, chunk);
+        let r = c.write_chunks(file_id, chunk_idx, batch);
         MutexGuard::unlock_fair(c);
         if let Err(e) = r {
             abort(file_id);
@@ -564,7 +574,6 @@ impl AsyncReadWorker {
         client: Arc<Mutex<VaultClient>>,
         control: Arc<VaultFsControl>,
         chunk_cache: Arc<Mutex<ChunkCache>>,
-        prefetch_tx: SyncSender<PrefetchReq>,
     ) -> Self {
         let (tx, rx) = mpsc::channel::<ReadJob>();
         std::thread::spawn(move || {
@@ -574,16 +583,14 @@ impl AsyncReadWorker {
                     continue;
                 }
                 let _io = control.begin_io();
-                let total_chunks = ((job.file_size + CHUNK_SIZE - 1) / CHUNK_SIZE) as u32;
+                let _total_chunks = ((job.file_size + CHUNK_SIZE - 1) / CHUNK_SIZE) as u32;
                 let mut out = Vec::with_capacity(job.end.saturating_sub(job.start));
                 let mut pos = job.start;
-                let mut last_chunk_read = 0u32;
                 let mut err_no: Option<i32> = None;
 
                 while pos < job.end {
                     let chunk_idx = (pos / CHUNK_SIZE) as u32;
                     let in_chunk_off = pos % CHUNK_SIZE;
-                    last_chunk_read = chunk_idx;
 
                     let cached_hit = chunk_cache
                         .lock()
@@ -593,27 +600,53 @@ impl AsyncReadWorker {
                     let chunk_buf = match cached_hit {
                         Some(b) => b,
                         None => {
+                            // Batch contiguous uncached chunks needed by this read request
+                            // into a single UART READ_CHUNKS call. The firmware streams each
+                            // decrypted chunk back-to-back, overlapping SD/crypto with UART TX.
+                            let last_needed = ((job.end - 1) / CHUNK_SIZE) as u32;
+                            let mut run = 1usize;
+                            {
+                                let cache = chunk_cache.lock();
+                                while run < READ_BATCH_CHUNKS
+                                    && chunk_idx + run as u32 <= last_needed
+                                    && cache.get(job.ino, chunk_idx + run as u32).is_none()
+                                {
+                                    run += 1;
+                                }
+                            }
                             control.touch_io();
                             let res = {
                                 let mut c = lock_bulk(&client);
-                                let r = c.read_chunk(job.dev_id, chunk_idx);
+                                let r = c.read_chunks(job.dev_id, chunk_idx, run);
                                 MutexGuard::unlock_fair(c);
                                 r
                             };
                             match res {
-                                Ok((chunk_data, _total_sz, _is_last)) => {
-                                    chunk_cache.lock().insert(
-                                        job.ino,
-                                        chunk_idx,
-                                        chunk_data.clone(),
-                                    );
-                                    chunk_data
+                                Ok(chunks) => {
+                                    let got_current = {
+                                        let mut cache = chunk_cache.lock();
+                                        for (i, (chunk_data, _total_sz, is_last)) in
+                                            chunks.into_iter().enumerate()
+                                        {
+                                            let idx = chunk_idx + i as u32;
+                                            cache.insert(job.ino, idx, chunk_data);
+                                            if is_last {
+                                                break;
+                                            }
+                                        }
+                                        cache.get(job.ino, chunk_idx).map(|s| s.to_vec())
+                                    };
+                                    match got_current {
+                                        Some(b) => b,
+                                        None => break,
+                                    }
                                 }
                                 Err(e) => {
                                     log::warn!(
-                                        "FUSE read_chunk(file_id={}, chunk={}) failed: {}",
+                                        "FUSE read_chunks(file_id={}, chunk={}, count={}) failed: {}",
                                         job.dev_id,
                                         chunk_idx,
+                                        run,
                                         e
                                     );
                                     err_no = Some(err_to_errno(e));
@@ -638,15 +671,6 @@ impl AsyncReadWorker {
                 if let Some(e) = err_no {
                     job.reply.error(e);
                 } else {
-                    if last_chunk_read + 1 < total_chunks {
-                        let _ = prefetch_tx.try_send(PrefetchReq {
-                            ino: job.ino,
-                            file_id: job.dev_id,
-                            start_chunk: last_chunk_read + 1,
-                            count: 2,
-                            total_chunks,
-                        });
-                    }
                     job.reply.data(&out);
                 }
                 out.zeroize();
@@ -665,88 +689,6 @@ impl AsyncReadWorker {
 impl Drop for AsyncReadWorker {
     fn drop(&mut self) {
         self.tx.take();
-    }
-}
-
-struct PrefetchReq {
-    ino: u64,
-    file_id: u32,
-    start_chunk: u32,
-    count: u32,
-    total_chunks: u32,
-}
-
-/// Asynchronous read-ahead worker thread that pre-fetches upcoming 8 KB chunks
-/// into the shared zeroized `ChunkCache` while the caller processes the current chunk.
-struct PrefetchWorker {
-    tx: Option<SyncSender<PrefetchReq>>,
-    handle: Option<JoinHandle<()>>,
-}
-
-impl PrefetchWorker {
-    fn spawn(
-        client: Arc<Mutex<VaultClient>>,
-        control: Arc<VaultFsControl>,
-        chunk_cache: Arc<Mutex<ChunkCache>>,
-    ) -> Self {
-        let (tx, rx) = mpsc::sync_channel::<PrefetchReq>(4);
-        let handle = std::thread::spawn(move || {
-            while let Ok(req) = rx.recv() {
-                if !control.is_unlocked() {
-                    continue;
-                }
-                let _io = control.begin_io();
-                for offset in 0..req.count {
-                    let cidx = req.start_chunk + offset;
-                    if cidx >= req.total_chunks || !control.is_unlocked() {
-                        break;
-                    }
-                    if chunk_cache.lock().get(req.ino, cidx).is_some() {
-                        continue;
-                    }
-                    // Yield to foreground FUSE calls if UART client is busy
-                    let Some(mut guard) = (if META_PENDING.load(Ordering::Acquire) > 0 { None } else { client.try_lock() }) else {
-                        break;
-                    };
-                    control.touch_io();
-                    match guard.read_chunk(req.file_id, cidx) {
-                        Ok((data, _total, is_last)) => {
-                            drop(guard);
-                            if control.is_unlocked() {
-                                chunk_cache.lock().insert(req.ino, cidx, data);
-                            }
-                            if is_last {
-                                break;
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
-            }
-        });
-        Self {
-            tx: Some(tx),
-            handle: Some(handle),
-        }
-    }
-
-    fn request(&self, req: PrefetchReq) {
-        if let Some(ref tx) = self.tx {
-            let _ = tx.try_send(req);
-        }
-    }
-
-    fn sender(&self) -> SyncSender<PrefetchReq> {
-        self.tx.as_ref().unwrap().clone()
-    }
-}
-
-impl Drop for PrefetchWorker {
-    fn drop(&mut self) {
-        self.tx.take();
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
     }
 }
 
@@ -830,7 +772,6 @@ pub struct EspVaultFs {
     index_loaded: bool,
     active_writes: HashMap<u64, ActiveStreamWrite>,
     chunk_cache: Arc<Mutex<ChunkCache>>,
-    prefetcher: PrefetchWorker,
     read_worker: AsyncReadWorker,
 }
 
@@ -846,16 +787,10 @@ impl EspVaultFs {
         let volume_id = volume_id.filter(|s| !s.is_empty());
         let write_gate = client.lock().write_gate();
         let chunk_cache = Arc::new(Mutex::new(ChunkCache::new(2048))); // 16 MB zeroized chunk cache
-        let prefetcher = PrefetchWorker::spawn(
-            Arc::clone(&client),
-            Arc::clone(&control),
-            Arc::clone(&chunk_cache),
-        );
         let read_worker = AsyncReadWorker::spawn(
             Arc::clone(&client),
             Arc::clone(&control),
             Arc::clone(&chunk_cache),
-            prefetcher.sender(),
         );
 
         let mut fs = Self {
@@ -872,7 +807,6 @@ impl EspVaultFs {
             index_loaded: false,
             active_writes: HashMap::new(),
             chunk_cache,
-            prefetcher,
             read_worker,
         };
 
@@ -1654,7 +1588,6 @@ impl Filesystem for EspVaultFs {
         // Fast path: check if ALL requested 8 KB chunks are already in ChunkCache.
         // If any chunk misses, dispatch to `AsyncReadWorker` off the FUSE event loop so
         // directory browsing (`readdir`/`getattr`/`lookup`) NEVER stalls!
-        let total_chunks = ((file_size + CHUNK_SIZE - 1) / CHUNK_SIZE) as u32;
         let first_chunk = (start / CHUNK_SIZE) as u32;
         let last_chunk = ((end - 1) / CHUNK_SIZE) as u32;
 
@@ -1685,15 +1618,6 @@ impl Filesystem for EspVaultFs {
                         break;
                     }
                 }
-            }
-            if last_chunk + 1 < total_chunks {
-                self.prefetcher.request(PrefetchReq {
-                    ino,
-                    file_id: dev_id,
-                    start_chunk: last_chunk + 1,
-                    count: 2,
-                    total_chunks,
-                });
             }
             reply.data(&out);
             out.zeroize();

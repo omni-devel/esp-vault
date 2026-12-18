@@ -10,6 +10,12 @@ constexpr uint8_t SYNC_1 = 0x55;
 constexpr uint8_t PROTOCOL_VERSION = 1;
 constexpr uint16_t MAX_PAYLOAD = 8400;
 constexpr uint16_t CHUNK_SIZE = 8192;
+constexpr uint8_t WRITE_BATCH_CHUNKS = 2; // device-side SD write coalescing (RAM constrained)
+constexpr uint8_t READ_BATCH_CHUNKS = 6;
+
+// Capability bits advertised at the end of PING response (ignored by older hosts)
+constexpr uint32_t CAP_FAST_BAUD   = 1u << 0;
+constexpr uint32_t CAP_BATCH_READ  = 1u << 1;
 
 enum Cmd : uint8_t {
     CMD_PING            = 0x01,
@@ -17,6 +23,7 @@ enum Cmd : uint8_t {
     CMD_SET_TIME        = 0x03,
     CMD_GET_LOGS        = 0x04,
     CMD_CLEAR_LOGS      = 0x05,
+    CMD_SET_BAUD        = 0x06,
 
     CMD_INIT_VAULT      = 0x10,
     CMD_UNLOCK          = 0x11,
@@ -30,6 +37,7 @@ enum Cmd : uint8_t {
     CMD_WRITE_CHUNK     = 0x23,
     CMD_WRITE_END       = 0x24,
     CMD_WRITE_ABORT     = 0x2C,
+    CMD_READ_CHUNKS     = 0x2E,
     CMD_MKDIR           = 0x25,
     CMD_DELETE          = 0x26,
     CMD_RENAME          = 0x27,

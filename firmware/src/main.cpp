@@ -6,6 +6,7 @@
 #include <soc/soc.h>
 #include "board_log.h"
 #include "button.h"
+#include "crypto.h"
 #include "led.h"
 #include "protocol.h"
 #include "storage.h"
@@ -14,8 +15,25 @@ static VaultStorage vault;
 static proto::Frame rx_frame;
 static uint8_t tx_buf[proto::MAX_PAYLOAD];
 
-static const char* FW_VERSION = "2.1.6";
+static const char* FW_VERSION = "2.1.8";
 static const char* BOARD_NAME = "ESP32-CAM-AI-Thinker";
+
+static constexpr uint32_t BOOT_BAUD = 921600;
+static constexpr uint32_t LEGACY_BAUD = 1500000;
+static constexpr uint32_t FAST_BAUD = 1500000;
+static constexpr uint32_t BAUD_TRIAL_TIMEOUT_MS = 1500;
+static uint32_t uart_baud = BOOT_BAUD;
+static bool baud_trial_active = false;
+static uint32_t baud_trial_started_ms = 0;
+
+// CMD_WRITE_CHUNK is ACKed before encryption/SD flush so host TX of the next chunk
+// overlaps device work (host UART TX is the bottleneck). Commit runs right after the
+// ACK is queued and before the next request is read.
+static bool pending_write_commit = false;
+static uint32_t pending_write_fid = 0;
+static uint32_t pending_write_cidx = 0;
+static uint16_t pending_write_len = 0;
+static bool skip_rx_zeroize = false;
 
 // Native brick-proof USB Serial OTA state (strictly gated by physical 5s button hold!)
 static bool flash_mode_active = false;
@@ -41,6 +59,9 @@ static uint32_t last_host_frame_ms = 0;
 
 static void handle_frame(const proto::Frame& f) {
     last_host_frame_ms = millis();
+    skip_rx_zeroize = false;
+    // Any valid frame received after a baud switch confirms the new rate.
+    baud_trial_active = false;
     if (!host_connected) {
         host_connected = true;
         Ws2812Strip::set_host_state(HostLinkState::Connected);
@@ -61,8 +82,33 @@ static void handle_frame(const proto::Frame& f) {
             uint8_t blen = static_cast<uint8_t>(strlen(BOARD_NAME));
             tx_buf[o++] = blen;
             memcpy(tx_buf + o, BOARD_NAME, blen); o += blen;
+            uint32_t caps = proto::CAP_FAST_BAUD | proto::CAP_BATCH_READ;
+            proto::write_u32_le(tx_buf + o, caps); o += 4;
             tx_used = static_cast<uint16_t>(o);
             proto::send_response(proto::STATUS_OK, f.seq, tx_buf, tx_used);
+            break;
+        }
+
+        case proto::CMD_SET_BAUD: {
+            if (f.len != 4) {
+                proto::send_response(proto::STATUS_ERR_INVALID_ARGS, f.seq);
+                break;
+            }
+            uint32_t new_baud = proto::read_u32_le(f.payload);
+            if (new_baud != BOOT_BAUD && new_baud != LEGACY_BAUD && new_baud != FAST_BAUD) {
+                proto::send_response(proto::STATUS_ERR_INVALID_ARGS, f.seq);
+                break;
+            }
+            proto::send_response(proto::STATUS_OK, f.seq);
+            if (new_baud != uart_baud) {
+                // Drain the old-baud ACK physically before changing the UART clock.
+                Serial.flush();
+                delay(2);
+                Serial.updateBaudRate(new_baud);
+                uart_baud = new_baud;
+                baud_trial_active = (new_baud != BOOT_BAUD);
+                baud_trial_started_ms = millis();
+            }
             break;
         }
 
@@ -211,6 +257,45 @@ static void handle_frame(const proto::Frame& f) {
             break;
         }
 
+        case proto::CMD_READ_CHUNKS: {
+            if (f.len != 10) {
+                proto::send_response(proto::STATUS_ERR_INVALID_ARGS, f.seq);
+                break;
+            }
+            uint32_t fid = proto::read_u32_le(f.payload);
+            uint32_t start_chunk = proto::read_u32_le(f.payload + 4);
+            uint16_t count = proto::read_u16_le(f.payload + 8);
+            if (count == 0 || count > proto::READ_BATCH_CHUNKS) {
+                proto::send_response(proto::STATUS_ERR_INVALID_ARGS, f.seq);
+                break;
+            }
+            // Stream each chunk response frame directly into the UART TX ring as soon as
+            // it is decrypted, so SD+crypto overlap with UART transmission (no per-chunk RTT).
+            for (uint16_t i = 0; i < count; ++i) {
+                uint32_t total_size = 0;
+                uint8_t is_last = 0;
+                uint16_t data_len = 0;
+                proto::Status st = vault.read_chunk(
+                    fid, start_chunk + i, tx_buf + 5, data_len, total_size, is_last
+                );
+                if (st != proto::STATUS_OK) {
+                    proto::send_response(st, f.seq);
+                    tx_used = 0;
+                    break;
+                }
+                proto::write_u32_le(tx_buf, total_size);
+                tx_buf[4] = is_last;
+                tx_used = static_cast<uint16_t>(5 + data_len);
+                proto::send_response(proto::STATUS_OK, f.seq, tx_buf, tx_used);
+                // send_response copies into the TX ring synchronously; wipe plaintext now
+                // so later (possibly shorter) frames cannot leave stale bytes in tx_buf.
+                crypto::zeroize(tx_buf, tx_used);
+                tx_used = 0;
+                if (is_last) break;
+            }
+            break;
+        }
+
         case proto::CMD_WRITE_BEGIN: {
             if (f.len < 14) {
                 proto::send_response(proto::STATUS_ERR_INVALID_ARGS, f.seq);
@@ -243,8 +328,17 @@ static void handle_frame(const proto::Frame& f) {
             }
             uint32_t fid = proto::read_u32_le(f.payload);
             uint32_t cidx = proto::read_u32_le(f.payload + 4);
-            proto::Status st = vault.write_chunk(fid, cidx, f.payload + 8, f.len - 8);
+            uint16_t clen = static_cast<uint16_t>(f.len - 8);
+            bool needs_commit = false;
+            proto::Status st = vault.write_chunk_prepare(fid, cidx, clen, needs_commit);
             proto::send_response(st, f.seq);
+            if (st == proto::STATUS_OK && needs_commit) {
+                pending_write_commit = true;
+                pending_write_fid = fid;
+                pending_write_cidx = cidx;
+                pending_write_len = clen;
+                skip_rx_zeroize = true;
+            }
             break;
         }
 
@@ -498,8 +592,9 @@ static void handle_frame(const proto::Frame& f) {
             break;
     }
 
-    // Zeroize only the bytes actually touched instead of wiping 16.8 KB on every PING
-    if (f.len > 0) {
+    // Zeroize only the bytes actually touched instead of wiping 16.8 KB on every PING.
+    // A deferred WRITE_CHUNK commit still needs its plaintext until the loop commits it.
+    if (!skip_rx_zeroize && f.len > 0) {
         crypto::zeroize(rx_frame.payload, f.len);
     }
     if (tx_used > 0) {
@@ -519,8 +614,8 @@ void setup() {
     LockButton::init();
     Serial.setRxBufferSize(16384);
     Serial.setTxBufferSize(16384);
-    // 921600 baud provides rock-solid framing across CH340/CP2102 USB-UART bridges
-    Serial.begin(921600);
+    // Boot at the universally supported rate; host negotiates 1.5 Mbaud via CMD_SET_BAUD.
+    Serial.begin(BOOT_BAUD);
 
     // Give power rail & microSD card ~150ms to finish power-on reset on cold USB plug-in
     delay(150);
@@ -582,9 +677,22 @@ void loop() {
             BoardLog::log("HOST", "link timeout");
         }
     }
+    if (baud_trial_active && (millis() - baud_trial_started_ms > BAUD_TRIAL_TIMEOUT_MS)) {
+        baud_trial_active = false;
+        Serial.flush();
+        delay(2);
+        Serial.updateBaudRate(BOOT_BAUD);
+        uart_baud = BOOT_BAUD;
+    }
     BoardLog::tick(vault.is_io_active());
     if (proto::read_frame(rx_frame, 350)) {
         handle_frame(rx_frame);
+        if (pending_write_commit) {
+            pending_write_commit = false;
+            vault.write_chunk_commit(pending_write_fid, pending_write_cidx,
+                                     rx_frame.payload + 8, pending_write_len);
+            crypto::zeroize(rx_frame.payload, rx_frame.len);
+        }
     } else if (Serial.available() == 0) {
         vTaskDelay(1);
     }

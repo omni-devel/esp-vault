@@ -19,7 +19,7 @@ static const uint8_t INDEX_MAGIC_V2[4] = {'E','V','I','2'};
 static const uint8_t FILE_MAGIC[4]     = {'E','V','F','1'};
 
 static uint8_t read_io_buf[2 + proto::CHUNK_SIZE + crypto::TAG_LEN];
-static uint8_t write_io_buf[2 + proto::CHUNK_SIZE + crypto::TAG_LEN];
+static uint8_t write_batch_buf[proto::WRITE_BATCH_CHUNKS * (2 + proto::CHUNK_SIZE + crypto::TAG_LEN)];
 
 static bool is_valid_vault_path(const std::string& p) {
     if (p.empty() || p.size() > 240) return false;
@@ -57,6 +57,8 @@ VaultStorage::VaultStorage()
       write_mtime_(0),
       write_expected_chunk_(0),
       write_total_bytes_(0),
+      write_buf_chunks_(0),
+      write_buf_disk_len_(0),
       read_active_(false),
       read_file_id_(0) {
     crypto::zeroize(dek_, sizeof(dek_));
@@ -181,6 +183,9 @@ void VaultStorage::abort_active_write() {
         write_path_.clear();
         crypto::zeroize(write_base_nonce_, sizeof(write_base_nonce_));
     }
+    write_buf_chunks_ = 0;
+    write_buf_disk_len_ = 0;
+    crypto::zeroize(write_batch_buf, sizeof(write_batch_buf));
 }
 
 void VaultStorage::close_read_cache() {
@@ -847,7 +852,7 @@ proto::Status VaultStorage::lock(LockReason reason) {
     gcm_.clear();
     crypto::zeroize(dek_, sizeof(dek_));
     crypto::zeroize(read_io_buf, sizeof(read_io_buf));
-    crypto::zeroize(write_io_buf, sizeof(write_io_buf));
+    crypto::zeroize(write_batch_buf, sizeof(write_batch_buf));
     index_.clear();
     volumes_.clear();
     next_id_ = 1;
@@ -957,7 +962,7 @@ proto::Status VaultStorage::format_sd(bool regen_pepper) {
     gcm_.clear();
     crypto::zeroize(dek_, sizeof(dek_));
     crypto::zeroize(read_io_buf, sizeof(read_io_buf));
-    crypto::zeroize(write_io_buf, sizeof(write_io_buf));
+    crypto::zeroize(write_batch_buf, sizeof(write_batch_buf));
     index_.clear();
     volumes_.clear();
     next_id_ = 1;
@@ -1173,31 +1178,50 @@ proto::Status VaultStorage::read_chunk(uint32_t file_id, uint32_t chunk_idx,
     return proto::STATUS_OK;
 }
 
-proto::Status VaultStorage::encrypt_and_write_chunk(uint32_t file_id, uint32_t chunk_idx,
-                                                    const uint8_t* data, uint16_t len) {
+proto::Status VaultStorage::append_chunk_to_buffer(uint32_t file_id, uint32_t chunk_idx,
+                                                   const uint8_t* data, uint16_t len) {
+    if (write_buf_chunks_ >= proto::WRITE_BATCH_CHUNKS) {
+        return proto::STATUS_ERR_INVALID_ARGS;
+    }
+    size_t disk_bytes = 2 + static_cast<size_t>(len) + crypto::TAG_LEN;
+    if (write_buf_disk_len_ + disk_bytes > sizeof(write_batch_buf)) {
+        return proto::STATUS_ERR_INVALID_ARGS;
+    }
+
     uint8_t nonce[crypto::NONCE_LEN];
     uint8_t aad[8];
     make_chunk_nonce(write_base_nonce_, chunk_idx, nonce);
     make_chunk_aad(file_id, chunk_idx, aad);
 
-    proto::write_u16_le(write_io_buf, len);
+    uint8_t* dst = write_batch_buf + write_buf_disk_len_;
+    proto::write_u16_le(dst, len);
     bool ok = gcm_.encrypt(
         nonce,
         aad, sizeof(aad),
         data, len,
-        write_io_buf + 2,
-        write_io_buf + 2 + len
+        dst + 2,
+        dst + 2 + len
     );
     if (!ok) {
         return proto::STATUS_ERR_CRYPTO;
     }
-
-    SdActivityLed led(25);
-    size_t disk_bytes = 2 + static_cast<size_t>(len) + crypto::TAG_LEN;
-    if (write_file_.write(write_io_buf, disk_bytes) != disk_bytes) {
-        return proto::STATUS_ERR_IO;
-    }
+    write_buf_disk_len_ += disk_bytes;
+    write_buf_chunks_++;
     return proto::STATUS_OK;
+}
+
+proto::Status VaultStorage::flush_write_buffer() {
+    if (write_buf_chunks_ == 0) return proto::STATUS_OK;
+    SdActivityLed led(25);
+    size_t disk_bytes = write_buf_disk_len_;
+    proto::Status st = proto::STATUS_OK;
+    if (write_file_.write(write_batch_buf, disk_bytes) != disk_bytes) {
+        st = proto::STATUS_ERR_IO;
+    }
+    write_buf_chunks_ = 0;
+    write_buf_disk_len_ = 0;
+    crypto::zeroize(write_batch_buf, sizeof(write_batch_buf));
+    return st;
 }
 
 proto::Status VaultStorage::write_begin(const std::string& path, uint32_t mode,
@@ -1244,8 +1268,9 @@ proto::Status VaultStorage::write_begin(const std::string& path, uint32_t mode,
     return proto::STATUS_OK;
 }
 
-proto::Status VaultStorage::write_chunk(uint32_t file_id, uint32_t chunk_idx,
-                                        const uint8_t* data, uint16_t len) {
+proto::Status VaultStorage::write_chunk_prepare(uint32_t file_id, uint32_t chunk_idx,
+                                                uint16_t len, bool& needs_commit) {
+    needs_commit = false;
     if (state_ != proto::STATE_UNLOCKED) return proto::STATUS_ERR_LOCKED;
     if (!write_active_ || write_file_id_ != file_id) {
         return proto::STATUS_ERR_INVALID_ARGS;
@@ -1261,18 +1286,34 @@ proto::Status VaultStorage::write_chunk(uint32_t file_id, uint32_t chunk_idx,
         abort_active_write();
         return proto::STATUS_ERR_INVALID_ARGS;
     }
+    if (write_buf_chunks_ >= proto::WRITE_BATCH_CHUNKS ||
+        write_buf_disk_len_ + 2 + len + crypto::TAG_LEN > sizeof(write_batch_buf)) {
+        abort_active_write();
+        return proto::STATUS_ERR_INVALID_ARGS;
+    }
+    needs_commit = true;
+    return proto::STATUS_OK;
+}
 
-    proto::Status st = encrypt_and_write_chunk(file_id, chunk_idx, data, len);
+proto::Status VaultStorage::write_chunk_commit(uint32_t file_id, uint32_t chunk_idx,
+                                               const uint8_t* data, uint16_t len) {
+    if (!write_active_ || write_file_id_ != file_id) {
+        return proto::STATUS_ERR_INVALID_ARGS;
+    }
+    proto::Status st = append_chunk_to_buffer(file_id, chunk_idx, data, len);
+    if (st == proto::STATUS_OK) {
+        write_expected_chunk_++;
+        write_total_bytes_ += len;
+        if (write_buf_chunks_ >= proto::WRITE_BATCH_CHUNKS) {
+            st = flush_write_buffer();
+        }
+    }
     if (st != proto::STATUS_OK) {
         abort_active_write();
         BoardLog::logf("WRITE", "chunk err=%d fid=%lu chunk=%lu", static_cast<int>(st),
                        static_cast<unsigned long>(file_id), static_cast<unsigned long>(chunk_idx));
-        return st;
     }
-
-    write_expected_chunk_++;
-    write_total_bytes_ += len;
-    return proto::STATUS_OK;
+    return st;
 }
 
 proto::Status VaultStorage::write_end(uint32_t file_id, uint32_t total_size) {
@@ -1280,6 +1321,13 @@ proto::Status VaultStorage::write_end(uint32_t file_id, uint32_t total_size) {
     if (!write_active_ || write_file_id_ != file_id || total_size != write_total_bytes_) {
         abort_active_write();
         return proto::STATUS_ERR_INVALID_ARGS;
+    }
+
+    proto::Status flush_st = flush_write_buffer();
+    if (flush_st != proto::STATUS_OK) {
+        abort_active_write();
+        BoardLog::logf("WRITE", "end flush err fid=%lu", static_cast<unsigned long>(file_id));
+        return flush_st;
     }
 
     SdActivityLed led;
@@ -1295,6 +1343,10 @@ proto::Status VaultStorage::write_end(uint32_t file_id, uint32_t total_size) {
         SD_MMC.remove(tmp_path.c_str());
         write_active_ = false;
         write_file_id_ = 0;
+        write_expected_chunk_ = 0;
+        write_total_bytes_ = 0;
+        write_buf_chunks_ = 0;
+        write_buf_disk_len_ = 0;
         write_path_.clear();
         crypto::zeroize(write_base_nonce_, sizeof(write_base_nonce_));
         BoardLog::logf("WRITE", "rename err fid=%lu", static_cast<unsigned long>(file_id));
@@ -1323,6 +1375,10 @@ proto::Status VaultStorage::write_end(uint32_t file_id, uint32_t total_size) {
 
     write_active_ = false;
     write_file_id_ = 0;
+    write_expected_chunk_ = 0;
+    write_total_bytes_ = 0;
+    write_buf_chunks_ = 0;
+    write_buf_disk_len_ = 0;
     write_path_.clear();
     crypto::zeroize(write_base_nonce_, sizeof(write_base_nonce_));
 

@@ -1,8 +1,8 @@
 use crate::error::{Result, VaultError};
 use crate::protocol::{
     crc32_frame, encode_frame, parse_index_plain, status_to_error, Command, DeviceInfo,
-    DeviceStatus, ParsedIndex, VaultState, CHUNK_SIZE, DEFAULT_BAUD, LEGACY_BAUD, MAX_PAYLOAD,
-    SYNC_0, SYNC_1,
+    DeviceStatus, ParsedIndex, VaultState, CAP_BATCH_READ, CAP_FAST_BAUD,
+    CHUNK_SIZE, DEFAULT_BAUD, FAST_BAUD, MAX_PAYLOAD, READ_BATCH_CHUNKS, SYNC_0, SYNC_1,
 };
 use serialport::SerialPort;
 use std::io::{Read, Write};
@@ -11,6 +11,12 @@ use std::time::{Duration, Instant};
 use zeroize::Zeroize;
 
 const STATUS_ERR_CRC_CODE: u8 = 0x0D;
+
+fn zeroize_chunk_results(results: &mut Vec<(Vec<u8>, usize, bool)>) {
+    for (mut buf, _, _) in results.drain(..) {
+        buf.zeroize();
+    }
+}
 
 pub fn list_serial_ports() -> Vec<String> {
     let mut ports: Vec<String> = serialport::available_ports()
@@ -27,6 +33,8 @@ pub struct VaultClient {
     port_name: String,
     port: Box<dyn SerialPort>,
     seq: u8,
+    baud: u32,
+    capabilities: u32,
     /// Serializes multi-step write transactions (`write_begin` -> `write_chunk*` -> `write_end`)
     /// across concurrent FUSE mounts and parallel file copies so two writers never abort each other.
     write_gate: Arc<StdMutex<()>>,
@@ -58,32 +66,118 @@ impl VaultClient {
             port_name: port_name.to_string(),
             port,
             seq: 1,
+            baud: DEFAULT_BAUD,
+            capabilities: 0,
             write_gate: Arc::new(StdMutex::new(())),
         };
 
-        // Fast path: if opening the port did NOT reset ESP32, it answers immediately (<15ms)
-        for &baud in &[DEFAULT_BAUD, LEGACY_BAUD] {
-            let _ = client.port.set_baud_rate(baud);
-            let _ = client.port.clear(serialport::ClearBuffer::Input);
-            if let Ok(info) = client.ping_once(Duration::from_millis(140)) {
-                return Ok((client, info));
+        // Probe in priority order: fresh boot is 921600, an already-negotiated connection is 1.5 Mbaud.
+        let probe = |client: &mut Self, timeout_ms: u64| -> Option<DeviceInfo> {
+            for &baud in &[FAST_BAUD, DEFAULT_BAUD] {
+                let _ = client.port.set_baud_rate(baud);
+                client.baud = baud;
+                let _ = client.port.clear(serialport::ClearBuffer::Input);
+                if let Ok(info) = client.ping_once(Duration::from_millis(timeout_ms)) {
+                    return Some(info);
+                }
             }
+            None
+        };
+
+        // Fast path: if opening the port did NOT reset ESP32, it answers immediately (<15ms)
+        if let Some(info) = probe(&mut client, 110) {
+            let info = client.finish_connect_baud(info);
+            return Ok((client, info));
         }
 
         // Slow path: opening the port triggered DTR auto-reset; give ESP32 ~240ms to boot
         let mut last_err = VaultError::Timeout;
         for round in 0..rounds {
             std::thread::sleep(Duration::from_millis(if round == 0 { 240 } else { 180 }));
-            for &baud in &[DEFAULT_BAUD, LEGACY_BAUD] {
-                let _ = client.port.set_baud_rate(baud);
-                let _ = client.port.clear(serialport::ClearBuffer::Input);
-                match client.ping_once(Duration::from_millis(220)) {
-                    Ok(info) => return Ok((client, info)),
-                    Err(e) => last_err = e,
+            match probe(&mut client, 180) {
+                Some(info) => {
+                    let info = client.finish_connect_baud(info);
+                    return Ok((client, info));
                 }
+                None => last_err = VaultError::Timeout,
             }
         }
         Err(last_err)
+    }
+
+    /// Negotiate the 1.5 Mbaud fast link on FW v2.1.8+. Falls back safely to the
+    /// boot baud for older firmware or if the USB-UART bridge cannot sustain it.
+    fn finish_connect_baud(&mut self, mut info: DeviceInfo) -> DeviceInfo {
+        self.capabilities = info.capabilities;
+        if info.capabilities & CAP_FAST_BAUD == 0 {
+            log::info!("UART link {} baud (device has no fast-baud capability)", self.baud);
+            return info;
+        }
+        if self.baud == FAST_BAUD {
+            log::info!("UART link {} baud (already fast, caps {:#x})", self.baud, self.capabilities);
+            return info;
+        }
+        let old_baud = self.baud;
+        let req = FAST_BAUD.to_le_bytes();
+        let ack = self.send_and_recv_once(Command::SetBaud, &req, Duration::from_millis(700));
+        let sync_any = |client: &mut Self| -> Option<DeviceInfo> {
+            for &baud in &[FAST_BAUD, DEFAULT_BAUD, old_baud] {
+                let _ = client.port.set_baud_rate(baud);
+                client.baud = baud;
+                let _ = client.port.clear(serialport::ClearBuffer::Input);
+                if let Ok(updated) = client.ping_once(Duration::from_millis(220)) {
+                    client.capabilities = updated.capabilities;
+                    return Some(updated);
+                }
+            }
+            None
+        };
+        match ack {
+            Ok(Ok(_)) => {
+                // Give the ESP32 a moment to drain the old-baud ACK and switch its UART clock.
+                std::thread::sleep(Duration::from_millis(30));
+                let _ = self.port.set_baud_rate(FAST_BAUD);
+                self.baud = FAST_BAUD;
+                let _ = self.port.clear(serialport::ClearBuffer::Input);
+                if let Ok(updated) = self.ping_once(Duration::from_millis(300)) {
+                    self.capabilities = updated.capabilities;
+                    log::info!("UART link negotiated at {} baud (caps {:#x})", self.baud, self.capabilities);
+                    return updated;
+                }
+                log::warn!("Fast-baud ping failed at {} baud; waiting for firmware auto-revert", FAST_BAUD);
+                // Bridge/chip could not sustain fast baud: firmware auto-reverts to BOOT_BAUD
+                // after ~1.5s with no valid frame; wait for that and re-sync at 921600.
+                std::thread::sleep(Duration::from_millis(1700));
+                let _ = self.port.set_baud_rate(DEFAULT_BAUD);
+                self.baud = DEFAULT_BAUD;
+                let _ = self.port.clear(serialport::ClearBuffer::Input);
+                if let Ok(recovered) = self.ping_once(Duration::from_millis(300)) {
+                    self.capabilities = recovered.capabilities;
+                    log::warn!("Fast-baud negotiation failed; fell back to {} baud (caps {:#x})", self.baud, self.capabilities);
+                    return recovered;
+                }
+                // Last chance: device might still be at one of the probed rates.
+                if let Some(recovered) = sync_any(self) {
+                    log::warn!("Fast-baud negotiation recovered at {} baud", self.baud);
+                    return recovered;
+                }
+                log::warn!("Fast-baud negotiation failed completely; staying at {} baud", self.baud);
+                info.capabilities &= !CAP_FAST_BAUD;
+                self.capabilities = info.capabilities;
+                info
+            }
+            _ => {
+                // The ACK may have been lost after the firmware already switched baud.
+                if let Some(recovered) = sync_any(self) {
+                    log::warn!("SetBaud ACK error but link recovered at {} baud", self.baud);
+                    return recovered;
+                }
+                log::warn!("SetBaud failed; disabling fast-baud capability at {} baud", self.baud);
+                info.capabilities &= !CAP_FAST_BAUD;
+                self.capabilities = info.capabilities;
+                info
+            }
+        }
     }
 
     pub fn port_name(&self) -> &str {
@@ -114,6 +208,7 @@ impl VaultClient {
                 | Command::Lock
                 | Command::ListIndex
                 | Command::ReadChunk
+                | Command::ReadChunks
                 | Command::WriteChunk
                 | Command::WriteAbort
                 | Command::Setattr
@@ -171,25 +266,14 @@ impl VaultClient {
         }
     }
 
-    /// Single frame exchange attempt. Returns `Ok(Ok(payload))` on success,
-    /// `Ok(Err(STATUS_ERR_CRC_CODE))` if ESP32 rejected the request CRC before executing it,
-    /// or `Err(VaultError)` on timeout / response error.
-    fn send_and_recv_once(
+    /// Reads one complete response frame matching `seq`.
+    /// Returns `Ok(Ok(payload))` on success, `Ok(Err(STATUS_ERR_CRC_CODE))` if ESP32
+    /// rejected the request CRC before executing it, or `Err(VaultError)`.
+    fn recv_frame_once(
         &mut self,
-        cmd: Command,
-        payload: &[u8],
-        timeout: Duration,
+        seq: u8,
+        deadline: Instant,
     ) -> Result<std::result::Result<Vec<u8>, u8>> {
-        self.drain_and_log_unsolicited();
-        let _ = self.port.clear(serialport::ClearBuffer::Input);
-
-        let seq = self.next_seq();
-        let frame = encode_frame(cmd, seq, payload)?;
-        self.port.write_all(&frame)?;
-        self.port.flush()?;
-
-        let deadline = Instant::now() + timeout;
-
         // Scan for SYNC_0, SYNC_1 (handles consecutive 0xAA bytes and logs any panic/console text)
         let mut b = [0u8; 1];
         let mut have_sync0 = false;
@@ -269,6 +353,31 @@ impl VaultClient {
         }
     }
 
+    /// Sends one request frame at the current baud, draining stale input first.
+    fn send_request(&mut self, cmd: Command, payload: &[u8]) -> Result<u8> {
+        self.drain_and_log_unsolicited();
+        let _ = self.port.clear(serialport::ClearBuffer::Input);
+        let seq = self.next_seq();
+        let frame = encode_frame(cmd, seq, payload)?;
+        self.port.write_all(&frame)?;
+        self.port.flush()?;
+        Ok(seq)
+    }
+
+    /// Single frame exchange attempt. Returns `Ok(Ok(payload))` on success,
+    /// `Ok(Err(STATUS_ERR_CRC_CODE))` if ESP32 rejected the request CRC before executing it,
+    /// or `Err(VaultError)` on timeout / response error.
+    fn send_and_recv_once(
+        &mut self,
+        cmd: Command,
+        payload: &[u8],
+        timeout: Duration,
+    ) -> Result<std::result::Result<Vec<u8>, u8>> {
+        let seq = self.send_request(cmd, payload)?;
+        let deadline = Instant::now() + timeout;
+        self.recv_frame_once(seq, deadline)
+    }
+
     fn send_and_recv(
         &mut self,
         cmd: Command,
@@ -341,16 +450,25 @@ impl VaultClient {
         }
         let board_name =
             String::from_utf8_lossy(&p[2 + flen + 1..2 + flen + 1 + blen]).into_owned();
+        let caps_off = 2 + flen + 1 + blen;
+        let capabilities = if p.len() >= caps_off + 4 {
+            u32::from_le_bytes(p[caps_off..caps_off + 4].try_into().unwrap())
+        } else {
+            0
+        };
         Ok(DeviceInfo {
             protocol_version,
             firmware_version,
             board_name,
+            capabilities,
         })
     }
 
     pub fn ping(&mut self) -> Result<DeviceInfo> {
         let p = self.send_and_recv(Command::Ping, &[], Duration::from_millis(600))?;
-        Self::parse_ping(&p)
+        let info = Self::parse_ping(&p)?;
+        self.capabilities = info.capabilities;
+        Ok(info)
     }
 
     pub fn set_time(&mut self, unix_secs: u64) -> Result<()> {
@@ -491,6 +609,133 @@ impl VaultClient {
         Ok((p[5..].to_vec(), total_size, is_last))
     }
 
+    /// Reads up to READ_BATCH_CHUNKS consecutive chunks in one request. The firmware
+    /// streams one response frame per chunk back-to-back, overlapping SD/crypto work
+    /// with UART TX and eliminating the per-chunk round-trip gap. Automatically
+    /// falls back to single-chunk READ_CHUNK on older firmware.
+    pub fn read_chunks(
+        &mut self,
+        file_id: u32,
+        start_chunk: u32,
+        count: usize,
+    ) -> Result<Vec<(Vec<u8>, usize, bool)>> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        if count > READ_BATCH_CHUNKS {
+            let mut out = Vec::with_capacity(count);
+            let mut c = start_chunk;
+            let mut left = count;
+            while left > 0 {
+                let take = left.min(READ_BATCH_CHUNKS);
+                let mut part = self.read_chunks(file_id, c, take)?;
+                out.append(&mut part);
+                c = c.wrapping_add(take as u32);
+                left -= take;
+            }
+            return Ok(out);
+        }
+        if self.capabilities & CAP_BATCH_READ == 0 || count == 1 {
+            let mut out = Vec::with_capacity(count);
+            for i in 0..count {
+                match self.read_chunk(file_id, start_chunk + i as u32) {
+                    Ok(item) => out.push(item),
+                    Err(e) => {
+                        zeroize_chunk_results(&mut out);
+                        return Err(e);
+                    }
+                }
+            }
+            return Ok(out);
+        }
+
+        let mut req = [0u8; 10];
+        req[0..4].copy_from_slice(&file_id.to_le_bytes());
+        req[4..8].copy_from_slice(&start_chunk.to_le_bytes());
+        req[8..10].copy_from_slice(&(count as u16).to_le_bytes());
+
+        let max_attempts = 2usize;
+        let mut attempt = 0usize;
+        let mut crc_retries = 0usize;
+        loop {
+            let seq = self.send_request(Command::ReadChunks, &req)?;
+            let mut results: Vec<(Vec<u8>, usize, bool)> = Vec::with_capacity(count);
+            let mut transient_err: Option<VaultError> = None;
+            let mut request_crc_rejected = false;
+            let mut fatal_err: Option<VaultError> = None;
+
+            for _ in 0..count {
+                let deadline = Instant::now() + Duration::from_secs(4);
+                match self.recv_frame_once(seq, deadline) {
+                    Ok(Ok(p)) => {
+                        if p.len() < 5 {
+                            fatal_err = Some(VaultError::MalformedResponse(
+                                "Short READ_CHUNKS frame".into(),
+                            ));
+                            break;
+                        }
+                        let total_size =
+                            u32::from_le_bytes(p[0..4].try_into().unwrap()) as usize;
+                        let is_last = p[4] != 0;
+                        results.push((p[5..].to_vec(), total_size, is_last));
+                        if is_last {
+                            break;
+                        }
+                    }
+                    Ok(Err(STATUS_ERR_CRC_CODE)) => {
+                        request_crc_rejected = true;
+                        break;
+                    }
+                    Ok(Err(other)) => {
+                        fatal_err = Some(match status_to_error(other) {
+                            Err(e) => e,
+                            Ok(()) => VaultError::UnknownStatus(other),
+                        });
+                        break;
+                    }
+                    Err(e @ VaultError::Timeout) | Err(e @ VaultError::CrcMismatch) => {
+                        transient_err = Some(e);
+                        break;
+                    }
+                    Err(e) => {
+                        fatal_err = Some(e);
+                        break;
+                    }
+                }
+            }
+
+            if let Some(e) = fatal_err {
+                zeroize_chunk_results(&mut results);
+                return Err(e);
+            }
+            if request_crc_rejected {
+                zeroize_chunk_results(&mut results);
+                if crc_retries < 2 {
+                    crc_retries += 1;
+                    log::warn!("ESP32 reported request CRC mismatch for ReadChunks, retrying...");
+                    std::thread::sleep(Duration::from_millis(15));
+                    continue;
+                }
+                return Err(VaultError::CrcMismatch);
+            }
+            if let Some(e) = transient_err {
+                zeroize_chunk_results(&mut results);
+                if attempt + 1 < max_attempts {
+                    attempt += 1;
+                    log::warn!(
+                        "Transient UART timeout/CRC on ReadChunks (attempt {}/{}), retransmitting...",
+                        attempt,
+                        max_attempts
+                    );
+                    std::thread::sleep(Duration::from_millis(35));
+                    continue;
+                }
+                return Err(e);
+            }
+            return Ok(results);
+        }
+    }
+
     pub fn read_file(&mut self, file_id: u32) -> Result<Vec<u8>> {
         let mut data = Vec::new();
         let mut chunk_idx = 0u32;
@@ -532,6 +777,16 @@ impl VaultClient {
         Ok(())
     }
 
+    /// Writes consecutive chunks using single-chunk WRITE_CHUNK frames. The device
+    /// coalesces consecutive chunks into batched SD writes internally while keeping
+    /// the wire protocol compact enough for the ESP32's RAM budget.
+    pub fn write_chunks(&mut self, file_id: u32, start_chunk: u32, data: &[u8]) -> Result<()> {
+        for (i, chunk) in data.chunks(CHUNK_SIZE).enumerate() {
+            self.write_chunk(file_id, start_chunk + i as u32, chunk)?;
+        }
+        Ok(())
+    }
+
     pub fn write_end(&mut self, file_id: u32, total_size: u32) -> Result<()> {
         let mut end_req = [0u8; 8];
         end_req[0..4].copy_from_slice(&file_id.to_le_bytes());
@@ -561,11 +816,9 @@ impl VaultClient {
 
     pub fn write_file(&mut self, path: &str, mode: u32, mtime: u64, data: &[u8]) -> Result<u32> {
         let file_id = self.write_begin(path, mode, mtime)?;
-        for (idx, chunk) in data.chunks(CHUNK_SIZE).enumerate() {
-            if let Err(e) = self.write_chunk(file_id, idx as u32, chunk) {
-                let _ = self.write_abort(file_id);
-                return Err(e);
-            }
+        if let Err(e) = self.write_chunks(file_id, 0, data) {
+            let _ = self.write_abort(file_id);
+            return Err(e);
         }
         if let Err(e) = self.write_end(file_id, data.len() as u32) {
             let _ = self.write_abort(file_id);

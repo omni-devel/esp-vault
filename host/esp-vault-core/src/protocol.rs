@@ -5,8 +5,15 @@ pub const SYNC_0: u8 = 0xAA;
 pub const SYNC_1: u8 = 0x55;
 pub const DEFAULT_BAUD: u32 = 921_600;
 pub const LEGACY_BAUD: u32 = 1_500_000;
+pub const FAST_BAUD: u32 = 1_500_000;
 pub const MAX_PAYLOAD: usize = 8400;
 pub const CHUNK_SIZE: usize = 8192;
+pub const WRITE_BATCH_CHUNKS: usize = 2;
+pub const READ_BATCH_CHUNKS: usize = 6;
+
+// Capability bits advertised at the end of PING response (FW v2.1.7+)
+pub const CAP_FAST_BAUD: u32 = 1 << 0;
+pub const CAP_BATCH_READ: u32 = 1 << 1;
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,6 +23,7 @@ pub enum Command {
     SetTime = 0x03,
     GetLogs = 0x04,
     ClearLogs = 0x05,
+    SetBaud = 0x06,
 
     InitVault = 0x10,
     Unlock = 0x11,
@@ -29,6 +37,7 @@ pub enum Command {
     WriteChunk = 0x23,
     WriteEnd = 0x24,
     WriteAbort = 0x2C,
+    ReadChunks = 0x2E,
     Mkdir = 0x25,
     Delete = 0x26,
     Rename = 0x27,
@@ -76,6 +85,8 @@ pub struct DeviceInfo {
     pub protocol_version: u8,
     pub firmware_version: String,
     pub board_name: String,
+    #[serde(default)]
+    pub capabilities: u32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

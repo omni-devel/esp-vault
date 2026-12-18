@@ -66,8 +66,12 @@ public:
 
     proto::Status write_begin(const std::string& path, uint32_t mode, uint64_t mtime,
                               uint32_t& out_file_id);
-    proto::Status write_chunk(uint32_t file_id, uint32_t chunk_idx,
-                              const uint8_t* data, uint16_t len);
+    // Split write into validation (ACK fast) and commit (encrypt + optional SD flush)
+    // so the host can start transmitting the next frame while the ESP32 processes this one.
+    proto::Status write_chunk_prepare(uint32_t file_id, uint32_t chunk_idx, uint16_t len,
+                                      bool& needs_commit);
+    proto::Status write_chunk_commit(uint32_t file_id, uint32_t chunk_idx,
+                                     const uint8_t* data, uint16_t len);
     proto::Status write_end(uint32_t file_id, uint32_t total_size);
     proto::Status write_abort(uint32_t file_id);
 
@@ -107,6 +111,8 @@ private:
     uint8_t write_base_nonce_[crypto::NONCE_LEN];
     uint32_t write_expected_chunk_;
     uint32_t write_total_bytes_;
+    uint16_t write_buf_chunks_;
+    size_t write_buf_disk_len_;
     File write_file_;
 
     // Cached read handle for fast sequential chunk reads
@@ -115,8 +121,9 @@ private:
     uint8_t read_base_nonce_[crypto::NONCE_LEN];
     File read_file_;
 
-    proto::Status encrypt_and_write_chunk(uint32_t file_id, uint32_t chunk_idx,
-                                          const uint8_t* data, uint16_t len);
+    proto::Status append_chunk_to_buffer(uint32_t file_id, uint32_t chunk_idx,
+                                         const uint8_t* data, uint16_t len);
+    proto::Status flush_write_buffer();
     proto::Status read_and_decrypt_chunk(uint32_t file_id, uint32_t chunk_idx,
                                          uint32_t total_size, uint8_t* out_data,
                                          uint16_t& out_data_len, uint8_t& out_is_last);

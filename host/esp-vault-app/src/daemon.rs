@@ -22,9 +22,14 @@ extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
 }
 
 /// Injects live Wayland/X11 session variables into spawned GUI child processes.
-fn apply_graphical_env(cmd: &mut std::process::Command) {
-    let mut has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
-    let mut has_display = std::env::var_os("DISPLAY").is_some();
+/// Returns false when no usable graphical display is available yet (e.g., during
+/// early login before gnome-shell creates the Wayland socket).
+fn apply_graphical_env(cmd: &mut std::process::Command) -> bool {
+    let mut wayland_name: Option<String> = std::env::var("WAYLAND_DISPLAY").ok();
+    let mut display_name: Option<String> = std::env::var("DISPLAY").ok();
+    let uid = unsafe { libc::geteuid() };
+    let runtime_dir =
+        std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| format!("/run/user/{}", uid));
 
     if let Ok(out) = std::process::Command::new("systemctl")
         .args(["--user", "show-environment"])
@@ -47,32 +52,53 @@ fn apply_graphical_env(cmd: &mut std::process::Command) {
                     {
                         cmd.env(k, v);
                         if k == "WAYLAND_DISPLAY" {
-                            has_wayland = true;
+                            wayland_name = Some(v.to_string());
                         }
                         if k == "DISPLAY" {
-                            has_display = true;
+                            display_name = Some(v.to_string());
                         }
                     }
                 }
             }
         }
     }
+    cmd.env("XDG_RUNTIME_DIR", &runtime_dir);
 
-    let uid = unsafe { libc::geteuid() };
-    let runtime_dir =
-        std::env::var("XDG_RUNTIME_DIR").unwrap_or_else(|_| format!("/run/user/{}", uid));
+    let mut has_wayland = wayland_name
+        .as_deref()
+        .map(|w| {
+            let p = std::path::Path::new(&runtime_dir).join(w);
+            p.exists() || std::path::Path::new("/tmp").join(w).exists()
+        })
+        .unwrap_or(false);
     if !has_wayland {
         for candidate in ["wayland-0", "wayland-1"] {
             if std::path::Path::new(&runtime_dir).join(candidate).exists() {
                 cmd.env("WAYLAND_DISPLAY", candidate);
-                cmd.env("XDG_RUNTIME_DIR", &runtime_dir);
+                has_wayland = true;
                 break;
             }
         }
     }
-    if !has_display && std::path::Path::new("/tmp/.X11-unix/X0").exists() {
-        cmd.env("DISPLAY", ":0");
+    if !has_wayland {
+        cmd.env_remove("WAYLAND_DISPLAY");
     }
+
+    let mut has_x11 = display_name
+        .as_deref()
+        .and_then(|d| d.strip_prefix(':'))
+        .and_then(|d| d.split('.').next())
+        .map(|n| std::path::Path::new(&format!("/tmp/.X11-unix/X{}", n)).exists())
+        .unwrap_or(false);
+    if !has_x11 && std::path::Path::new("/tmp/.X11-unix/X0").exists() {
+        cmd.env("DISPLAY", ":0");
+        has_x11 = true;
+    }
+    if !has_x11 {
+        cmd.env_remove("DISPLAY");
+    }
+
+    has_wayland || has_x11
 }
 
 /// Ensures at most ONE `unlock-prompt` dialog is open at any time, with a brief cooldown after cancel.
@@ -112,7 +138,12 @@ fn try_spawn_unlock_prompt(
 
     let mut cmd = std::process::Command::new(exe);
     cmd.arg("unlock-prompt");
-    apply_graphical_env(&mut cmd);
+    if !apply_graphical_env(&mut cmd) {
+        // No Wayland/X11 display available yet (e.g., login is still starting).
+        // Do not spawn a doomed GUI process; callers can retry later.
+        gate_arc.lock().prompt_open.store(false, Ordering::Release);
+        return false;
+    }
 
     match cmd.spawn() {
         Ok(mut child) => {
@@ -354,9 +385,9 @@ impl DaemonState {
             if st.state == VaultState::Locked {
                 self.arm_locked_gatekeepers();
                 if self.config.auto_mount_on_connect {
-                    self.prompted_for_current_connection = true;
                     let ctrls = self.all_controls();
                     if try_spawn_unlock_prompt(Arc::clone(&self.prompt_gate), false, ctrls) {
+                        self.prompted_for_current_connection = true;
                         self.log("Launching password unlock prompt...");
                     }
                 }
@@ -1515,9 +1546,9 @@ pub fn run_daemon() -> Result<(), String> {
                     {
                         st.arm_locked_gatekeepers();
                         if st.config.auto_mount_on_connect {
-                            st.prompted_for_current_connection = true;
                             let ctrls = st.all_controls();
                             if try_spawn_unlock_prompt(Arc::clone(&st.prompt_gate), false, ctrls) {
+                                st.prompted_for_current_connection = true;
                                 st.log("Launching password unlock prompt...");
                             }
                         }

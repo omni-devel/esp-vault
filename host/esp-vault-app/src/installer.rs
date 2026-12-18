@@ -128,7 +128,7 @@ pub fn install_to_system() -> Result<String, String> {
          RestartSec=3\n\
          \n\
          [Install]\n\
-         WantedBy=graphical-session.target default.target\n",
+         WantedBy=graphical-session.target\n",
         st.bin_path.display()
     );
     std::fs::write(&st.service_path, service_content)

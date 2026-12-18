@@ -1363,6 +1363,16 @@ impl Filesystem for EspVaultFs {
         offset: i64,
         mut reply: ReplyDirectory,
     ) {
+        if !self.control.is_unlocked() {
+            // Never block directory enumeration while locked: desktop volume monitors
+            // (gvfs-udisks2) opendir every mount at login, and blocking here hangs GNOME.
+            // Trigger the unlock prompt asynchronously and return an empty listing.
+            if let Some(ref cb) = self.on_locked_access {
+                cb();
+            }
+            reply.ok();
+            return;
+        }
         if let Err(e) = self.ensure_unlocked() {
             reply.error(e);
             return;

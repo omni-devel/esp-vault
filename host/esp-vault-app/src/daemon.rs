@@ -212,6 +212,22 @@ impl DaemonState {
             .unwrap_or(0)
     }
 
+    fn latest_io_generation(&self) -> u64 {
+        self.mounted
+            .values()
+            .map(|m| m.control().io_generation())
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Resets the sliding session timeout to the full configured duration after
+    /// any vault I/O operation (read, write, metadata change, etc.).
+    fn refresh_session_timer(&mut self) {
+        if self.session_expires_at.is_some() {
+            self.start_session_timer();
+        }
+    }
+
     fn mark_all_locked(&self) {
         for m in self.mounted.values() {
             m.mark_locked();
@@ -975,6 +991,7 @@ fn process_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) -> IpcRespo
                         }
                     }
                     st.log(format!("Created volume '{}' (ID: {})", clean_label, vol_id));
+                    st.refresh_session_timer();
                     IpcResponse::Ok {
                         snapshot: st.snapshot(),
                         message: Some(format!("Volume '{}' created.", clean_label)),
@@ -1008,6 +1025,7 @@ fn process_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) -> IpcRespo
                         st.entries = parsed.entries;
                     }
                     st.log(format!("Renamed volume {} to '{}'", volume_id, clean_label));
+                    st.refresh_session_timer();
                     IpcResponse::Ok {
                         snapshot: st.snapshot(),
                         message: Some(format!("Volume renamed to '{}'.", clean_label)),
@@ -1044,6 +1062,7 @@ fn process_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) -> IpcRespo
                     }
                     st.sync_fs_usage();
                     st.log(format!("Deleted volume {}", volume_id));
+                    st.refresh_session_timer();
                     IpcResponse::Ok {
                         snapshot: st.snapshot(),
                         message: Some("Volume and its encrypted files deleted.".into()),
@@ -1202,6 +1221,7 @@ fn process_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) -> IpcRespo
                     }
                     st.sync_fs_usage();
                     st.log(format!("Created directory: {}", clean));
+                    st.refresh_session_timer();
                     IpcResponse::Ok {
                         snapshot: st.snapshot(),
                         message: Some(format!("Directory '{}' created.", clean)),
@@ -1233,6 +1253,7 @@ fn process_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) -> IpcRespo
                     }
                     st.sync_fs_usage();
                     st.log(format!("Deleted entry: {}", clean));
+                    st.refresh_session_timer();
                     IpcResponse::Ok {
                         snapshot: st.snapshot(),
                         message: Some(format!("Deleted '{}'.", clean)),
@@ -1398,6 +1419,7 @@ pub fn run_daemon() -> Result<(), String> {
         let mut port_cache = PortCache::new(poll_state.lock().cached_port.clone());
         let mut last_heartbeat = Instant::now();
         let mut last_seen_io_unix: u64 = 0;
+        let mut last_seen_io_generation: u64 = 0;
 
         loop {
             // Step 1: Fast state check under brief lock (<0.05ms)
@@ -1405,12 +1427,16 @@ pub fn run_daemon() -> Result<(), String> {
                 let mut st = poll_state.lock();
                 let active_io = st.any_io_active();
                 let latest_io = st.latest_io_unix();
-                if active_io || latest_io > last_seen_io_unix {
-                    last_seen_io_unix = latest_io;
-                    // Sliding session timeout: keep extending while data is being read/written
-                    if st.session_expires_at.is_some() {
-                        st.start_session_timer();
-                    }
+                let latest_io_gen = st.latest_io_generation();
+                if active_io
+                    || latest_io > last_seen_io_unix
+                    || latest_io_gen != last_seen_io_generation
+                {
+                    // Sliding session timeout: every completed/ongoing I/O operation
+                    // restores the full session duration (even cached or sub-second I/O).
+                    last_seen_io_unix = last_seen_io_unix.max(latest_io);
+                    last_seen_io_generation = latest_io_gen;
+                    st.refresh_session_timer();
                 }
 
                 let expired = if let Some(exp) = st.session_expires_at {

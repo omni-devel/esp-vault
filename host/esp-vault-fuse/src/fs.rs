@@ -23,6 +23,11 @@ const TTL: Duration = Duration::from_secs(10);
 /// FUSE event loop is never stuck behind a long file copy and the desktop never freezes.
 static META_PENDING: AtomicUsize = AtomicUsize::new(0);
 
+/// Monotonic counter bumped on every real/virtual file I/O operation served by
+/// any mounted volume. The daemon/GUI compares it between polls so even a cached
+/// or very short read/write always refreshes the session lock timer.
+static GLOBAL_IO_GENERATION: AtomicU64 = AtomicU64::new(0);
+
 /// Locks the UART client for a bulk chunk transfer, politely yielding while any
 /// latency-critical metadata operation is waiting (bounded to 400 ms).
 fn lock_bulk(client: &Arc<Mutex<VaultClient>>) -> MutexGuard<'_, VaultClient> {
@@ -175,6 +180,11 @@ impl VaultFsControl {
 
     pub fn touch_io(&self) {
         self.last_io_unix.store(now_unix(), Ordering::Relaxed);
+        GLOBAL_IO_GENERATION.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn io_generation(&self) -> u64 {
+        GLOBAL_IO_GENERATION.load(Ordering::Acquire)
     }
 
     pub fn is_io_active(&self) -> bool {
@@ -1539,6 +1549,8 @@ impl Filesystem for EspVaultFs {
             reply.error(e);
             return;
         }
+        // Any read() is a file I/O operation, even when served entirely from RAM cache.
+        self.control.touch_io();
         if self.active_writes.contains_key(&ino) {
             if let Err(e) = self.finish_active_write_for(ino) {
                 reply.error(e);
@@ -1651,6 +1663,8 @@ impl Filesystem for EspVaultFs {
             reply.error(e);
             return;
         }
+        // Every write() refreshes the session timer, including small/random writes.
+        self.control.touch_io();
 
         let start = offset.max(0) as usize;
 
@@ -1792,6 +1806,7 @@ impl Filesystem for EspVaultFs {
             reply.error(EACCES);
             return;
         }
+        self.control.touch_io();
         self.flush_node_async(ino, reply);
     }
 
@@ -1809,6 +1824,7 @@ impl Filesystem for EspVaultFs {
             reply.ok();
             return;
         }
+        self.control.touch_io();
         self.flush_node_async(ino, reply);
     }
 
@@ -1824,6 +1840,7 @@ impl Filesystem for EspVaultFs {
             reply.error(EACCES);
             return;
         }
+        self.control.touch_io();
         self.flush_node_async(ino, reply);
     }
 

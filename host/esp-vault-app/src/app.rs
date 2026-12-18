@@ -138,6 +138,7 @@ pub struct EspVaultApp {
     direct_client: Option<Arc<Mutex<VaultClient>>>,
     direct_mounted: BTreeMap<String, MountedVault>,
     direct_session_expires: Option<Instant>,
+    direct_last_io_generation: u64,
 
     available_ports: Vec<String>,
     resolved_port: Option<String>,
@@ -227,6 +228,7 @@ impl EspVaultApp {
             direct_client: None,
             direct_mounted: BTreeMap::new(),
             direct_session_expires: None,
+            direct_last_io_generation: 0,
             available_ports: ports,
             resolved_port: None,
             device_info: None,
@@ -1347,7 +1349,15 @@ impl EspVaultApp {
                 .direct_mounted
                 .values()
                 .any(|m| m.control().is_io_active());
-            if io_active && self.config.session_timeout_minutes > 0 {
+            let io_generation = self
+                .direct_mounted
+                .values()
+                .map(|m| m.control().io_generation())
+                .max()
+                .unwrap_or(0);
+            let io_seen = io_active || io_generation != self.direct_last_io_generation;
+            self.direct_last_io_generation = io_generation;
+            if io_seen && self.config.session_timeout_minutes > 0 {
                 self.direct_session_expires = Some(
                     Instant::now()
                         + Duration::from_secs(self.config.session_timeout_minutes * 60),

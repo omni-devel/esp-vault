@@ -115,6 +115,7 @@ impl VaultClient {
                 | Command::ListIndex
                 | Command::ReadChunk
                 | Command::WriteChunk
+                | Command::WriteAbort
                 | Command::Setattr
                 | Command::OtaChunk
         )
@@ -539,12 +540,37 @@ impl VaultClient {
         Ok(())
     }
 
+    /// Aborts an in-progress streaming write and removes the partial device temp file.
+    /// Best-effort and idempotent; falls back to an intentionally mismatched WRITE_END
+    /// on firmware older than v2.1.6 (which triggers the device's abort path).
+    pub fn write_abort(&mut self, file_id: u32) -> Result<()> {
+        let req = file_id.to_le_bytes();
+        match self.send_and_recv(Command::WriteAbort, &req, Duration::from_secs(2)) {
+            Ok(_) => Ok(()),
+            Err(VaultError::UnknownStatus(0x01)) => {
+                // FW <= 2.1.5: write_end with an impossible total size aborts the active write.
+                let mut end_req = [0u8; 8];
+                end_req[0..4].copy_from_slice(&file_id.to_le_bytes());
+                end_req[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+                let _ = self.send_and_recv(Command::WriteEnd, &end_req, Duration::from_secs(3));
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     pub fn write_file(&mut self, path: &str, mode: u32, mtime: u64, data: &[u8]) -> Result<u32> {
         let file_id = self.write_begin(path, mode, mtime)?;
         for (idx, chunk) in data.chunks(CHUNK_SIZE).enumerate() {
-            self.write_chunk(file_id, idx as u32, chunk)?;
+            if let Err(e) = self.write_chunk(file_id, idx as u32, chunk) {
+                let _ = self.write_abort(file_id);
+                return Err(e);
+            }
         }
-        self.write_end(file_id, data.len() as u32)?;
+        if let Err(e) = self.write_end(file_id, data.len() as u32) {
+            let _ = self.write_abort(file_id);
+            return Err(e);
+        }
         Ok(file_id)
     }
 

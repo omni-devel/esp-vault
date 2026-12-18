@@ -176,6 +176,8 @@ void VaultStorage::abort_active_write() {
         SD_MMC.remove(tmp.c_str());
         write_active_ = false;
         write_file_id_ = 0;
+        write_expected_chunk_ = 0;
+        write_total_bytes_ = 0;
         write_path_.clear();
         crypto::zeroize(write_base_nonce_, sizeof(write_base_nonce_));
     }
@@ -1325,6 +1327,14 @@ proto::Status VaultStorage::write_end(uint32_t file_id, uint32_t total_size) {
     crypto::zeroize(write_base_nonce_, sizeof(write_base_nonce_));
 
     return save_index() ? proto::STATUS_OK : proto::STATUS_ERR_IO;
+}
+
+proto::Status VaultStorage::write_abort(uint32_t file_id) {
+    if (state_ != proto::STATE_UNLOCKED) return proto::STATUS_ERR_LOCKED;
+    if (!write_active_) return proto::STATUS_OK; // idempotent after timeout/retry
+    if (write_file_id_ != file_id) return proto::STATUS_ERR_INVALID_ARGS;
+    abort_active_write();
+    return proto::STATUS_OK;
 }
 
 proto::Status VaultStorage::mkdir_entry(const std::string& path, uint32_t mode, uint64_t mtime) {

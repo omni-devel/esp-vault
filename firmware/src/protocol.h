@@ -29,6 +29,7 @@ enum Cmd : uint8_t {
     CMD_WRITE_BEGIN     = 0x22,
     CMD_WRITE_CHUNK     = 0x23,
     CMD_WRITE_END       = 0x24,
+    CMD_WRITE_ABORT     = 0x2C,
     CMD_MKDIR           = 0x25,
     CMD_DELETE          = 0x26,
     CMD_RENAME          = 0x27,

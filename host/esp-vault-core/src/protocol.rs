@@ -28,6 +28,7 @@ pub enum Command {
     WriteBegin = 0x22,
     WriteChunk = 0x23,
     WriteEnd = 0x24,
+    WriteAbort = 0x2C,
     Mkdir = 0x25,
     Delete = 0x26,
     Rename = 0x27,

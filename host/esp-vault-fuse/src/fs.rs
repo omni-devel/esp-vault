@@ -1,8 +1,9 @@
 use esp_vault_core::protocol::CHUNK_SIZE;
 use esp_vault_core::{VaultClient, VaultEntry, VaultError};
 use fuser::{
-    FileAttr, FileType, Filesystem, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty,
-    ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow, FUSE_ROOT_ID,
+    FileAttr, FileType, Filesystem, KernelConfig, ReplyAttr, ReplyCreate, ReplyData,
+    ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request,
+    TimeOrNow, FUSE_ROOT_ID,
 };
 use libc::{EACCES, EEXIST, EINVAL, EIO, ENOENT, ENOTDIR, ENOTEMPTY};
 use parking_lot::{Condvar, Mutex, MutexGuard};
@@ -83,16 +84,28 @@ fn write_file_chunked(
         MutexGuard::unlock_fair(c);
         r?
     };
+    let abort = |file_id: u32| {
+        let mut c = lock_bulk(client);
+        let r = c.write_abort(file_id);
+        MutexGuard::unlock_fair(c);
+        let _ = r;
+    };
     for (idx, chunk) in data.chunks(CHUNK_SIZE).enumerate() {
         let mut c = lock_bulk(client);
         let r = c.write_chunk(file_id, idx as u32, chunk);
         MutexGuard::unlock_fair(c);
-        r?;
+        if let Err(e) = r {
+            abort(file_id);
+            return Err(e);
+        }
     }
     let mut c = lock_bulk(client);
     let r = c.write_end(file_id, data.len() as u32);
     MutexGuard::unlock_fair(c);
-    r?;
+    if let Err(e) = r {
+        abort(file_id);
+        return Err(e);
+    }
     Ok(file_id)
 }
 
@@ -267,17 +280,19 @@ enum WriteJob {
     },
 }
 
-/// Non-blocking pipelined background stream writer:
-/// NEVER blocks the FUSE event-loop thread! Backpressure is applied strictly to the
-/// writing process by deferring `ReplyWrite` inside the worker when >= 2 chunks are
-/// already queued. Acquires the shared `write_gate` across the full
-/// `write_begin -> write_chunk* -> write_end` transaction so parallel copies across
-/// multiple files or multiple mounted volumes NEVER abort each other with EINVAL!
+/// Non-blocking background stream writer:
+/// NEVER blocks the FUSE event-loop thread! `ReplyWrite` is deferred until the
+/// request's final chunk has actually been written to ESP32, which provides
+/// natural backpressure with a queue depth of at most one chunk. Dropping an
+/// unfinished stream (unlink/rmdir/lock) sets `cancel`, discards queued chunks
+/// and aborts the partial write on the device. Acquires the shared `write_gate`
+/// across the full `write_begin -> write_chunk* -> write_end/abort` transaction
+/// so parallel copies across multiple files/volumes never abort each other.
 struct ActiveStreamWrite {
     chunks_sent: u32,
     bytes_sent: usize,
     pending: Vec<u8>,
-    queued_chunks: Arc<AtomicUsize>,
+    cancel: Arc<AtomicBool>,
     tx: Option<Sender<WriteJob>>,
 }
 
@@ -294,8 +309,8 @@ impl ActiveStreamWrite {
         chunk_cache: Arc<Mutex<ChunkCache>>,
     ) -> Self {
         let (tx, rx) = mpsc::channel::<WriteJob>();
-        let queued_chunks = Arc::new(AtomicUsize::new(0));
-        let worker_queued = Arc::clone(&queued_chunks);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = Arc::clone(&cancel);
         let io_guard = control.begin_io();
         let worker_control = Arc::clone(&control);
 
@@ -305,21 +320,27 @@ impl ActiveStreamWrite {
             // against any other parallel file copy on this or another mounted volume.
             let _gate = write_gate.lock().unwrap_or_else(|e| e.into_inner());
             let mut failed: Option<VaultError> = None;
-            let file_id = {
+            let mut write_started = false;
+            let mut device_completed = false;
+            let mut file_id = 0u32;
+
+            if worker_cancel.load(Ordering::Acquire) {
+                failed = Some(VaultError::DeviceIo);
+            } else {
                 worker_control.touch_io();
                 let mut c = lock_bulk(&client);
                 match c.write_begin(&dev_path, mode, mtime) {
                     Ok(id) => {
+                        file_id = id;
+                        write_started = true;
                         node_dev_id.store(id, Ordering::Release);
-                        id
                     }
                     Err(e) => {
                         log::warn!("FUSE write_begin({}) failed: {}", dev_path, e);
                         failed = Some(e);
-                        0
                     }
                 }
-            };
+            }
 
             while let Ok(job) = rx.recv() {
                 match job {
@@ -328,6 +349,15 @@ impl ActiveStreamWrite {
                         mut data,
                         reply,
                     } => {
+                        // Cancellation skips all remaining queued chunks without touching
+                        // the UART/SD, so Cancel/SIGINT is not delayed by a drained queue.
+                        if worker_cancel.load(Ordering::Acquire) {
+                            data.zeroize();
+                            if let Some((rep, _)) = reply {
+                                rep.error(libc::EIO);
+                            }
+                            continue;
+                        }
                         if failed.is_none() {
                             worker_control.touch_io();
                             let res = {
@@ -353,7 +383,6 @@ impl ActiveStreamWrite {
                             }
                         }
                         data.zeroize();
-                        worker_queued.fetch_sub(1, Ordering::AcqRel);
                         if let Some((rep, written_len)) = reply {
                             if let Some(ref err) = failed {
                                 rep.error(err_to_errno_ref(err));
@@ -368,10 +397,16 @@ impl ActiveStreamWrite {
                     } => {
                         let final_res = if let Some(err) = failed.take() {
                             Err(err)
+                        } else if worker_cancel.load(Ordering::Acquire) {
+                            Err(VaultError::DeviceIo)
                         } else {
                             worker_control.touch_io();
                             let mut c = lock_bulk(&client);
-                            c.write_end(file_id, total_bytes)
+                            let r = c.write_end(file_id, total_bytes);
+                            if r.is_ok() {
+                                device_completed = true;
+                            }
+                            r
                         };
                         let _ = done_tx.send(final_res);
                         break;
@@ -379,10 +414,16 @@ impl ActiveStreamWrite {
                     WriteJob::FinishAsync { total_bytes, reply } => {
                         let final_res = if let Some(err) = failed.take() {
                             Err(err)
+                        } else if worker_cancel.load(Ordering::Acquire) {
+                            Err(VaultError::DeviceIo)
                         } else {
                             worker_control.touch_io();
                             let mut c = lock_bulk(&client);
-                            c.write_end(file_id, total_bytes)
+                            let r = c.write_end(file_id, total_bytes);
+                            if r.is_ok() {
+                                device_completed = true;
+                            }
+                            r
                         };
                         match final_res {
                             Ok(()) => reply.ok(),
@@ -395,13 +436,28 @@ impl ActiveStreamWrite {
                     }
                 }
             }
+
+            // If the stream ended without a successful write_end (cancel, unlink, I/O error),
+            // remove the partially written temp file and release ESP32's active-write state.
+            // (We still hold `write_gate`, so no other writer can start before this abort.)
+            if write_started && !device_completed {
+                let mut c = lock_bulk(&client);
+                if let Err(e) = c.write_abort(file_id) {
+                    log::debug!(
+                        "FUSE write_abort({}, file_id={}) failed: {}",
+                        dev_path,
+                        file_id,
+                        e
+                    );
+                }
+            }
         });
 
         Self {
             chunks_sent: 0,
             bytes_sent: 0,
             pending: Vec::with_capacity(CHUNK_SIZE * 2),
-            queued_chunks,
+            cancel,
             tx: Some(tx),
         }
     }
@@ -413,7 +469,6 @@ impl ActiveStreamWrite {
     ) -> Result<(), VaultError> {
         let idx = self.chunks_sent;
         let len = chunk.len();
-        self.queued_chunks.fetch_add(1, Ordering::AcqRel);
         if let Some(ref tx) = self.tx {
             if tx
                 .send(WriteJob::Chunk {
@@ -423,7 +478,6 @@ impl ActiveStreamWrite {
                 })
                 .is_err()
             {
-                self.queued_chunks.fetch_sub(1, Ordering::AcqRel);
                 return Err(VaultError::DeviceIo);
             }
         }
@@ -480,7 +534,12 @@ impl ActiveStreamWrite {
 impl Drop for ActiveStreamWrite {
     fn drop(&mut self) {
         self.pending.zeroize();
-        self.tx.take();
+        if self.tx.is_some() {
+            // Dropped without a graceful finish (unlink/rmdir/lock): stop the worker
+            // immediately and make it abort the partial device write.
+            self.cancel.store(true, Ordering::Release);
+            self.tx.take();
+        }
     }
 }
 
@@ -1169,6 +1228,14 @@ impl EspVaultFs {
 }
 
 impl Filesystem for EspVaultFs {
+    fn init(&mut self, _req: &Request<'_>, config: &mut KernelConfig) -> Result<(), libc::c_int> {
+        // Negotiate one UART chunk (8 KiB) per FUSE write request. fuser otherwise
+        // advertises max_write=16 MiB and the kernel sends up to ~1 MiB per write;
+        // that queued 128 encrypted chunks and made Ctrl+C / Cancel take 10-15 s.
+        let _ = config.set_max_write(CHUNK_SIZE as u32);
+        Ok(())
+    }
+
     fn lookup(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
         // Ignore background desktop volume-monitor & indexer probes while locked
         if !self.control.is_unlocked() {
@@ -1726,11 +1793,10 @@ impl Filesystem for EspVaultFs {
                         let chunk =
                             w.pending[offset_in_pending..offset_in_pending + CHUNK_SIZE].to_vec();
                         let is_last_in_batch = ci + 1 == full_chunks;
-                        // Apply smooth backpressure to the copying process ONLY when >= 2 chunks
-                        // are already queued, WITHOUT ever blocking the FUSE event loop!
-                        let chunk_reply = if is_last_in_batch
-                            && w.queued_chunks.load(Ordering::Acquire) >= 2
-                        {
+                        // Defer ReplyWrite until this request's final chunk is actually on
+                        // ESP32. This gives natural backpressure with queue depth <= 1 chunk,
+                        // so Ctrl+C / file-manager Cancel never waits for a large batch.
+                        let chunk_reply = if is_last_in_batch {
                             deferred_reply.take().map(|r| (r, data.len() as u32))
                         } else {
                             None

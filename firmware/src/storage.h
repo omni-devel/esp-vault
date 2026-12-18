@@ -69,6 +69,7 @@ public:
     proto::Status write_chunk(uint32_t file_id, uint32_t chunk_idx,
                               const uint8_t* data, uint16_t len);
     proto::Status write_end(uint32_t file_id, uint32_t total_size);
+    proto::Status write_abort(uint32_t file_id);
 
     proto::Status mkdir_entry(const std::string& path, uint32_t mode, uint64_t mtime);
     proto::Status delete_entry(const std::string& path);

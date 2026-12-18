@@ -14,7 +14,7 @@ static VaultStorage vault;
 static proto::Frame rx_frame;
 static uint8_t tx_buf[proto::MAX_PAYLOAD];
 
-static const char* FW_VERSION = "2.1.5";
+static const char* FW_VERSION = "2.1.6";
 static const char* BOARD_NAME = "ESP32-CAM-AI-Thinker";
 
 // Native brick-proof USB Serial OTA state (strictly gated by physical 5s button hold!)
@@ -256,6 +256,17 @@ static void handle_frame(const proto::Frame& f) {
             uint32_t fid = proto::read_u32_le(f.payload);
             uint32_t total_size = proto::read_u32_le(f.payload + 4);
             proto::Status st = vault.write_end(fid, total_size);
+            proto::send_response(st, f.seq);
+            break;
+        }
+
+        case proto::CMD_WRITE_ABORT: {
+            if (f.len != 4) {
+                proto::send_response(proto::STATUS_ERR_INVALID_ARGS, f.seq);
+                break;
+            }
+            uint32_t fid = proto::read_u32_le(f.payload);
+            proto::Status st = vault.write_abort(fid);
             proto::send_response(st, f.seq);
             break;
         }

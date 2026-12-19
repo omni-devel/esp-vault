@@ -11,7 +11,7 @@ constexpr uint8_t PROTOCOL_VERSION = 1;
 constexpr uint16_t MAX_PAYLOAD = 8400;
 constexpr uint16_t CHUNK_SIZE = 8192;
 constexpr uint8_t WRITE_BATCH_CHUNKS = 2; // device-side SD write coalescing (RAM constrained)
-constexpr uint8_t READ_BATCH_CHUNKS = 6;
+constexpr uint8_t READ_BATCH_CHUNKS = 8;
 
 // Capability bits advertised at the end of PING response (ignored by older hosts)
 constexpr uint32_t CAP_FAST_BAUD   = 1u << 0;

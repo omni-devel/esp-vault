@@ -9,7 +9,7 @@ pub const FAST_BAUD: u32 = 1_500_000;
 pub const MAX_PAYLOAD: usize = 8400;
 pub const CHUNK_SIZE: usize = 8192;
 pub const WRITE_BATCH_CHUNKS: usize = 2;
-pub const READ_BATCH_CHUNKS: usize = 6;
+pub const READ_BATCH_CHUNKS: usize = 8;
 
 // Capability bits advertised at the end of PING response (FW v2.1.7+)
 pub const CAP_FAST_BAUD: u32 = 1 << 0;

@@ -3,7 +3,7 @@ use crate::protocol::{
     crc32_frame, encode_frame, parse_index_plain, status_to_error, Command, DeviceInfo,
     DeviceStatus, ParsedIndex, VaultState, CAP_BATCH_READ, CAP_FAST_BAUD, CAP_MULTI_WRITE,
     CAP_READ_RANGE, CAP_REWRITE,
-    CHUNK_SIZE, DEFAULT_BAUD, FAST_BAUD, MAX_PAYLOAD, READ_BATCH_CHUNKS, SYNC_0, SYNC_1,
+    CHUNK_SIZE, DEFAULT_BAUD, MAX_PAYLOAD, READ_BATCH_CHUNKS, SYNC_0, SYNC_1,
 };
 use serialport::SerialPort;
 use std::io::{Read, Write};
@@ -30,11 +30,50 @@ pub fn list_serial_ports() -> Vec<String> {
     ports
 }
 
+/// Reads USB VID/PID for a ttyUSB/ttyACM port from sysfs.
+fn usb_ids_for_tty(port_name: &str) -> Option<(String, String)> {
+    let tty = port_name.rsplit('/').next()?;
+    let dev = std::fs::canonicalize(format!("/sys/class/tty/{}/device", tty)).ok()?;
+    let mut cur = dev.parent()?.to_path_buf();
+    for _ in 0..5 {
+        let vid = cur.join("idVendor");
+        let pid = cur.join("idProduct");
+        if vid.exists() && pid.exists() {
+            let v = std::fs::read_to_string(&vid).ok()?.trim().to_lowercase();
+            let p = std::fs::read_to_string(&pid).ok()?.trim().to_lowercase();
+            return Some((v, p));
+        }
+        cur = cur.parent()?.to_path_buf();
+    }
+    None
+}
+
+/// Supported/likely baud rates for the attached USB-UART bridge, highest first.
+/// CH340/CH341 has a 32-byte USB bulk OUT endpoint and stalls above 1.5 Mbaud on
+/// this hardware, so it stays at the proven 1.5 Mbaud rate. Faster bridges
+/// (CH343/CH9102, CP2102N, FT232) can use 3–5 Mbaud.
+fn baud_candidates_for_port(port_name: &str) -> Vec<u32> {
+    match usb_ids_for_tty(port_name).as_ref().map(|(v, p)| (v.as_str(), p.as_str())) {
+        Some(("1a86", "55d4")) | Some(("1a86", "55d3")) => {
+            vec![5_000_000, 4_000_000, 3_000_000, 2_000_000, 1_500_000, DEFAULT_BAUD]
+        }
+        Some(("10c4", "ea60")) | Some(("10c4", "ea70")) => {
+            vec![3_000_000, 2_000_000, 1_500_000, DEFAULT_BAUD]
+        }
+        Some(("0403", "6001")) | Some(("0403", "6010")) | Some(("0403", "6011"))
+        | Some(("0403", "6015")) => {
+            vec![3_000_000, 2_000_000, 1_500_000, DEFAULT_BAUD]
+        }
+        _ => vec![1_500_000, DEFAULT_BAUD],
+    }
+}
+
 pub struct VaultClient {
     port_name: String,
     port: Box<dyn SerialPort>,
     seq: u8,
     baud: u32,
+    baud_candidates: Vec<u32>,
     capabilities: u32,
     /// Serializes multi-step write transactions (`write_begin` -> `write_chunk*` -> `write_end`)
     /// across concurrent FUSE mounts and parallel file copies so two writers never abort each other.
@@ -68,13 +107,15 @@ impl VaultClient {
             port,
             seq: 1,
             baud: DEFAULT_BAUD,
+            baud_candidates: baud_candidates_for_port(port_name),
             capabilities: 0,
             write_gate: Arc::new(StdMutex::new(())),
         };
 
-        // Probe in priority order: fresh boot is 921600, an already-negotiated connection is 1.5 Mbaud.
+        // Probe highest-supported bridge rates first, then BOOT_BAUD.
         let probe = |client: &mut Self, timeout_ms: u64| -> Option<DeviceInfo> {
-            for &baud in &[FAST_BAUD, DEFAULT_BAUD] {
+            let bauds = client.baud_candidates.clone();
+            for baud in bauds {
                 let _ = client.port.set_baud_rate(baud);
                 client.baud = baud;
                 let _ = client.port.clear(serialport::ClearBuffer::Input);
@@ -106,79 +147,112 @@ impl VaultClient {
         Err(last_err)
     }
 
-    /// Negotiate the 1.5 Mbaud fast link on FW v2.1.8+. Falls back safely to the
-    /// boot baud for older firmware or if the USB-UART bridge cannot sustain it.
+    fn sync_any_baud(&mut self) -> Option<DeviceInfo> {
+        let mut bauds = vec![self.baud, DEFAULT_BAUD];
+        bauds.extend_from_slice(&self.baud_candidates);
+        bauds.dedup();
+        for baud in bauds {
+            if self.port.set_baud_rate(baud).is_err() {
+                continue;
+            }
+            self.baud = baud;
+            let _ = self.port.clear(serialport::ClearBuffer::Input);
+            if let Ok(info) = self.ping_once(Duration::from_millis(300)) {
+                self.capabilities = info.capabilities;
+                return Some(info);
+            }
+        }
+        None
+    }
+
+    /// Negotiate the fastest bridge-supported UART rate on FW v2.1.8+. Falls back
+    /// through lower rates (and BOOT_BAUD) if the USB-UART bridge cannot sustain it.
     fn finish_connect_baud(&mut self, mut info: DeviceInfo) -> DeviceInfo {
         self.capabilities = info.capabilities;
         if info.capabilities & CAP_FAST_BAUD == 0 {
             log::info!("UART link {} baud (device has no fast-baud capability)", self.baud);
             return info;
         }
-        if self.baud == FAST_BAUD {
-            log::info!("UART link {} baud (already fast, caps {:#x})", self.baud, self.capabilities);
+        let fast_candidates: Vec<u32> = self
+            .baud_candidates
+            .iter()
+            .copied()
+            .filter(|&b| b > DEFAULT_BAUD && b > self.baud)
+            .collect();
+        if fast_candidates.is_empty() {
+            log::info!(
+                "UART link {} baud (already at bridge maximum, caps {:#x})",
+                self.baud,
+                self.capabilities
+            );
             return info;
         }
-        let old_baud = self.baud;
-        let req = FAST_BAUD.to_le_bytes();
-        let ack = self.send_and_recv_once(Command::SetBaud, &req, Duration::from_millis(700));
-        let sync_any = |client: &mut Self| -> Option<DeviceInfo> {
-            for &baud in &[FAST_BAUD, DEFAULT_BAUD, old_baud] {
-                let _ = client.port.set_baud_rate(baud);
-                client.baud = baud;
-                let _ = client.port.clear(serialport::ClearBuffer::Input);
-                if let Ok(updated) = client.ping_once(Duration::from_millis(220)) {
-                    client.capabilities = updated.capabilities;
-                    return Some(updated);
+        for target in fast_candidates {
+            let req = target.to_le_bytes();
+            let ack = self.send_and_recv_once(Command::SetBaud, &req, Duration::from_millis(700));
+            match ack {
+                Ok(Ok(_)) => {
+                    std::thread::sleep(Duration::from_millis(30));
+                    if self.port.set_baud_rate(target).is_ok() {
+                        self.baud = target;
+                        let _ = self.port.clear(serialport::ClearBuffer::Input);
+                        if let Ok(updated) = self.ping_once(Duration::from_millis(300)) {
+                            self.capabilities = updated.capabilities;
+                            log::info!(
+                                "UART link negotiated at {} baud (caps {:#x})",
+                                self.baud,
+                                self.capabilities
+                            );
+                            return updated;
+                        }
+                    }
+                    log::warn!(
+                        "Fast-baud ping failed at {} baud; waiting for firmware auto-revert",
+                        target
+                    );
+                    std::thread::sleep(Duration::from_millis(1700));
+                    let _ = self.port.set_baud_rate(DEFAULT_BAUD);
+                    self.baud = DEFAULT_BAUD;
+                    let _ = self.port.clear(serialport::ClearBuffer::Input);
+                    if let Ok(recovered) = self.ping_once(Duration::from_millis(300)) {
+                        self.capabilities = recovered.capabilities;
+                        log::warn!(
+                            "Baud {} failed; back at {} baud, trying next rate",
+                            target,
+                            self.baud
+                        );
+                        continue;
+                    }
+                    if let Some(recovered) = self.sync_any_baud() {
+                        log::warn!("Fast-baud negotiation recovered at {} baud", self.baud);
+                        return recovered;
+                    }
+                    break;
                 }
-            }
-            None
-        };
-        match ack {
-            Ok(Ok(_)) => {
-                // Give the ESP32 a moment to drain the old-baud ACK and switch its UART clock.
-                std::thread::sleep(Duration::from_millis(30));
-                let _ = self.port.set_baud_rate(FAST_BAUD);
-                self.baud = FAST_BAUD;
-                let _ = self.port.clear(serialport::ClearBuffer::Input);
-                if let Ok(updated) = self.ping_once(Duration::from_millis(300)) {
-                    self.capabilities = updated.capabilities;
-                    log::info!("UART link negotiated at {} baud (caps {:#x})", self.baud, self.capabilities);
-                    return updated;
+                _ => {
+                    log::warn!("SetBaud {} rejected or ACK lost; checking current link", target);
+                    let _ = self.port.set_baud_rate(DEFAULT_BAUD);
+                    self.baud = DEFAULT_BAUD;
+                    let _ = self.port.clear(serialport::ClearBuffer::Input);
+                    let _ = self.ping_once(Duration::from_millis(300));
+                    if let Some(recovered) = self.sync_any_baud() {
+                        if self.baud > DEFAULT_BAUD {
+                            return recovered;
+                        }
+                        continue;
+                    }
+                    break;
                 }
-                log::warn!("Fast-baud ping failed at {} baud; waiting for firmware auto-revert", FAST_BAUD);
-                // Bridge/chip could not sustain fast baud: firmware auto-reverts to BOOT_BAUD
-                // after ~1.5s with no valid frame; wait for that and re-sync at 921600.
-                std::thread::sleep(Duration::from_millis(1700));
-                let _ = self.port.set_baud_rate(DEFAULT_BAUD);
-                self.baud = DEFAULT_BAUD;
-                let _ = self.port.clear(serialport::ClearBuffer::Input);
-                if let Ok(recovered) = self.ping_once(Duration::from_millis(300)) {
-                    self.capabilities = recovered.capabilities;
-                    log::warn!("Fast-baud negotiation failed; fell back to {} baud (caps {:#x})", self.baud, self.capabilities);
-                    return recovered;
-                }
-                // Last chance: device might still be at one of the probed rates.
-                if let Some(recovered) = sync_any(self) {
-                    log::warn!("Fast-baud negotiation recovered at {} baud", self.baud);
-                    return recovered;
-                }
-                log::warn!("Fast-baud negotiation failed completely; staying at {} baud", self.baud);
-                info.capabilities &= !CAP_FAST_BAUD;
-                self.capabilities = info.capabilities;
-                info
-            }
-            _ => {
-                // The ACK may have been lost after the firmware already switched baud.
-                if let Some(recovered) = sync_any(self) {
-                    log::warn!("SetBaud ACK error but link recovered at {} baud", self.baud);
-                    return recovered;
-                }
-                log::warn!("SetBaud failed; disabling fast-baud capability at {} baud", self.baud);
-                info.capabilities &= !CAP_FAST_BAUD;
-                self.capabilities = info.capabilities;
-                info
             }
         }
+        if let Some(recovered) = self.sync_any_baud() {
+            log::warn!("Fast-baud negotiation recovered at {} baud", self.baud);
+            return recovered;
+        }
+        log::warn!("Fast-baud negotiation failed completely; staying at {} baud", self.baud);
+        info.capabilities &= !CAP_FAST_BAUD;
+        self.capabilities = info.capabilities;
+        info
     }
 
     pub fn port_name(&self) -> &str {
@@ -202,11 +276,19 @@ impl VaultClient {
     pub fn recover_link(&mut self) -> Result<DeviceInfo> {
         for round in 0..2 {
             let mut bauds = if round == 0 {
-                vec![self.baud, DEFAULT_BAUD, FAST_BAUD]
+                let mut v = vec![self.baud];
+                v.extend_from_slice(&self.baud_candidates);
+                v.dedup();
+                v
             } else {
-                vec![DEFAULT_BAUD, FAST_BAUD, self.baud]
+                let mut v = self.baud_candidates.clone();
+                v.push(self.baud);
+                v.dedup();
+                v
             };
-            bauds.dedup();
+            if !bauds.contains(&DEFAULT_BAUD) {
+                bauds.push(DEFAULT_BAUD);
+            }
             for baud in bauds {
                 if self.port.set_baud_rate(baud).is_err() {
                     continue;

@@ -15,13 +15,15 @@ static VaultStorage vault;
 static proto::Frame rx_frame;
 static uint8_t tx_buf[proto::MAX_PAYLOAD];
 
-static const char* FW_VERSION = "2.2.1";
+static const char* FW_VERSION = "2.3.0";
 static const char* BOARD_NAME = "ESP32-CAM-AI-Thinker";
 
 static constexpr uint32_t BOOT_BAUD = 921600;
-static constexpr uint32_t LEGACY_BAUD = 1500000;
-static constexpr uint32_t FAST_BAUD = 1500000;
 static constexpr uint32_t BAUD_TRIAL_TIMEOUT_MS = 1500;
+static bool is_supported_baud(uint32_t b) {
+    return b == 921600 || b == 1500000 || b == 2000000 ||
+           b == 3000000 || b == 4000000 || b == 5000000;
+}
 static uint32_t uart_baud = BOOT_BAUD;
 static bool baud_trial_active = false;
 static uint32_t baud_trial_started_ms = 0;
@@ -95,7 +97,7 @@ static void handle_frame(const proto::Frame& f) {
                 break;
             }
             uint32_t new_baud = proto::read_u32_le(f.payload);
-            if (new_baud != BOOT_BAUD && new_baud != LEGACY_BAUD && new_baud != FAST_BAUD) {
+            if (!is_supported_baud(new_baud)) {
                 proto::send_response(proto::STATUS_ERR_INVALID_ARGS, f.seq);
                 break;
             }

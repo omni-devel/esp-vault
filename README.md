@@ -52,12 +52,15 @@ Decrypted files **never touch your PC's disk** — they live strictly in zeroize
 You will need:
 1. **ESP32-CAM AI-Thinker** board + **ESP32-CAM-MB** USB programmer (or an external 3.3V/5V USB–UART adapter).
 2. A **microSD card** formatted as **FAT32** (up to 32 GB recommended), inserted into the ESP32-CAM slot.
-3. *(Optional)* A **2-LED WS2812B RGB strip** for live status indication (smooth color crossfades & breathing via ESP32 hardware RMT):
+3. *(Optional)* A **2-LED WS2812B RGB strip** for live UART TX/RX activity (smooth afterglow via ESP32 hardware RMT; flash duration follows the real wire time of each frame at the current baud rate):
    - **`5V` (VCC)** → ESP32-CAM **`5V`**
    - **`GND`** → ESP32-CAM **`GND`**
    - **`DIN`** → ESP32-CAM **`GPIO 13`** (`IO13`, optional 330 Ω series resistor)
-   - **LED 1 (index 0 — PC Link)**: Warm Amber = waiting/disconnected, Electric Cyan = connected to PC daemon.
-   - **LED 2 (index 1 — Vault Status)**: Crimson = no SD, Violet = uninitialized, Ruby Red = locked, Sky Blue = verifying password, Emerald Green = unlocked.
+   - **LED 1 (index 0 — TX)**: Electric Cyan-Blue = ESP32 is transmitting data to the PC (replies, file chunks, logs).
+   - **LED 2 (index 1 — RX)**: Emerald Green = ESP32 is receiving data from the PC (commands, file writes, OTA chunks).
+   - Both LEDs show a fast magenta heartbeat during the 5 s Flash-Mode hold and a calm violet-magenta wave while waiting for `esp-vault flash`.
+
+   All persistent status animations are rendered by the **built-in red LED (`GPIO 33`)** via hardware LEDC PWM (non-blocking): urgent double-beat heartbeat = no SD, dreamy slow breath = uninitialized, calm low breath = locked, ascending "loading sweep" = verifying password, soft lub-dub heartbeat = unlocked, angry triple-flutter strobe = wrong password (auto-recovers to locked), fast throb = Flash-Mode countdown, steady breath = OTA mode. Lock/unlock/format events play one-shot blink overlays, host connect/disconnect chirps twice/once, and SD activity adds a subtle 11 Hz shimmer.
 4. *(Optional)* An **external hardware Lock button** (momentary push-button, no resistor needed):
    - Wire between **`GPIO 16` (`IO16`)** and **`GND`** on ESP32-CAM. Pressing it immediately wipes the AES key on ESP32 and locks the Linux FUSE mountpoint within `< 1s`.
 
@@ -200,8 +203,8 @@ esp-vault/
 │       ├── protocol.{h,cpp}   # Framed serial protocol (921.6 Kbaud) + table IEEE CRC-32
 │       ├── crypto.{h,cpp}     # TRNG, NVS pepper/fails, PBKDF2-HMAC-SHA256, AES-256-GCM
 │       ├── storage.{h,cpp}    # 1-bit SD_MMC, encrypted index, 8 KB chunks & f_mkfs
-│       ├── led.h              # Non-blocking built-in LED blinker (GPIO 33)
-│       ├── ws2812.h           # Hardware RMT WS2812B 2-LED smooth breathing strip (GPIO 13)
+│       ├── led.h              # Non-blocking built-in LED (GPIO 33) state-animation engine (PWM)
+│       ├── ws2812.h           # Hardware RMT WS2812B 2-LED UART TX/RX activity indicators (GPIO 13)
 │       └── button.h           # Debounced external hardware Lock button (GPIO 16 -> GND)
 ├── host/
 │   ├── esp-vault-core/        # Serial protocol, PortCache auto-discovery, config & IPC

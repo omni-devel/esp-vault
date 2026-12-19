@@ -24,9 +24,20 @@ enum class VaultLedState : uint8_t {
     AuthError = 5,
 };
 
+// 2-LED WS2812B strip = live UART wire monitor:
+//   LED 0 (first)  -> TX activity (ESP32 -> PC): electric cyan-blue flashes with warm afterglow
+//   LED 1 (second) -> RX activity (PC -> ESP32): emerald-green flashes with warm afterglow
+// The flash duration follows the real wire time of each frame at the current baud rate
+// (via Serial.baudRate()), so 8 KB batches look like a continuous glow and short PINGs
+// look like crisp individual blinks.
+//
+// Every persistent status animation (vault state, host handshake, OTA flash mode, SD activity)
+// lives on the built-in red LED (GPIO 33) in led.h -> StatusLed.
 class Ws2812Strip {
 public:
     static constexpr uint8_t BRIGHTNESS_LEVELS = 5;
+    static constexpr uint8_t LED_TX = 0;
+    static constexpr uint8_t LED_RX = 1;
 
     static void init() {
         StripState& s = state();
@@ -45,8 +56,6 @@ public:
             for (int i = 0; i < WS2812B_COUNT; ++i) {
                 s.leds[i] = LedChannel{};
             }
-            apply_host_target(s.host_state);
-            apply_vault_target(s.vault_state);
             render(0.016f);
         }
     }
@@ -83,54 +92,31 @@ public:
         }
     }
 
-    static void set_host_state(HostLinkState link) {
-        StripState& s = state();
-        s.host_state = link;
-        apply_host_target(link);
+    // Call from protocol TX path: `bytes` queued for UART transmission.
+    static void pulse_tx(uint32_t bytes) {
+        pulse_activity(LED_TX, bytes);
     }
 
-    static void set_vault_state(VaultLedState vst) {
-        StripState& s = state();
-        if (vst == VaultLedState::AuthError) {
-            s.auth_err_until_ms = millis() + 1800;
-        }
-        s.vault_state = vst;
-        apply_vault_target(vst);
+    // Call from protocol RX path: `bytes` read from the UART.
+    static void pulse_rx(uint32_t bytes) {
+        pulse_activity(LED_RX, bytes);
     }
 
-    // Thread-safe SD/memory activity indicator on LED 0 (safe to call from Core 0 or Core 1).
-    // Never touches RMT hardware directly; Core 1's tick() pushes the white state cleanly.
-    static void pulse_activity(uint16_t hold_ms = 90) {
-        StripState& s = state();
-        s.sd_active_until_ms = millis() + hold_ms;
-        s.sd_dirty = true;
-    }
-
-    // Visual feedback while holding the button toward 5s Flash Mode (fast magenta pulse)
+    // Visual feedback while holding the button toward the 5s Flash Mode (fast magenta throb)
     static void set_flash_countdown(bool active) {
         StripState& s = state();
-        if (active) {
-            set_target(0, 230.0f, 40.0f, 255.0f, 0.55f, 0.20f, 1.0f);
-            set_target(1, 230.0f, 40.0f, 255.0f, 0.55f, 0.20f, 1.0f);
-        } else {
-            apply_host_target(s.host_state);
-            apply_vault_target(s.vault_state);
-        }
+        set_flash_anim(active ? FlashAnim::Countdown : FlashAnim::Off);
+        s.last_frame_ms = millis() - 16;
     }
 
-    // Steady bright magenta-violet indicator while USB Flash Mode is armed and waiting for `esp-vault flash`
+    // Slow vivid magenta-violet wave while USB Flash Mode is armed and waiting for `esp-vault flash`
     static void set_flash_mode_active(bool active) {
         StripState& s = state();
-        if (active) {
-            set_target(0, 255.0f, 35.0f, 220.0f, 1.4f, 0.70f, 1.0f);
-            set_target(1, 255.0f, 35.0f, 220.0f, 1.4f, 0.70f, 1.0f);
-        } else {
-            apply_host_target(s.host_state);
-            apply_vault_target(s.vault_state);
-        }
+        set_flash_anim(active ? FlashAnim::Active : FlashAnim::Off);
+        s.last_frame_ms = millis() - 16;
     }
 
-    // Non-blocking 60 FPS animation tick — safe to call from loop(), PBKDF2, and UART waits
+    // Non-blocking animation tick — safe to call from loop(), PBKDF2, and UART waits
     static void tick() {
         StripState& s = state();
         uint32_t now = millis();
@@ -144,17 +130,15 @@ public:
         }
 
         uint32_t elapsed = now - s.last_frame_ms;
-        bool urgent = s.sd_dirty && elapsed >= 2;
-        if (!urgent && elapsed < 16) return; // ~60 FPS cap (or instant push on SD activity)
-        s.sd_dirty = false;
-        s.last_frame_ms = now;
-
-        // Auto-recover from temporary AuthError flash back to Locked
-        if (s.vault_state == VaultLedState::AuthError &&
-            static_cast<int32_t>(now - s.auth_err_until_ms) >= 0) {
-            s.vault_state = VaultLedState::Locked;
-            apply_vault_target(VaultLedState::Locked);
+        bool urgent = s.tx_dirty || s.rx_dirty || (s.flash_anim != FlashAnim::Off);
+        if (urgent) {
+            if (elapsed < 4) return;   // up to ~250 FPS while traffic is on the wire
+        } else {
+            if (elapsed < 16) return;  // idle: ~60 FPS for the afterglow tail
         }
+        s.tx_dirty = false;
+        s.rx_dirty = false;
+        s.last_frame_ms = now;
 
         float dt = static_cast<float>(elapsed) * 0.001f;
         if (dt > 0.1f) dt = 0.1f;
@@ -162,27 +146,28 @@ public:
     }
 
 private:
+    enum class FlashAnim : uint8_t {
+        Off = 0,
+        Countdown = 1,
+        Active = 2,
+    };
+
     struct LedChannel {
-        float cur_r = 0.0f, cur_g = 0.0f, cur_b = 0.0f;
-        float tgt_r = 0.0f, tgt_g = 0.0f, tgt_b = 0.0f;
-        float cur_period = 2.8f;
-        float tgt_period = 2.8f;
-        float min_bri = 0.15f;
-        float max_bri = 0.65f;
-        float phase = 0.0f;
+        float glow;
+        float phase;
     };
 
     struct StripState {
         rmt_obj_t* rmt;
         bool initialized;
         uint32_t last_frame_ms;
-        uint32_t auth_err_until_ms;
-        volatile uint32_t sd_active_until_ms;
-        volatile bool sd_dirty;
-        HostLinkState host_state;
-        VaultLedState vault_state;
+        volatile uint32_t tx_hold_until_ms;
+        volatile uint32_t rx_hold_until_ms;
+        volatile bool tx_dirty;
+        volatile bool rx_dirty;
         uint8_t brightness_idx;
         bool bri_loaded;
+        FlashAnim flash_anim;
         LedChannel leds[WS2812B_COUNT];
         rmt_data_t rmt_buf[WS2812B_COUNT * 24];
         bool suspended;
@@ -219,66 +204,40 @@ private:
     }
 
     static StripState& state() {
-        static StripState s = {
-            nullptr, false, 0, 0, 0, false,
-            HostLinkState::Disconnected,
-            VaultLedState::NoSd,
-            1, false,
-            {},
-            {},
-            false, 0
-        };
+        static StripState s = {};
         return s;
     }
 
-    static void set_target(uint8_t idx, float r, float g, float b,
-                           float period_sec, float min_bri, float max_bri) {
-        if (idx >= WS2812B_COUNT) return;
-        LedChannel& ch = state().leds[idx];
-        ch.tgt_r = r;
-        ch.tgt_g = g;
-        ch.tgt_b = b;
-        ch.tgt_period = period_sec;
-        ch.min_bri = min_bri;
-        ch.max_bri = max_bri;
-    }
-
-    static void apply_host_target(HostLinkState link) {
-        if (link == HostLinkState::Connected) {
-            // Connected to PC: slow, calm blue breathing
-            set_target(0, 15.0f, 100.0f, 255.0f, 4.4f, 0.18f, 0.85f);
-        } else {
-            // Disconnected from PC: breathing red
-            set_target(0, 255.0f, 18.0f, 18.0f, 2.4f, 0.08f, 0.92f);
+    static void set_flash_anim(FlashAnim anim) {
+        StripState& s = state();
+        s.flash_anim = anim;
+        for (int i = 0; i < WS2812B_COUNT; ++i) {
+            s.leds[i].phase = 0.0f;
         }
     }
 
-    static void apply_vault_target(VaultLedState vst) {
-        switch (vst) {
-            case VaultLedState::NoSd:
-                // Deep crimson fast breath — missing SD card
-                set_target(1, 255.0f, 12.0f, 12.0f, 1.2f, 0.08f, 0.88f);
-                break;
-            case VaultLedState::Uninitialized:
-                // Soft violet breath — ready for Setup Wizard
-                set_target(1, 175.0f, 75.0f, 255.0f, 2.8f, 0.14f, 0.78f);
-                break;
-            case VaultLedState::Locked:
-                // Warm amber-red breath — vault locked
-                set_target(1, 255.0f, 85.0f, 0.0f, 2.8f, 0.14f, 0.78f);
-                break;
-            case VaultLedState::Unlocking:
-                // Sky cyan-blue fast breath — verifying PBKDF2 password
-                set_target(1, 70.0f, 175.0f, 255.0f, 0.85f, 0.22f, 0.92f);
-                break;
-            case VaultLedState::Unlocked:
-                // Emerald green calm breath — vault unlocked & mounted
-                set_target(1, 0.0f, 235.0f, 105.0f, 3.2f, 0.18f, 0.82f);
-                break;
-            case VaultLedState::AuthError:
-                // Bright scarlet pulse — wrong password
-                set_target(1, 255.0f, 10.0f, 10.0f, 0.55f, 0.15f, 1.0f);
-                break;
+    static void pulse_activity(uint8_t idx, uint32_t bytes) {
+        StripState& s = state();
+        if (!s.initialized || bytes == 0) return;
+
+        uint32_t baud = Serial.baudRate();
+        if (baud < 115200) baud = 115200;
+        // 8N1 = 10 bits/byte -> wire time in ms = bytes * 10000 / baud.
+        uint32_t dur = static_cast<uint32_t>((static_cast<uint64_t>(bytes) * 10000ULL) / baud);
+        if (dur < 8) dur = 8;     // make even tiny 42-byte PING replies a crisp visible blink
+        if (dur > 400) dur = 400; // bound the hold so queues never freeze the LED on
+        uint32_t until = millis() + dur;
+
+        if (idx == LED_TX) {
+            if (static_cast<int32_t>(until - s.tx_hold_until_ms) > 0) {
+                s.tx_hold_until_ms = until;
+            }
+            s.tx_dirty = true;
+        } else {
+            if (static_cast<int32_t>(until - s.rx_hold_until_ms) > 0) {
+                s.rx_hold_until_ms = until;
+            }
+            s.rx_dirty = true;
         }
     }
 
@@ -314,47 +273,76 @@ private:
         StripState& s = state();
         const uint32_t now = millis();
         const float global_bri = current_global_brightness();
+        // Activity/alert indicators get a perceptual boost over the dim ambient level,
+        // while still respecting the 5-step brightness setting (never exceeding 100%).
+        const float act_scale = fminf(1.0f, global_bri * 2.6f + 0.02f);
 
-        // Smooth exponential color crossfade (~350ms settle time)
-        float color_alpha = 1.0f - expf(-dt * 6.5f);
-        float period_alpha = 1.0f - expf(-dt * 4.0f);
+        uint8_t out_r[WS2812B_COUNT];
+        uint8_t out_g[WS2812B_COUNT];
+        uint8_t out_b[WS2812B_COUNT];
 
-        const bool sd_busy =
-            (s.sd_active_until_ms != 0) && (static_cast<int32_t>(now - s.sd_active_until_ms) < 0);
+        if (s.flash_anim == FlashAnim::Countdown) {
+            // Fast magenta heartbeat: two LEDs swell in quick succession
+            for (int i = 0; i < WS2812B_COUNT; ++i) {
+                LedChannel& ch = s.leds[i];
+                ch.phase += dt * 4.2f * TWO_PI_F;
+                if (ch.phase >= TWO_PI_F) ch.phase -= TWO_PI_F;
+                float p = (ch.phase / TWO_PI_F) + (i == 1 ? 0.18f : 0.0f);
+                p = p - floorf(p);
+                float wave = 0.5f - 0.5f * cosf(p * TWO_PI_F);
+                float bri = 0.22f + 0.78f * wave * wave;
+                float scale = bri * act_scale;
+                out_r[i] = clamp_byte(255.0f * scale);
+                out_g[i] = clamp_byte(35.0f * scale);
+                out_b[i] = clamp_byte(215.0f * scale);
+            }
+        } else if (s.flash_anim == FlashAnim::Active) {
+            // Calm vivid violet-magenta slow wave, both LEDs breathing out of phase
+            for (int i = 0; i < WS2812B_COUNT; ++i) {
+                LedChannel& ch = s.leds[i];
+                ch.phase += dt * 1.15f * TWO_PI_F;
+                if (ch.phase >= TWO_PI_F) ch.phase -= TWO_PI_F;
+                float wave = 0.5f - 0.5f * cosf(ch.phase + (i == 1 ? 1.2f : 0.0f));
+                float bri = 0.45f + 0.55f * wave;
+                float scale = bri * act_scale;
+                out_r[i] = clamp_byte(255.0f * scale);
+                out_g[i] = clamp_byte(35.0f * scale);
+                out_b[i] = clamp_byte(225.0f * scale);
+            }
+        } else {
+            for (int i = 0; i < WS2812B_COUNT; ++i) {
+                LedChannel& ch = s.leds[i];
+                bool held = (i == LED_TX)
+                    ? (static_cast<int32_t>(s.tx_hold_until_ms - now) > 0)
+                    : (static_cast<int32_t>(s.rx_hold_until_ms - now) > 0);
+
+                if (held) {
+                    // Fast attack (~18 ms time constant) to a crisp full-brightness flash
+                    ch.glow += (1.0f - ch.glow) * (1.0f - expf(-dt * 55.0f));
+                } else {
+                    // Smooth afterglow tail (~120 ms time constant) so bursts look alive
+                    ch.glow *= expf(-dt * 8.5f);
+                }
+                if (ch.glow < 0.002f) ch.glow = 0.0f;
+
+                float level = powf(ch.glow, 0.80f);
+                float scale = level * act_scale;
+                if (i == LED_TX) {
+                    // TX: electric cyan-blue
+                    out_r[i] = 0;
+                    out_g[i] = clamp_byte(150.0f * scale);
+                    out_b[i] = clamp_byte(255.0f * scale);
+                } else {
+                    // RX: emerald green
+                    out_r[i] = clamp_byte(20.0f * scale);
+                    out_g[i] = clamp_byte(255.0f * scale);
+                    out_b[i] = clamp_byte(115.0f * scale);
+                }
+            }
+        }
 
         for (int i = 0; i < WS2812B_COUNT; ++i) {
-            LedChannel& ch = s.leds[i];
-
-            ch.cur_r += (ch.tgt_r - ch.cur_r) * color_alpha;
-            ch.cur_g += (ch.tgt_g - ch.cur_g) * color_alpha;
-            ch.cur_b += (ch.tgt_b - ch.cur_b) * color_alpha;
-            ch.cur_period += (ch.tgt_period - ch.cur_period) * period_alpha;
-
-            float period = (ch.cur_period > 0.2f) ? ch.cur_period : 0.2f;
-            ch.phase += (TWO_PI_F / period) * dt;
-            if (ch.phase >= TWO_PI_F) {
-                ch.phase -= TWO_PI_F;
-            }
-
-            uint8_t out_r, out_g, out_b;
-            if (i == 0 && sd_busy) {
-                // Instant solid white memory-access indicator (capped to limit 3-channel current spike)
-                uint8_t w = clamp_byte(180.0f * global_bri);
-                out_r = w;
-                out_g = w;
-                out_b = w;
-            } else {
-                float phase_eval = (i == 1) ? (ch.phase + 0.9f) : ch.phase;
-                float wave = 0.5f - 0.5f * cosf(phase_eval);
-                float shaped = wave * wave;
-                float bri = ch.min_bri + (ch.max_bri - ch.min_bri) * shaped;
-                float scale = bri * global_bri;
-                out_r = clamp_byte(ch.cur_r * scale);
-                out_g = clamp_byte(ch.cur_g * scale);
-                out_b = clamp_byte(ch.cur_b * scale);
-            }
-
-            encode_grb(&s.rmt_buf[i * 24], out_r, out_g, out_b);
+            encode_grb(&s.rmt_buf[i * 24], out_r[i], out_g[i], out_b[i]);
         }
 
         // Non-blocking hardware RMT transmission (does NOT disable UART interrupts!)

@@ -53,6 +53,7 @@ static bool read_exact(uint8_t* buf, size_t count, uint32_t inter_byte_timeout_m
             size_t to_read = min(static_cast<size_t>(avail), count - got);
             size_t n = Serial.readBytes(buf + got, to_read);
             got += n;
+            if (n > 0) Ws2812Strip::pulse_rx(static_cast<uint32_t>(n));
             last_progress = millis();
         } else {
             if (millis() - last_progress > inter_byte_timeout_ms) {
@@ -147,6 +148,8 @@ void send_response(uint8_t status, uint8_t seq, const uint8_t* payload, uint16_t
         Serial.write(payload, len);
     }
     Serial.write(crc_buf, 4);
+    // LED 0 (TX) flashes for the real wire time of this response (10 bytes overhead + payload).
+    Ws2812Strip::pulse_tx(10UL + static_cast<uint32_t>(len));
     // Do NOT call Serial.flush() here: ESP32's UART TX ISR drains the 16 KB TX ringbuffer
     // asynchronously in hardware while Core 0/1 immediately prepare the next chunk!
 }

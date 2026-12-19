@@ -15,7 +15,7 @@ static VaultStorage vault;
 static proto::Frame rx_frame;
 static uint8_t tx_buf[proto::MAX_PAYLOAD];
 
-static const char* FW_VERSION = "2.3.1";
+static const char* FW_VERSION = "2.3.2";
 static const char* BOARD_NAME = "ESP32-CAM-AI-Thinker";
 
 static constexpr uint32_t BOOT_BAUD = 921600;
@@ -51,7 +51,7 @@ static void enter_flash_mode() {
     flash_mode_active = true;
     ota_in_progress = false;
     ota_written = 0;
-    StatusLed::on();
+    StatusLed::set_flash_mode_active(true);
     Ws2812Strip::set_flash_mode_active(true);
 }
 
@@ -66,7 +66,7 @@ static void handle_frame(const proto::Frame& f) {
     baud_trial_active = false;
     if (!host_connected) {
         host_connected = true;
-        Ws2812Strip::set_host_state(HostLinkState::Connected);
+        StatusLed::set_host_state(HostLinkState::Connected);
         if (!vault.is_io_active()) {
             BoardLog::log("HOST", "link connected");
         }
@@ -697,7 +697,7 @@ static void handle_frame(const proto::Frame& f) {
                 proto::send_response(proto::STATUS_ERR_INVALID_ARGS, f.seq);
                 break;
             }
-            Ws2812Strip::pulse_activity(60);
+            StatusLed::activity(60);
             size_t w = Update.write(const_cast<uint8_t*>(f.payload + 4), dlen);
             if (w != dlen) {
                 Update.abort();
@@ -803,12 +803,12 @@ void loop() {
             break;
         case ButtonEvent::HoldProgress:
             if (!flash_mode_active) {
-                Ws2812Strip::set_flash_countdown(true);
+                StatusLed::set_flash_countdown(true);
             }
             break;
         case ButtonEvent::ReleasedEarly:
             if (!flash_mode_active) {
-                Ws2812Strip::set_flash_countdown(false);
+                StatusLed::set_flash_countdown(false);
             }
             break;
         case ButtonEvent::LongHoldFlash:
@@ -821,7 +821,7 @@ void loop() {
     }
     if (host_connected && (millis() - last_host_frame_ms > HOST_LINK_TIMEOUT_MS)) {
         host_connected = false;
-        Ws2812Strip::set_host_state(HostLinkState::Disconnected);
+        StatusLed::set_host_state(HostLinkState::Disconnected);
         if (!vault.is_io_active()) {
             BoardLog::log("HOST", "link timeout");
         }

@@ -94,7 +94,7 @@ impl UnlockPromptApp {
                 mount_point: None,
             };
             pw.zeroize();
-            let res = match send_ipc(&req, 30) {
+            let res = match send_ipc(&req, 90) {
                 Ok(IpcResponse::Ok { snapshot, .. }) => PromptBg::Unlocked(snapshot),
                 Ok(IpcResponse::Err { error }) => PromptBg::Failed(error),
                 Ok(IpcResponse::BoardLogs { .. }) => PromptBg::Failed("Unexpected response".into()),

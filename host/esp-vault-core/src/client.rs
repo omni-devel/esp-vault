@@ -185,12 +185,45 @@ impl VaultClient {
         &self.port_name
     }
 
+    pub fn baud_rate(&self) -> u32 {
+        self.baud
+    }
+
     pub fn write_gate(&self) -> Arc<StdMutex<()>> {
         Arc::clone(&self.write_gate)
     }
 
     pub fn supports_multi_write(&self) -> bool {
         self.capabilities & CAP_MULTI_WRITE != 0
+    }
+
+    /// Re-synchronizes the UART after a device reset/glitch: tries the current baud
+    /// and both boot/fast rates, then re-negotiates 1.5 Mbaud if supported.
+    pub fn recover_link(&mut self) -> Result<DeviceInfo> {
+        for round in 0..2 {
+            let mut bauds = if round == 0 {
+                vec![self.baud, DEFAULT_BAUD, FAST_BAUD]
+            } else {
+                vec![DEFAULT_BAUD, FAST_BAUD, self.baud]
+            };
+            bauds.dedup();
+            for baud in bauds {
+                if self.port.set_baud_rate(baud).is_err() {
+                    continue;
+                }
+                self.baud = baud;
+                let _ = self.port.clear(serialport::ClearBuffer::Input);
+                if let Ok(info) = self.ping_once(Duration::from_millis(300)) {
+                    self.capabilities = info.capabilities;
+                    let info = self.finish_connect_baud(info);
+                    self.capabilities = info.capabilities;
+                    log::warn!("UART link recovered at {} baud (caps {:#x})", self.baud, self.capabilities);
+                    return Ok(info);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+        Err(VaultError::Timeout)
     }
 
     fn next_seq(&mut self) -> u8 {

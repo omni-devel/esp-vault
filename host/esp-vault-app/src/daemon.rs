@@ -784,31 +784,61 @@ fn process_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) -> IpcRespo
                     error: "No device connected".into(),
                 };
             };
-            // Run PBKDF2 on ESP32 WITHOUT holding DaemonState mutex!
-            let res = client.lock().unlock(&password);
-            password.zeroize();
-            let queried = if res.is_ok() {
-                query_device(&client)
-            } else {
-                None
-            };
-
-            let mut st = state.lock();
-            match res {
-                Ok(()) => {
-                    let Some((dev_st, parsed)) = queried else {
-                        return IpcResponse::Err {
-                            error: "Vault unlocked on ESP32, but reading the encrypted index failed (device may have reset).".into(),
-                        };
-                    };
-                    if dev_st.state != VaultState::Unlocked {
-                        st.device_status = Some(dev_st);
-                        st.volumes.clear();
-                        st.entries.clear();
-                        return IpcResponse::Err {
-                            error: "ESP32 reset or locked while transferring the vault index; mounts were left untouched.".into(),
-                        };
+            // Run PBKDF2 on ESP32 WITHOUT holding DaemonState mutex. Retry across
+            // transient UART glitches and automatic baud recovery after a device reset.
+            let mut success: Option<(DeviceStatus, ParsedIndex)> = None;
+            let mut last_error: Option<String> = None;
+            let mut unlocked = false;
+            for attempt in 0..3 {
+                let mut fatal_auth = false;
+                {
+                    let mut c = client.lock();
+                    if attempt == 0 {
+                        let _ = c.recover_link();
                     }
+                    if !unlocked {
+                        match c.unlock(&password) {
+                            Ok(()) => unlocked = true,
+                            Err(esp_vault_core::VaultError::AuthFailed) => {
+                                last_error = Some("Invalid master password".into());
+                                fatal_auth = true;
+                            }
+                            Err(e) => last_error = Some(e.to_string()),
+                        }
+                    }
+                }
+                if fatal_auth {
+                    break;
+                }
+                if unlocked {
+                    if let Some((dev_st, parsed)) = query_device(&client) {
+                        if dev_st.state == VaultState::Unlocked {
+                            success = Some((dev_st, parsed));
+                            break;
+                        }
+                        unlocked = false;
+                        last_error = Some(format!(
+                            "ESP32 reset or locked while transferring the vault index (state={:?})",
+                            dev_st.state
+                        ));
+                    } else {
+                        last_error = Some("Timeout waiting for encrypted index from ESP32".into());
+                    }
+                }
+                if attempt < 2 {
+                    let _ = client.lock().recover_link();
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            }
+            password.zeroize();
+            let mut st = state.lock();
+            let Some((dev_st, parsed)) = success else {
+                return IpcResponse::Err {
+                    error: last_error.unwrap_or_else(|| "Vault unlock failed".into()),
+                };
+            };
+            {
+                {
                     st.device_status = Some(dev_st);
                     st.volumes = parsed.volumes;
                     st.entries = parsed.entries;
@@ -874,9 +904,6 @@ fn process_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) -> IpcRespo
                         message: Some(msg),
                     }
                 }
-                Err(e) => IpcResponse::Err {
-                    error: e.to_string(),
-                },
             }
         }
 
@@ -1451,6 +1478,7 @@ pub fn run_daemon() -> Result<(), String> {
         let mut last_heartbeat = Instant::now();
         let mut last_seen_io_unix: u64 = 0;
         let mut last_seen_io_generation: u64 = 0;
+        let mut link_failures: u32 = 0;
 
         loop {
             // Step 1: Fast state check under brief lock (<0.05ms)
@@ -1584,6 +1612,7 @@ pub fn run_daemon() -> Result<(), String> {
                         if let Some(mut guard) = c.try_lock() {
                             if is_unlocked {
                                 if let Ok(dev_st) = guard.get_status() {
+                                    link_failures = 0;
                                     if dev_st.state != VaultState::Unlocked {
                                         let reason_msg = match dev_st.lock_reason {
                                             2 => "Vault locked via hardware button on ESP32 (RAM buffers wiped, gatekeepers armed).".to_string(),
@@ -1602,9 +1631,30 @@ pub fn run_daemon() -> Result<(), String> {
                                         st.device_status = Some(dev_st);
                                         st.log(reason_msg);
                                     }
+                                } else {
+                                    link_failures += 1;
+                                    if link_failures >= 2 {
+                                        link_failures = 0;
+                                        if let Ok(info) = guard.recover_link() {
+                                            let mut st = poll_state.lock();
+                                            st.log(format!(
+                                                "UART link recovered automatically (FW v{}, {} baud).",
+                                                info.firmware_version, guard.baud_rate()
+                                            ));
+                                        }
+                                    }
                                 }
                             } else {
-                                let _ = guard.ping();
+                                match guard.ping() {
+                                    Ok(_) => link_failures = 0,
+                                    Err(_) => {
+                                        link_failures += 1;
+                                        if link_failures >= 2 {
+                                            link_failures = 0;
+                                            let _ = guard.recover_link();
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

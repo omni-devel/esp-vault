@@ -16,7 +16,7 @@ constexpr uint8_t PIN_FLASH_LED = 4;
 //   Uninitialized -> dreamy slow breath (3.0 s) — ready for Setup Wizard
 //   Locked        -> calm low resting breath (3.2 s)
 //   Unlocking     -> ascending "loading sweep" (0.85 s) while PBKDF2 verifies the password
-//   Unlocked      -> gentle lub-dub heartbeat over a soft breathing floor (2.1 s)
+//   Unlocked      -> idle (off): no continuous pulsation, only event blinks
 //   AuthError     -> angry triple-flutter strobe for 1.8 s, then auto-recovers to Locked
 //   FlashCountdown-> fast energetic throb while the button is held toward 5 s
 //   FlashActive   -> steady calm breathing while waiting for `esp-vault flash`
@@ -41,10 +41,8 @@ public:
         s.last_ms = millis();
     }
 
-    // Soft background "twinkle": brightens the current animation while the microSD is busy.
-    static void activity(uint16_t hold_ms = 25) {
-        state().activity_until_ms = millis() + hold_ms;
-    }
+    // Kept as a no-op for API compatibility: SD activity must not make the red LED flicker.
+    static void activity(uint16_t /*hold_ms*/ = 25) {}
 
     // 100% non-blocking one-shot multi-blink overlay: zero delay() before UART responses!
     static void blink(uint8_t times, uint16_t on_ms = 45, uint16_t off_ms = 45) {
@@ -148,21 +146,6 @@ public:
 
         if (!overlay) {
             target = base_level(s.pattern, s.phase);
-        }
-
-        // SD-activity shimmer: a subtle 11 Hz sparkle riding on top of the base animation
-        bool act_held = s.activity_until_ms != 0 &&
-                        static_cast<int32_t>(now - s.activity_until_ms) < 0;
-        if (act_held) {
-            s.activity_glow += (1.0f - s.activity_glow) * (1.0f - expf(-dt * 42.0f));
-        } else {
-            s.activity_glow *= expf(-dt * 7.0f);
-        }
-        if (s.activity_glow < 0.002f) s.activity_glow = 0.0f;
-        if (s.activity_glow > 0.0f) {
-            float shimmer = 0.5f + 0.5f * sinf(s.phase * TWO_PI_F * 11.0f);
-            float boost = s.activity_glow * (0.08f + 0.15f * shimmer);
-            target = fminf(1.0f, target + boost);
         }
 
         // Soft analog-feeling edges: quick fade-in, slightly slower fade-out
@@ -286,15 +269,9 @@ private:
                 float spark = bump(u, 0.62f, 0.07f) * 0.22f;
                 return 0.07f + 0.82f * rise + spark * (1.0f - rise);
             }
-            case Pattern::Unlocked: {
-                // Gentle living heartbeat: soft breathing floor + lub-dub every 2.1 s
-                float u = fmodf(t, 2.1f);
-                float lub = bump(u, 0.16f, 0.055f) * 0.88f;
-                float dub = bump(u, 0.37f, 0.075f) * 0.62f;
-                float floor_w = 0.5f - 0.5f * cosf(TWO_PI_F * t / 2.1f);
-                float floor_lvl = 0.04f + 0.075f * floor_w;
-                return fmaxf(floor_lvl, fmaxf(lub, dub));
-            }
+            case Pattern::Unlocked:
+                // Idle when unlocked: no continuous pulsation (only event blinks)
+                return 0.0f;
             case Pattern::AuthError: {
                 // Angry triple-flutter strobe (0.62 s cycle), auto-relaxes to Locked after 1.8 s
                 float u = fmodf(t, 0.62f);

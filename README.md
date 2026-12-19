@@ -60,7 +60,7 @@ You will need:
    - **LED 2 (index 1 — RX)**: Emerald Green = ESP32 is receiving data from the PC (commands, file writes, OTA chunks).
    - Both LEDs show a fast magenta heartbeat during the 5 s Flash-Mode hold and a calm violet-magenta wave while waiting for `esp-vault flash`.
 
-   All persistent status animations are rendered by the **built-in red LED (`GPIO 33`)** via hardware LEDC PWM (non-blocking): urgent double-beat heartbeat = no SD, dreamy slow breath = uninitialized, calm low breath = locked, ascending "loading sweep" = verifying password, soft lub-dub heartbeat = unlocked, angry triple-flutter strobe = wrong password (auto-recovers to locked), fast throb = Flash-Mode countdown, steady breath = OTA mode. Lock/unlock/format events play one-shot blink overlays, host connect/disconnect chirps twice/once, and SD activity adds a subtle 11 Hz shimmer.
+   All persistent status animations are rendered by the **built-in red LED (`GPIO 33`)** via hardware LEDC PWM (non-blocking): urgent double-beat heartbeat = no SD, dreamy slow breath = uninitialized, calm low breath = locked, ascending "loading sweep" = verifying password, angry triple-flutter strobe = wrong password (auto-recovers to locked), fast throb = Flash-Mode countdown, steady breath = OTA mode. When unlocked the red LED stays idle (no continuous pulsation); lock/unlock/format events play one-shot blink overlays and host connect/disconnect chirps twice/once.
 4. *(Optional)* An **external hardware Lock button** (momentary push-button, no resistor needed):
    - Wire between **`GPIO 16` (`IO16`)** and **`GND`** on ESP32-CAM. Pressing it immediately wipes the AES key on ESP32 and locks the Linux FUSE mountpoint within `< 1s`.
 

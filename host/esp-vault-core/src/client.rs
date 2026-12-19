@@ -596,6 +596,15 @@ impl VaultClient {
         Ok(info)
     }
 
+    /// Keepalive PING that suppresses the ESP32's WS2812 TX/RX activity LEDs.
+    /// Older firmware ignores the extra payload byte and simply blinks as before.
+    pub fn ping_quiet(&mut self) -> Result<DeviceInfo> {
+        let p = self.send_and_recv(Command::Ping, &[1], Duration::from_millis(600))?;
+        let info = Self::parse_ping(&p)?;
+        self.capabilities = info.capabilities;
+        Ok(info)
+    }
+
     pub fn set_time(&mut self, unix_secs: u64) -> Result<()> {
         self.send_and_recv(
             Command::SetTime,
@@ -638,6 +647,17 @@ impl VaultClient {
         // First call after mount may scan FAT32 free clusters once (~1-3s on large cards),
         // subsequent calls return from ESP32 RAM cache in <1ms.
         let p = self.send_and_recv(Command::GetStatus, &[], Duration::from_secs(6))?;
+        Self::parse_status(&p)
+    }
+
+    /// Background-poll variant of GET_STATUS: the ESP32 answers normally but keeps its
+    /// WS2812 TX/RX LEDs dark, so idle keepalives don't make the strip pulse every second.
+    pub fn get_status_quiet(&mut self) -> Result<DeviceStatus> {
+        let p = self.send_and_recv(Command::GetStatus, &[1], Duration::from_secs(6))?;
+        Self::parse_status(&p)
+    }
+
+    fn parse_status(p: &[u8]) -> Result<DeviceStatus> {
         if p.len() < 26 {
             return Err(VaultError::MalformedResponse("Short GET_STATUS".into()));
         }

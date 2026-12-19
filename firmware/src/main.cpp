@@ -15,7 +15,7 @@ static VaultStorage vault;
 static proto::Frame rx_frame;
 static uint8_t tx_buf[proto::MAX_PAYLOAD];
 
-static const char* FW_VERSION = "2.3.3";
+static const char* FW_VERSION = "2.3.4";
 static const char* BOARD_NAME = "ESP32-CAM-AI-Thinker";
 
 static constexpr uint32_t BOOT_BAUD = 921600;
@@ -62,6 +62,9 @@ static uint32_t last_host_frame_ms = 0;
 static void handle_frame(const proto::Frame& f) {
     last_host_frame_ms = millis();
     skip_rx_zeroize = false;
+    const bool quiet_led = (f.cmd == proto::CMD_PING || f.cmd == proto::CMD_GET_STATUS) &&
+                           f.len >= 1 && f.payload[0] == 1;
+    proto::set_led_quiet(quiet_led);
     // Any valid frame received after a baud switch confirms the new rate.
     baud_trial_active = false;
     if (!host_connected) {
@@ -749,6 +752,7 @@ static void handle_frame(const proto::Frame& f) {
     if (tx_used > 0) {
         crypto::zeroize(tx_buf, tx_used);
     }
+    proto::set_led_quiet(false);
 }
 
 void setup() {

@@ -1611,7 +1611,7 @@ pub fn run_daemon() -> Result<(), String> {
                     if let Some(ref c) = connected_client {
                         if let Some(mut guard) = c.try_lock() {
                             if is_unlocked {
-                                if let Ok(dev_st) = guard.get_status() {
+                                if let Ok(dev_st) = guard.get_status_quiet() {
                                     link_failures = 0;
                                     if dev_st.state != VaultState::Unlocked {
                                         let reason_msg = match dev_st.lock_reason {
@@ -1645,7 +1645,7 @@ pub fn run_daemon() -> Result<(), String> {
                                     }
                                 }
                             } else {
-                                match guard.ping() {
+                                match guard.ping_quiet() {
                                     Ok(_) => link_failures = 0,
                                     Err(_) => {
                                         link_failures += 1;

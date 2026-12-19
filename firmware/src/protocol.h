@@ -105,6 +105,11 @@ bool read_frame(Frame& out, uint32_t timeout_ms = 2000);
 // Sends a response frame over Serial.
 void send_response(uint8_t status, uint8_t seq, const uint8_t* payload = nullptr, uint16_t len = 0);
 
+// When true, WS2812 TX/RX activity LEDs are suppressed for this request/response
+// (used for the host daemon's silent keepalive PING/GET_STATUS frames).
+void set_led_quiet(bool quiet);
+void pulse_rx_frame(const uint8_t* payload, uint16_t len, uint8_t cmd);
+
 // Little-endian helpers
 inline uint16_t read_u16_le(const uint8_t* p) {
     return static_cast<uint16_t>(p[0]) | (static_cast<uint16_t>(p[1]) << 8);

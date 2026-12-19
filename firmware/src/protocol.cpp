@@ -6,6 +6,20 @@ namespace proto {
 // 256-entry IEEE 802.3 CRC-32 table in fast zero-wait-state internal SRAM (~12x faster than bit-by-bit loop).
 static uint32_t crc32_table[256];
 static bool crc32_table_ready = false;
+static bool led_quiet = false;
+
+void set_led_quiet(bool quiet) { led_quiet = quiet; }
+
+// Quiet keepalive frames (CMD_GET_STATUS / CMD_PING with payload[0] == 1)
+// must never make the WS2812 TX/RX indicators blink in idle.
+static bool frame_is_led_quiet(uint8_t cmd, uint16_t len, const uint8_t* payload) {
+    return (cmd == CMD_GET_STATUS || cmd == CMD_PING) && len >= 1 && payload[0] == 1;
+}
+
+void pulse_rx_frame(const uint8_t* payload, uint16_t len, uint8_t cmd) {
+    if (frame_is_led_quiet(cmd, len, payload)) return;
+    Ws2812Strip::pulse_rx(10UL + static_cast<uint32_t>(len));
+}
 
 static void ensure_crc32_table() {
     if (crc32_table_ready) return;
@@ -53,7 +67,6 @@ static bool read_exact(uint8_t* buf, size_t count, uint32_t inter_byte_timeout_m
             size_t to_read = min(static_cast<size_t>(avail), count - got);
             size_t n = Serial.readBytes(buf + got, to_read);
             got += n;
-            if (n > 0) Ws2812Strip::pulse_rx(static_cast<uint32_t>(n));
             last_progress = millis();
         } else {
             if (millis() - last_progress > inter_byte_timeout_ms) {
@@ -125,6 +138,7 @@ bool read_frame(Frame& out, uint32_t timeout_ms) {
             send_response(STATUS_ERR_CRC, out.seq);
             return false;
         }
+        pulse_rx_frame(out.payload, out.len, out.cmd);
         return true;
     }
     return false;
@@ -149,7 +163,9 @@ void send_response(uint8_t status, uint8_t seq, const uint8_t* payload, uint16_t
     }
     Serial.write(crc_buf, 4);
     // LED 0 (TX) flashes for the real wire time of this response (10 bytes overhead + payload).
-    Ws2812Strip::pulse_tx(10UL + static_cast<uint32_t>(len));
+    if (!led_quiet) {
+        Ws2812Strip::pulse_tx(10UL + static_cast<uint32_t>(len));
+    }
     // Do NOT call Serial.flush() here: ESP32's UART TX ISR drains the 16 KB TX ringbuffer
     // asynchronously in hardware while Core 0/1 immediately prepare the next chunk!
 }

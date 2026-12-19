@@ -19,6 +19,7 @@ constexpr uint32_t CAP_BATCH_READ  = 1u << 1;
 constexpr uint32_t CAP_MULTI_WRITE = 1u << 2;
 constexpr uint32_t CAP_READ_RANGE  = 1u << 3;
 constexpr uint32_t CAP_REWRITE     = 1u << 4;
+constexpr uint32_t CAP_REWRITE_STEP = 1u << 5;
 
 enum Cmd : uint8_t {
     CMD_PING            = 0x01,
@@ -59,6 +60,8 @@ enum Cmd : uint8_t {
     CMD_REWRITE_END     = 0x35,
     CMD_REWRITE_ABORT   = 0x36,
     CMD_REWRITE_PATCH   = 0x37,
+    CMD_REWRITE_COPY    = 0x38,
+    CMD_REWRITE_END_STEP= 0x39,
 };
 
 enum Status : uint8_t {

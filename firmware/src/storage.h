@@ -2,6 +2,7 @@
 #include "crypto.h"
 #include "protocol.h"
 #include <FS.h>
+#include <deque>
 #include <stdint.h>
 #include <string>
 #include <vector>
@@ -79,6 +80,12 @@ public:
     proto::Status rewrite_patch(uint32_t file_id, uint32_t chunk_idx, uint16_t offset,
                                 const uint8_t* data, uint16_t len, bool final_for_chunk);
     proto::Status rewrite_end(uint32_t file_id);
+    // Bounded incremental rewrite steps so the device never blocks the UART for
+    // more than a couple of chunks at a time (keeps reads/other files responsive
+    // and prevents the host-link timeout / LED red during large rewrites).
+    proto::Status rewrite_copy(uint32_t file_id, uint16_t max_chunks, uint32_t& out_next_chunk);
+    proto::Status rewrite_end_step(uint32_t file_id, uint16_t max_chunks,
+                                   bool& out_done, uint32_t& out_next_chunk);
     proto::Status rewrite_abort(uint32_t file_id);
 
     proto::Status mkdir_entry(const std::string& path, uint32_t mode, uint64_t mtime);
@@ -106,7 +113,9 @@ private:
 
     uint32_t next_id_;
     std::vector<VaultVolume> volumes_;
-    std::vector<VaultEntry> index_;
+    // deque avoids large contiguous vector reallocations (which failed with bad_alloc
+    // on the ESP32 once the encrypted index reached ~330 entries).
+    std::deque<VaultEntry> index_;
 
     // Multiple simultaneous streaming writes (one slot per open file) so a host
     // keeping one file open (e.g. a VM disk or log) never blocks writes to another.
@@ -176,6 +185,7 @@ private:
     bool rewrite_load_old_chunk_plain(uint32_t chunk_idx);
     bool rewrite_finalize_pending();
     bool rewrite_copy_old_chunk(uint32_t chunk_idx);
+    proto::Status rewrite_finalize();
     void close_read_cache();
     bool read_vault_header(crypto::VaultHeader& out_hdr);
     bool write_vault_header(const crypto::VaultHeader& hdr);

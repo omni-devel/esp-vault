@@ -206,11 +206,16 @@ bool VaultStorage::init_sd() {
     // 1-bit SDMMC mode frees GPIO 4 (white flash LED) and GPIO 13 after card init.
     // Use rock-solid 20 MHz default clock (~2.5 MB/s, 27x faster than 921600 baud UART)
     // to eliminate 40 MHz signal-integrity glitches and peak power droops on ESP32-CAM.
-    bool mounted = SD_MMC.begin("/sdcard", true, false, SDMMC_FREQ_DEFAULT, 8);
+    // VFS max_files must cover 8 write slots + read cache + 2 rewrite files +
+    // index/log files; 8 was too low and caused ERR_IO when a VM kept several files
+    // open. Each slot costs ~4 KB of heap (per-file sector cache), so cap at 14 to
+    // leave enough RAM for the unlocked index and rewrite buffers.
+    static constexpr uint8_t SD_MAX_OPEN_FILES = 13;
+    bool mounted = SD_MMC.begin("/sdcard", true, false, SDMMC_FREQ_DEFAULT, SD_MAX_OPEN_FILES);
     if (!mounted) {
         SD_MMC.end();
         delay(40);
-        mounted = SD_MMC.begin("/sdcard", true, false, SDMMC_FREQ_DEFAULT, 8);
+        mounted = SD_MMC.begin("/sdcard", true, false, SDMMC_FREQ_DEFAULT, SD_MAX_OPEN_FILES);
     }
     if (!mounted || SD_MMC.cardType() == CARD_NONE) {
         SD_MMC.end();
@@ -365,9 +370,9 @@ struct IndexSliceSink {
 };
 
 // EVI2: magic(4) + next_id(4) + vol_count(4) + volumes[] + entry_count(4) + entries[]
-template <typename Sink>
+template <typename Sink, typename Entries>
 void emit_index_plain(const std::vector<VaultVolume>& volumes,
-                      const std::vector<VaultEntry>& entries,
+                      const Entries& entries,
                       uint32_t next_id,
                       Sink& sink) {
     static const uint8_t magic[4] = {'E','V','I','2'};
@@ -395,8 +400,9 @@ void emit_index_plain(const std::vector<VaultVolume>& volumes,
     }
 }
 
+template <typename Entries>
 uint64_t index_plain_size(const std::vector<VaultVolume>& volumes,
-                          const std::vector<VaultEntry>& entries) {
+                          const Entries& entries) {
     uint64_t n = 4 + 4 + 4 + 4;
     for (const auto& v : volumes) {
         n += 2 + v.id.size() + 2 + v.label.size();
@@ -583,7 +589,7 @@ struct IndexDecryptReader {
 
 bool parse_index_stream(IndexDecryptReader& r,
                         std::vector<VaultVolume>& parsed_vols,
-                        std::vector<VaultEntry>& parsed,
+                        std::deque<VaultEntry>& parsed,
                         uint32_t& out_next_id,
                         bool& out_is_v1) {
     out_is_v1 = false;
@@ -615,7 +621,6 @@ bool parse_index_stream(IndexDecryptReader& r,
 
     uint32_t cnt = 0;
     if (!r.read_u32(cnt) || cnt > 65535) return false;
-    parsed.reserve(cnt <= 512 ? cnt : 512);
 
     for (uint32_t i = 0; i < cnt; ++i) {
         VaultEntry e;
@@ -750,7 +755,7 @@ bool VaultStorage::load_index() {
     reader.ct_remaining = ct_len;
 
     std::vector<VaultVolume> parsed_vols;
-    std::vector<VaultEntry> parsed;
+    std::deque<VaultEntry> parsed;
     uint32_t nid = 1;
     bool is_v1 = false;
     bool parsed_ok = parse_index_stream(reader, parsed_vols, parsed, nid, is_v1);
@@ -870,6 +875,11 @@ proto::Status VaultStorage::unlock(const uint8_t* pw, size_t pw_len) {
     }
     if (state_ == proto::STATE_UNINITIALIZED) {
         return proto::STATUS_ERR_NOT_INITIALIZED;
+    }
+    // Idempotent: a retried UNLOCK after a lost ACK must not derive/reload the
+    // index a second time (that requires extra heap and used to panic with bad_alloc).
+    if (state_ == proto::STATE_UNLOCKED) {
+        return proto::STATUS_OK;
     }
     if (!pw || pw_len == 0 || pw_len > 256) {
         return proto::STATUS_ERR_INVALID_ARGS;
@@ -1637,8 +1647,8 @@ proto::Status VaultStorage::rewrite_begin(uint32_t file_id, uint32_t new_size,
     size_t one_chunk = 2 + proto::CHUNK_SIZE + crypto::TAG_LEN;
     uint8_t cap = proto::WRITE_BATCH_CHUNKS;
     rewrite_batch_buf_ = static_cast<uint8_t*>(malloc(one_chunk * cap));
-    if (!rewrite_batch_buf_) {
-        cap = 2;
+    if (!rewrite_batch_buf_ && cap > 1) {
+        cap = 1;
         rewrite_batch_buf_ = static_cast<uint8_t*>(malloc(one_chunk * cap));
     }
     if (!rewrite_batch_buf_) {
@@ -1738,22 +1748,31 @@ proto::Status VaultStorage::rewrite_patch(uint32_t file_id, uint32_t chunk_idx,
     return proto::STATUS_OK;
 }
 
-proto::Status VaultStorage::rewrite_end(uint32_t file_id) {
+proto::Status VaultStorage::rewrite_copy(uint32_t file_id, uint16_t max_chunks,
+                                         uint32_t& out_next_chunk) {
     if (state_ != proto::STATE_UNLOCKED) return proto::STATUS_ERR_LOCKED;
     if (!rewrite_active_ || rewrite_file_id_ != file_id) return proto::STATUS_ERR_INVALID_ARGS;
+    if (max_chunks == 0 || max_chunks > 8) return proto::STATUS_ERR_INVALID_ARGS;
     if (rewrite_pending_chunk_ >= 0) {
         if (!rewrite_finalize_pending()) {
             abort_rewrite();
             return proto::STATUS_ERR_IO;
         }
     }
-    while (rewrite_next_chunk_ < rewrite_new_chunks_) {
+    uint16_t copied = 0;
+    while (copied < max_chunks && rewrite_next_chunk_ < rewrite_new_chunks_) {
         if (!rewrite_copy_old_chunk(rewrite_next_chunk_)) {
             abort_rewrite();
             return proto::STATUS_ERR_IO;
         }
         rewrite_next_chunk_++;
+        copied++;
     }
+    out_next_chunk = rewrite_next_chunk_;
+    return proto::STATUS_OK;
+}
+
+proto::Status VaultStorage::rewrite_finalize() {
     if (!rewrite_flush_batch()) {
         abort_rewrite();
         return proto::STATUS_ERR_IO;
@@ -1763,17 +1782,32 @@ proto::Status VaultStorage::rewrite_end(uint32_t file_id) {
     rewrite_new_file_.flush();
     rewrite_new_file_.close();
     rewrite_old_file_.close();
-    std::string tmp_path = data_file_path(file_id, true);
-    std::string final_path = data_file_path(file_id, false);
+    std::string tmp_path = data_file_path(rewrite_file_id_, true);
+    std::string final_path = data_file_path(rewrite_file_id_, false);
+    std::string bak_path = final_path + ".bak";
+    // Replace the old file atomically-ish: keep a backup until the new file is
+    // in place so a failed rename never destroys the only copy.
+    if (SD_MMC.exists(bak_path.c_str())) {
+        SD_MMC.remove(bak_path.c_str());
+    }
     if (SD_MMC.exists(final_path.c_str())) {
-        SD_MMC.remove(final_path.c_str());
+        if (!SD_MMC.rename(final_path.c_str(), bak_path.c_str())) {
+            abort_rewrite();
+            return proto::STATUS_ERR_IO;
+        }
     }
     if (!SD_MMC.rename(tmp_path.c_str(), final_path.c_str())) {
+        if (SD_MMC.exists(bak_path.c_str()) && !SD_MMC.exists(final_path.c_str())) {
+            SD_MMC.rename(bak_path.c_str(), final_path.c_str());
+        }
         abort_rewrite();
         return proto::STATUS_ERR_IO;
     }
+    if (SD_MMC.exists(bak_path.c_str())) {
+        SD_MMC.remove(bak_path.c_str());
+    }
 
-    int idx = find_entry_by_id(file_id);
+    int idx = find_entry_by_id(rewrite_file_id_);
     if (idx < 0) {
         abort_rewrite();
         return proto::STATUS_ERR_NOT_FOUND;
@@ -1808,6 +1842,48 @@ proto::Status VaultStorage::rewrite_end(uint32_t file_id) {
     crypto::zeroize(rewrite_plain_buf, sizeof(rewrite_plain_buf));
 
     return save_index() ? proto::STATUS_OK : proto::STATUS_ERR_IO;
+}
+
+proto::Status VaultStorage::rewrite_end_step(uint32_t file_id, uint16_t max_chunks,
+                                             bool& out_done, uint32_t& out_next_chunk) {
+    out_done = false;
+    out_next_chunk = 0;
+    if (state_ != proto::STATE_UNLOCKED) return proto::STATUS_ERR_LOCKED;
+    if (!rewrite_active_ || rewrite_file_id_ != file_id) return proto::STATUS_ERR_INVALID_ARGS;
+    if (max_chunks == 0 || max_chunks > 16) return proto::STATUS_ERR_INVALID_ARGS;
+    if (rewrite_pending_chunk_ >= 0) {
+        if (!rewrite_finalize_pending()) {
+            abort_rewrite();
+            return proto::STATUS_ERR_IO;
+        }
+    }
+    uint16_t copied = 0;
+    while (copied < max_chunks && rewrite_next_chunk_ < rewrite_new_chunks_) {
+        if (!rewrite_copy_old_chunk(rewrite_next_chunk_)) {
+            abort_rewrite();
+            return proto::STATUS_ERR_IO;
+        }
+        rewrite_next_chunk_++;
+        copied++;
+    }
+    out_next_chunk = rewrite_next_chunk_;
+    if (rewrite_next_chunk_ < rewrite_new_chunks_) {
+        return proto::STATUS_OK;
+    }
+    proto::Status st = rewrite_finalize();
+    if (st == proto::STATUS_OK) out_done = true;
+    return st;
+}
+
+proto::Status VaultStorage::rewrite_end(uint32_t file_id) {
+    // Legacy single-call semantics: loop bounded steps internally until done.
+    bool done = false;
+    uint32_t next = 0;
+    while (!done) {
+        proto::Status st = rewrite_end_step(file_id, 4, done, next);
+        if (st != proto::STATUS_OK) return st;
+    }
+    return proto::STATUS_OK;
 }
 
 proto::Status VaultStorage::rewrite_abort(uint32_t file_id) {
@@ -1972,8 +2048,7 @@ proto::Status VaultStorage::delete_volume(const std::string& vol_id) {
     close_read_cache();
 
     std::string prefix = vol_id + "/";
-    std::vector<VaultEntry> kept;
-    kept.reserve(index_.size());
+    std::deque<VaultEntry> kept;
     {
         SdActivityLed led;
         for (auto& e : index_) {

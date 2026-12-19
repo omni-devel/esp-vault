@@ -17,6 +17,8 @@ pub const CAP_BATCH_READ: u32 = 1 << 1;
 pub const CAP_MULTI_WRITE: u32 = 1 << 2;
 pub const CAP_READ_RANGE: u32 = 1 << 3;
 pub const CAP_REWRITE: u32 = 1 << 4;
+/// Firmware v2.3.1+ supports bounded incremental device-side rewrite steps.
+pub const CAP_REWRITE_STEP: u32 = 1 << 5;
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,6 +60,8 @@ pub enum Command {
     RewriteEnd = 0x35,
     RewriteAbort = 0x36,
     RewritePatch = 0x37,
+    RewriteCopy = 0x38,
+    RewriteEndStep = 0x39,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -28,6 +28,22 @@ static META_PENDING: AtomicUsize = AtomicUsize::new(0);
 /// short read/write always refreshes the session lock timer.
 static GLOBAL_IO_GENERATION: AtomicU64 = AtomicU64::new(0);
 
+/// Active FUSE read/write streams across ALL mounted volumes. When >1, bulk reads
+/// use smaller READ_CHUNKS batches so concurrent files and writes share the single
+/// UART link fairly instead of one 64 KiB read batch starving everyone else.
+static GLOBAL_ACTIVE_IO: AtomicUsize = AtomicUsize::new(0);
+
+fn read_batch_size() -> usize {
+    let active = GLOBAL_ACTIVE_IO.load(Ordering::Relaxed);
+    if active > 3 {
+        1
+    } else if active > 1 {
+        2
+    } else {
+        READ_BATCH_CHUNKS
+    }
+}
+
 /// Applies `data` at byte offset `off` into a sorted list of non-overlapping
 /// per-chunk patch ranges, splitting/overwriting old ranges as needed.
 fn apply_overlay_ranges(ranges: &mut Vec<(usize, Vec<u8>)>, off: usize, data: &[u8]) {
@@ -118,9 +134,10 @@ fn read_file_chunked(
     let mut data = Vec::new();
     let mut chunk_idx = 0u32;
     loop {
+        let batch = read_batch_size();
         let res = {
             let mut c = lock_bulk(client);
-            let r = c.read_chunks(file_id, chunk_idx, READ_BATCH_CHUNKS);
+            let r = c.read_chunks(file_id, chunk_idx, batch);
             MutexGuard::unlock_fair(c);
             r
         };
@@ -129,8 +146,10 @@ fn read_file_chunked(
             break;
         }
         let mut is_last = false;
+        let mut got = 0u32;
         for (chunk, _total, last) in chunks {
             data.extend_from_slice(&chunk);
+            got += 1;
             if last {
                 is_last = true;
                 break;
@@ -139,7 +158,7 @@ fn read_file_chunked(
         if is_last {
             break;
         }
-        chunk_idx = chunk_idx.wrapping_add(READ_BATCH_CHUNKS as u32);
+        chunk_idx = chunk_idx.wrapping_add(got.max(1));
     }
     Ok(data)
 }
@@ -185,6 +204,148 @@ fn write_file_chunked(
     Ok(file_id)
 }
 
+/// Serializes device-side rewrites across all mounted volumes (ESP32 has one
+/// global rewrite session), without holding the UART lock between bounded steps.
+static REWRITE_GATE: StdMutex<()> = StdMutex::new(());
+
+/// Runs a device-side EVF1 rekey/rewrite. On firmware with CAP_REWRITE_STEP
+/// (v2.3.1+) every frame is bounded to a few chunks and the UART lock is released
+/// between frames, so concurrent reads, writes and heartbeats interleave freely and
+/// the device never stalls long enough to trip the host-link timeout. Older firmware
+/// falls back to the legacy blocking single-call rewrite under `write_gate`.
+fn execute_rewrite(
+    client: &Arc<Mutex<VaultClient>>,
+    write_gate: &Arc<StdMutex<()>>,
+    control: &Arc<VaultFsControl>,
+    file_id: u32,
+    new_size: u32,
+    mode: u32,
+    mtime: u64,
+    patches: &[(u32, usize, Vec<u8>)],
+) -> Result<(), VaultError> {
+    let stepped = {
+        let c = client.lock();
+        c.supports_rewrite_step()
+    };
+    if !stepped {
+        let _gate = write_gate.lock().unwrap_or_else(|e| e.into_inner());
+        let mut c = lock_bulk(client);
+        let r = c.rewrite_file(file_id, new_size, mode, mtime, patches);
+        MutexGuard::unlock_fair(c);
+        return r;
+    }
+
+    let _rewrite_gate = REWRITE_GATE.lock().unwrap_or_else(|e| e.into_inner());
+    let total_chunks = ((new_size as usize) + CHUNK_SIZE - 1) / CHUNK_SIZE;
+    let mut next_chunk = 0u32;
+    // Batch device-side copies when we are the only active I/O stream (fewer UART/USB
+    // roundtrips -> much faster VDI rewrites), but drop to 1 chunk per step as soon as
+    // another reader/writer is active so they never wait long for the UART lock.
+    let step_limit = |gap: usize| -> u16 {
+        let max_step = if GLOBAL_ACTIVE_IO.load(Ordering::Relaxed) > 1 { 1 } else { 8 };
+        (gap.max(1).min(max_step as usize)) as u16
+    };
+    let res: Result<(), VaultError> = (|| {
+        {
+            let mut c = lock_bulk(client);
+            let r = c.rewrite_begin_file(file_id, new_size, mode, mtime);
+            MutexGuard::unlock_fair(c);
+            r?;
+        }
+        control.touch_io();
+
+        for (i, (chunk_idx, offset, buf)) in patches.iter().enumerate() {
+            let ci = *chunk_idx as usize;
+            if ci >= total_chunks || *offset + buf.len() > CHUNK_SIZE || buf.is_empty() {
+                return Err(VaultError::DeviceIo);
+            }
+            let chunk_len = if ci + 1 == total_chunks {
+                new_size as usize - ci * CHUNK_SIZE
+            } else {
+                CHUNK_SIZE
+            };
+            if *offset + buf.len() > chunk_len {
+                return Err(VaultError::DeviceIo);
+            }
+            while next_chunk < *chunk_idx {
+                if !control.is_unlocked() {
+                    return Err(VaultError::Locked);
+                }
+                let want = step_limit((*chunk_idx - next_chunk) as usize);
+                let r = {
+                    let mut c = lock_bulk(client);
+                    let x = c.rewrite_copy_old(file_id, want);
+                    MutexGuard::unlock_fair(c);
+                    x
+                };
+                let got = r?;
+                if got <= next_chunk {
+                    return Err(VaultError::MalformedResponse(
+                        "REWRITE_COPY did not advance".into(),
+                    ));
+                }
+                next_chunk = got;
+                control.touch_io();
+            }
+            let last_for_chunk = patches
+                .get(i + 1)
+                .map(|(next_idx, _, _)| *next_idx != *chunk_idx)
+                .unwrap_or(true);
+            if !control.is_unlocked() {
+                return Err(VaultError::Locked);
+            }
+            let r = {
+                let mut c = lock_bulk(client);
+                let x = c.rewrite_patch_chunk(file_id, *chunk_idx, *offset, buf, last_for_chunk);
+                MutexGuard::unlock_fair(c);
+                x
+            };
+            r?;
+            if last_for_chunk {
+                next_chunk = *chunk_idx + 1;
+            }
+            control.touch_io();
+        }
+
+        let mut last_next = next_chunk;
+        let mut stalled = 0u32;
+        loop {
+            if !control.is_unlocked() {
+                return Err(VaultError::Locked);
+            }
+            let want = step_limit(8);
+            let r = {
+                let mut c = lock_bulk(client);
+                let x = c.rewrite_end_step(file_id, want);
+                MutexGuard::unlock_fair(c);
+                x
+            };
+            let (done, next) = r?;
+            control.touch_io();
+            if done {
+                break;
+            }
+            if next == last_next {
+                stalled += 1;
+                if stalled > 8 {
+                    return Err(VaultError::DeviceIo);
+                }
+            } else {
+                stalled = 0;
+            }
+            last_next = next;
+        }
+        Ok(())
+    })();
+
+    if res.is_err() && control.is_unlocked() {
+        let mut c = lock_bulk(client);
+        let _ = c.rewrite_abort_file(file_id);
+        MutexGuard::unlock_fair(c);
+    }
+    res
+}
+
 pub type UnlockCallback = Arc<dyn Fn() + Send + Sync>;
 
 /// RAII guard that marks an active FUSE read/write transfer so the daemon
@@ -197,6 +358,7 @@ impl Drop for IoActivityGuard {
     fn drop(&mut self) {
         self.control.touch_io();
         self.control.active_io.fetch_sub(1, Ordering::AcqRel);
+        GLOBAL_ACTIVE_IO.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -233,6 +395,7 @@ impl VaultFsControl {
 
     pub fn begin_io(self: &Arc<Self>) -> IoActivityGuard {
         self.active_io.fetch_add(1, Ordering::AcqRel);
+        GLOBAL_ACTIVE_IO.fetch_add(1, Ordering::AcqRel);
         self.touch_io();
         IoActivityGuard {
             control: Arc::clone(self),
@@ -662,8 +825,23 @@ impl AsyncReadWorker {
         control: Arc<VaultFsControl>,
     ) -> Self {
         let (tx, rx) = mpsc::channel::<ReadJob>();
+        let rx = Arc::new(Mutex::new(rx));
+        // Several concurrent readers so parallel reads of multiple files interleave
+        // at chunk-batch boundaries instead of one large read monopolizing the queue.
+        const READ_WORKERS: usize = 4;
+        for _ in 0..READ_WORKERS {
+        let rx = Arc::clone(&rx);
+        let client = Arc::clone(&client);
+        let control = Arc::clone(&control);
         std::thread::spawn(move || {
-            while let Ok(job) = rx.recv() {
+            loop {
+                let job = {
+                    let guard = rx.lock();
+                    match guard.recv() {
+                        Ok(j) => j,
+                        Err(_) => break,
+                    }
+                };
                 if !control.is_unlocked() {
                     job.reply.error(EACCES);
                     continue;
@@ -762,7 +940,7 @@ impl AsyncReadWorker {
                             // Batch full aligned chunks into READ_CHUNKS.
                             let full_total =
                                 ((job.end / CHUNK_SIZE) as u32).saturating_sub(cidx) as usize;
-                            let run = full_total.max(1).min(READ_BATCH_CHUNKS);
+                            let run = full_total.max(1).min(read_batch_size());
                             control.touch_io();
                             let res = {
                                 let mut c = lock_bulk(&client);
@@ -846,6 +1024,7 @@ impl AsyncReadWorker {
                 out.zeroize();
             }
         });
+        }
         Self { tx: Some(tx) }
     }
 
@@ -1216,13 +1395,9 @@ impl EspVaultFs {
             let control = Arc::clone(&self.control);
             std::thread::spawn(move || {
                 let _io = control.begin_io();
-                let _gate = write_gate.lock().unwrap_or_else(|e| e.into_inner());
-                let res = {
-                    let mut c = lock_bulk(&client);
-                    let r = c.rewrite_file(fid, size, mode, mtime, &patches);
-                    MutexGuard::unlock_fair(c);
-                    r
-                };
+                let res = execute_rewrite(
+                    &client, &write_gate, &control, fid, size, mode, mtime, &patches,
+                );
                 for (_, _, mut b) in patches.drain(..) {
                     b.zeroize();
                 }
@@ -1312,13 +1487,16 @@ impl EspVaultFs {
         };
         if let Some((fid, size, mode, mtime, mut patches)) = overlay_job {
             let _io = self.control.begin_io();
-            let _gate = self.write_gate.lock().unwrap_or_else(|e| e.into_inner());
-            let res = {
-                let mut c = lock_bulk(&self.client);
-                let r = c.rewrite_file(fid, size, mode, mtime, &patches);
-                MutexGuard::unlock_fair(c);
-                r
-            };
+            let res = execute_rewrite(
+                &self.client,
+                &self.write_gate,
+                &self.control,
+                fid,
+                size,
+                mode,
+                mtime,
+                &patches,
+            );
             for (_, _, mut b) in patches.drain(..) {
                 b.zeroize();
             }

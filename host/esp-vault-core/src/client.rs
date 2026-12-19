@@ -2,7 +2,7 @@ use crate::error::{Result, VaultError};
 use crate::protocol::{
     crc32_frame, encode_frame, parse_index_plain, status_to_error, Command, DeviceInfo,
     DeviceStatus, ParsedIndex, VaultState, CAP_BATCH_READ, CAP_FAST_BAUD, CAP_MULTI_WRITE,
-    CAP_READ_RANGE, CAP_REWRITE,
+    CAP_READ_RANGE, CAP_REWRITE, CAP_REWRITE_STEP,
     CHUNK_SIZE, DEFAULT_BAUD, MAX_PAYLOAD, READ_BATCH_CHUNKS, SYNC_0, SYNC_1,
 };
 use serialport::SerialPort;
@@ -269,6 +269,10 @@ impl VaultClient {
 
     pub fn supports_multi_write(&self) -> bool {
         self.capabilities & CAP_MULTI_WRITE != 0
+    }
+
+    pub fn supports_rewrite_step(&self) -> bool {
+        self.capabilities & CAP_REWRITE_STEP != 0
     }
 
     /// Re-synchronizes the UART after a device reset/glitch: tries the current baud
@@ -658,9 +662,9 @@ impl VaultClient {
 
     pub fn unlock(&mut self, password: &str) -> Result<()> {
         let mut pw = password.as_bytes().to_vec();
-        // 8s per attempt (x2 automatic retry on UART glitch = 16s budget, while FW v1.1 unlocks in <1s
-        // and wrong-password backoff is capped at 2.5s so AuthFailed never turns into a timeout).
-        let res = self.send_and_recv(Command::Unlock, &pw, Duration::from_secs(8));
+        // ESP32 PBKDF2 + SD index load can take ~8-12s, so allow 20s per attempt;
+        // wrong-password backoff is capped at 2.5s so AuthFailed still returns promptly.
+        let res = self.send_and_recv(Command::Unlock, &pw, Duration::from_secs(20));
         pw.zeroize();
         res.map(|_| ())
     }
@@ -968,10 +972,145 @@ impl VaultClient {
         }
     }
 
+    pub fn rewrite_begin_file(
+        &mut self,
+        file_id: u32,
+        new_size: u32,
+        mode: u32,
+        mtime: u64,
+    ) -> Result<()> {
+        let mut begin = [0u8; 20];
+        begin[0..4].copy_from_slice(&file_id.to_le_bytes());
+        begin[4..8].copy_from_slice(&new_size.to_le_bytes());
+        begin[8..12].copy_from_slice(&mode.to_le_bytes());
+        begin[12..20].copy_from_slice(&mtime.to_le_bytes());
+        self.send_and_recv(Command::RewriteBegin, &begin, Duration::from_secs(20))?;
+        Ok(())
+    }
+
+    pub fn rewrite_patch_chunk(
+        &mut self,
+        file_id: u32,
+        chunk_idx: u32,
+        offset: usize,
+        buf: &[u8],
+        last_for_chunk: bool,
+    ) -> Result<()> {
+        let mut req = Vec::with_capacity(13 + buf.len());
+        req.extend_from_slice(&file_id.to_le_bytes());
+        req.extend_from_slice(&chunk_idx.to_le_bytes());
+        req.extend_from_slice(&(offset as u16).to_le_bytes());
+        req.extend_from_slice(&(buf.len() as u16).to_le_bytes());
+        req.push(if last_for_chunk { 1 } else { 0 });
+        req.extend_from_slice(buf);
+        self.send_and_recv(Command::RewritePatch, &req, Duration::from_secs(20))?;
+        Ok(())
+    }
+
+    /// Copies up to `max_chunks` unchanged old chunks locally on the device during a rewrite.
+    /// Returns the device's next chunk index after the copy.
+    pub fn rewrite_copy_old(&mut self, file_id: u32, max_chunks: u16) -> Result<u32> {
+        let mut req = [0u8; 6];
+        req[0..4].copy_from_slice(&file_id.to_le_bytes());
+        req[4..6].copy_from_slice(&max_chunks.to_le_bytes());
+        let p = self.send_and_recv(Command::RewriteCopy, &req, Duration::from_secs(20))?;
+        if p.len() < 4 {
+            return Err(VaultError::MalformedResponse("Short REWRITE_COPY".into()));
+        }
+        Ok(u32::from_le_bytes(p[0..4].try_into().unwrap()))
+    }
+
+    /// Performs a bounded finalization step (copies at most `max_chunks` old chunks).
+    /// Returns `(done, next_chunk)`. When `done` is true the new file is committed.
+    pub fn rewrite_end_step(&mut self, file_id: u32, max_chunks: u16) -> Result<(bool, u32)> {
+        let mut req = [0u8; 6];
+        req[0..4].copy_from_slice(&file_id.to_le_bytes());
+        req[4..6].copy_from_slice(&max_chunks.to_le_bytes());
+        let p = self.send_and_recv(Command::RewriteEndStep, &req, Duration::from_secs(20))?;
+        if p.len() < 5 {
+            return Err(VaultError::MalformedResponse("Short REWRITE_END_STEP".into()));
+        }
+        let next = u32::from_le_bytes(p[1..5].try_into().unwrap());
+        Ok((p[0] != 0, next))
+    }
+
+    pub fn rewrite_abort_file(&mut self, file_id: u32) -> Result<()> {
+        self.send_and_recv(
+            Command::RewriteAbort,
+            &file_id.to_le_bytes(),
+            Duration::from_secs(5),
+        )?;
+        Ok(())
+    }
+
     /// Re-encrypts an existing file on the device with a fresh base nonce while applying
     /// sparse host patches (chunk_idx, offset_in_chunk, bytes) in ascending chunk order.
     /// Unchanged chunks are copied locally on the SD card, avoiding UART roundtrips.
     pub fn rewrite_file(
+        &mut self,
+        file_id: u32,
+        new_size: u32,
+        mode: u32,
+        mtime: u64,
+        patches: &[(u32, usize, Vec<u8>)],
+    ) -> Result<()> {
+        if self.capabilities & CAP_REWRITE == 0 {
+            return Err(VaultError::DeviceIo);
+        }
+        if self.capabilities & CAP_REWRITE_STEP == 0 {
+            return self.rewrite_file_legacy(file_id, new_size, mode, mtime, patches);
+        }
+        let total_chunks = ((new_size as usize) + CHUNK_SIZE - 1) / CHUNK_SIZE;
+        let res: Result<()> = (|| {
+            self.rewrite_begin_file(file_id, new_size, mode, mtime)?;
+            let mut next_chunk = 0u32;
+            for (i, (chunk_idx, offset, buf)) in patches.iter().enumerate() {
+                let ci = *chunk_idx as usize;
+                if ci >= total_chunks || *offset + buf.len() > CHUNK_SIZE || buf.is_empty() {
+                    return Err(VaultError::DeviceIo);
+                }
+                let chunk_len = if ci + 1 == total_chunks {
+                    new_size as usize - ci * CHUNK_SIZE
+                } else {
+                    CHUNK_SIZE
+                };
+                if *offset + buf.len() > chunk_len {
+                    return Err(VaultError::DeviceIo);
+                }
+                while next_chunk < *chunk_idx {
+                    let want = 1u16;
+                    let got = self.rewrite_copy_old(file_id, want)?;
+                    if got <= next_chunk {
+                        return Err(VaultError::MalformedResponse(
+                            "REWRITE_COPY did not advance".into(),
+                        ));
+                    }
+                    next_chunk = got;
+                }
+                let last_for_chunk = patches
+                    .get(i + 1)
+                    .map(|(next_idx, _, _)| *next_idx != *chunk_idx)
+                    .unwrap_or(true);
+                self.rewrite_patch_chunk(file_id, *chunk_idx, *offset, buf, last_for_chunk)?;
+                if last_for_chunk {
+                    next_chunk = *chunk_idx + 1;
+                }
+            }
+            loop {
+                let (done, _next) = self.rewrite_end_step(file_id, 1)?;
+                if done {
+                    break;
+                }
+            }
+            Ok(())
+        })();
+        if res.is_err() {
+            let _ = self.rewrite_abort_file(file_id);
+        }
+        res
+    }
+
+    fn rewrite_file_legacy(
         &mut self,
         file_id: u32,
         new_size: u32,

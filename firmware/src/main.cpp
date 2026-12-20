@@ -15,7 +15,7 @@ static VaultStorage vault;
 static proto::Frame rx_frame;
 static uint8_t tx_buf[proto::MAX_PAYLOAD];
 
-static const char* FW_VERSION = "2.3.4";
+static const char* FW_VERSION = "2.3.5";
 static const char* BOARD_NAME = "ESP32-CAM-AI-Thinker";
 
 static constexpr uint32_t BOOT_BAUD = 921600;
@@ -52,7 +52,6 @@ static void enter_flash_mode() {
     ota_in_progress = false;
     ota_written = 0;
     StatusLed::set_flash_mode_active(true);
-    Ws2812Strip::set_flash_mode_active(true);
 }
 
 static constexpr uint32_t HOST_LINK_TIMEOUT_MS = 10000;

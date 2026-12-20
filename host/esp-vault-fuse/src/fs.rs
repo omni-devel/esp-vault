@@ -1185,25 +1185,23 @@ impl EspVaultFs {
     }
 
     /// Ensures the vault is unlocked before serving any directory/file access.
-    /// When locked, triggers the password prompt and freezes this operation cleanly
-    /// on a Condvar until the user unlocks the vault (seamless continuation) or
-    /// cancels the dialog / disconnects the device (immediate `EACCES`).
+    /// When locked, triggers the password prompt and fails fast with `EACCES` instead of
+    /// blocking the kernel FUSE request. Blocking here froze the whole GNOME desktop:
+    /// GNOME Shell saves screenshots synchronously into ~/Pictures/Снимки экрана (our locked
+    /// gatekeeper mount), and a stalled FUSE lookup/mkdir left the shell stuck in its modal
+    /// screenshot state where the password prompt could not be shown or used. Failing fast
+    /// keeps the desktop responsive, lets the prompt appear, and callers simply retry after
+    /// the vault is unlocked.
     fn ensure_unlocked(&mut self) -> Result<(), i32> {
         if self.control.needs_wipe.swap(false, Ordering::AcqRel) {
             self.reset_to_root();
         }
 
         if !self.control.is_unlocked() {
-            let gen = self.control.wait_generation();
             if let Some(ref cb) = self.on_locked_access {
                 cb();
             }
-            if !self
-                .control
-                .wait_until_unlocked(gen, Duration::from_secs(120))
-            {
-                return Err(EACCES);
-            }
+            return Err(EACCES);
         }
 
         if !self.index_loaded || self.control.needs_reload.load(Ordering::Acquire) {

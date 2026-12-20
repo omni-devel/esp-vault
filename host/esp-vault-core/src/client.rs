@@ -338,6 +338,11 @@ impl VaultClient {
                 | Command::WriteAbort
                 | Command::Setattr
                 | Command::OtaChunk
+                | Command::DisplayGetConfig
+                | Command::DisplayApply
+                | Command::DisplayPreview
+                | Command::GalleryList
+                | Command::GalleryChunk
         )
     }
 
@@ -671,6 +676,72 @@ impl VaultClient {
             lock_reason: p.get(26).copied().unwrap_or(0),
             reset_reason: p.get(27).copied().unwrap_or(0),
         })
+    }
+
+    // ---- OLED display & gallery commands (FW v2.4.0+) ----
+
+    pub fn display_get_config(&mut self) -> Result<Vec<u8>> {
+        self.send_and_recv(Command::DisplayGetConfig, &[], Duration::from_secs(4))
+    }
+
+    /// Applies a 192-byte display config. When `persist` is true it is saved to LittleFS;
+    /// otherwise it is only applied in RAM (live preview / constructor mode).
+    pub fn display_apply_config(&mut self, cfg: &[u8], persist: bool) -> Result<()> {
+        let mut payload = Vec::with_capacity(1 + cfg.len());
+        payload.push(if persist { 1 } else { 0 });
+        payload.extend_from_slice(cfg);
+        self.send_and_recv(Command::DisplayApply, &payload, Duration::from_secs(6))?;
+        Ok(())
+    }
+
+    /// Returns [present:u8, panel:u8, width:u8, height:u8, framebuffer 1024 bytes] for the
+    /// dashboard rendered with the current config.
+    pub fn display_preview(&mut self) -> Result<Vec<u8>> {
+        self.send_and_recv(Command::DisplayPreview, &[], Duration::from_secs(5))
+    }
+
+    /// Returns lines "name|size|frames|fps\n".
+    pub fn gallery_list(&mut self) -> Result<String> {
+        let p = self.send_and_recv(Command::GalleryList, &[], Duration::from_secs(5))?;
+        Ok(String::from_utf8_lossy(&p).into_owned())
+    }
+
+    pub fn gallery_upload(&mut self, name: &str, data: &[u8]) -> Result<()> {
+        let name_bytes = name.as_bytes();
+        if name_bytes.is_empty() || name_bytes.len() > 31 {
+            return Err(VaultError::MalformedResponse("Bad gallery asset name".into()));
+        }
+        let mut begin = Vec::with_capacity(6 + name_bytes.len());
+        begin.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        begin.extend_from_slice(name_bytes);
+        begin.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        self.send_and_recv(Command::GalleryBegin, &begin, Duration::from_secs(6))?;
+
+        let crc = crc32fast::hash(data);
+        let chunk_size = 4096usize;
+        let mut offset = 0usize;
+        while offset < data.len() {
+            let end = (offset + chunk_size).min(data.len());
+            let mut payload = Vec::with_capacity(4 + (end - offset));
+            payload.extend_from_slice(&(offset as u32).to_le_bytes());
+            payload.extend_from_slice(&data[offset..end]);
+            self.send_and_recv(Command::GalleryChunk, &payload, Duration::from_secs(8))?;
+            offset = end;
+        }
+        self.send_and_recv(Command::GalleryEnd, &crc.to_le_bytes(), Duration::from_secs(6))?;
+        Ok(())
+    }
+
+    pub fn gallery_delete(&mut self, name: &str) -> Result<()> {
+        let nb = name.as_bytes();
+        if nb.is_empty() || nb.len() > 31 {
+            return Err(VaultError::MalformedResponse("Bad gallery asset name".into()));
+        }
+        let mut payload = Vec::with_capacity(2 + nb.len());
+        payload.extend_from_slice(&(nb.len() as u16).to_le_bytes());
+        payload.extend_from_slice(nb);
+        self.send_and_recv(Command::GalleryDelete, &payload, Duration::from_secs(5))?;
+        Ok(())
     }
 
     pub fn init_vault(&mut self, password: &str) -> Result<()> {

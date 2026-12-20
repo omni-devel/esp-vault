@@ -20,6 +20,7 @@ constexpr uint32_t CAP_MULTI_WRITE = 1u << 2;
 constexpr uint32_t CAP_READ_RANGE  = 1u << 3;
 constexpr uint32_t CAP_REWRITE     = 1u << 4;
 constexpr uint32_t CAP_REWRITE_STEP = 1u << 5;
+constexpr uint32_t CAP_DISPLAY      = 1u << 6;
 
 enum Cmd : uint8_t {
     CMD_PING            = 0x01,
@@ -62,6 +63,16 @@ enum Cmd : uint8_t {
     CMD_REWRITE_PATCH   = 0x37,
     CMD_REWRITE_COPY    = 0x38,
     CMD_REWRITE_END_STEP= 0x39,
+
+    // OLED display config, live preview, gallery assets
+    CMD_DISPLAY_GET_CONFIG = 0x40,
+    CMD_DISPLAY_APPLY      = 0x41,
+    CMD_DISPLAY_PREVIEW    = 0x42,
+    CMD_GALLERY_LIST       = 0x43,
+    CMD_GALLERY_BEGIN      = 0x44,
+    CMD_GALLERY_CHUNK      = 0x45,
+    CMD_GALLERY_END        = 0x46,
+    CMD_GALLERY_DELETE     = 0x47,
 };
 
 enum Status : uint8_t {

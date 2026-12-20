@@ -97,6 +97,13 @@ pub enum IpcRequest {
     Delete { path: String },
     GetBoardLogs,
     ClearBoardLogs,
+    // OLED display & gallery (daemon forwards to the ESP32)
+    DisplayGetConfig,
+    DisplayApplyConfig { config_hex: String, persist: bool },
+    DisplayPreview,
+    GalleryList,
+    GalleryUpload { name: String, data_hex: String },
+    GalleryDelete { name: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -104,7 +111,44 @@ pub enum IpcRequest {
 pub enum IpcResponse {
     Ok { snapshot: DaemonSnapshot, message: Option<String> },
     BoardLogs { logs: String },
+    DisplayConfig { config_hex: String },
+    DisplayPreview { panel: String, present: bool, width: u32, height: u32, pixels_hex: String },
+    GalleryList { list: String },
     Err { error: String },
+}
+
+pub fn hex_encode(data: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(data.len() * 2);
+    for &b in data {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0F) as usize] as char);
+    }
+    out
+}
+
+pub fn hex_decode(hex: &str) -> Result<Vec<u8>> {
+    let bytes = hex.as_bytes();
+    if bytes.len() % 2 != 0 {
+        return Err(VaultError::Ipc("Invalid hex length".into()));
+    }
+    let val = |c: u8| -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            b'A'..=b'F' => Some(c - b'A' + 10),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    let mut i = 0;
+    while i < bytes.len() {
+        let hi = val(bytes[i]).ok_or_else(|| VaultError::Ipc("Invalid hex digit".into()))?;
+        let lo = val(bytes[i + 1]).ok_or_else(|| VaultError::Ipc("Invalid hex digit".into()))?;
+        out.push((hi << 4) | lo);
+        i += 2;
+    }
+    Ok(out)
 }
 
 pub fn send_ipc(req: &IpcRequest, timeout_secs: u64) -> Result<IpcResponse> {

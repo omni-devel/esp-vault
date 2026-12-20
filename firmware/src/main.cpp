@@ -7,6 +7,7 @@
 #include "board_log.h"
 #include "button.h"
 #include "crypto.h"
+#include "display.h"
 #include "led.h"
 #include "protocol.h"
 #include "storage.h"
@@ -15,7 +16,7 @@ static VaultStorage vault;
 static proto::Frame rx_frame;
 static uint8_t tx_buf[proto::MAX_PAYLOAD];
 
-static const char* FW_VERSION = "2.3.5";
+static const char* FW_VERSION = "2.4.0";
 static const char* BOARD_NAME = "ESP32-CAM-AI-Thinker";
 
 static constexpr uint32_t BOOT_BAUD = 921600;
@@ -52,6 +53,7 @@ static void enter_flash_mode() {
     ota_in_progress = false;
     ota_written = 0;
     StatusLed::set_flash_mode_active(true);
+    Display::set_flash_mode(true);
 }
 
 static constexpr uint32_t HOST_LINK_TIMEOUT_MS = 10000;
@@ -86,7 +88,7 @@ static void handle_frame(const proto::Frame& f) {
             uint8_t blen = static_cast<uint8_t>(strlen(BOARD_NAME));
             tx_buf[o++] = blen;
             memcpy(tx_buf + o, BOARD_NAME, blen); o += blen;
-            uint32_t caps = proto::CAP_FAST_BAUD | proto::CAP_BATCH_READ | proto::CAP_MULTI_WRITE | proto::CAP_READ_RANGE | proto::CAP_REWRITE | proto::CAP_REWRITE_STEP;
+            uint32_t caps = proto::CAP_FAST_BAUD | proto::CAP_BATCH_READ | proto::CAP_MULTI_WRITE | proto::CAP_READ_RANGE | proto::CAP_REWRITE | proto::CAP_REWRITE_STEP | proto::CAP_DISPLAY;
             proto::write_u32_le(tx_buf + o, caps); o += 4;
             tx_used = static_cast<uint16_t>(o);
             proto::send_response(proto::STATUS_OK, f.seq, tx_buf, tx_used);
@@ -675,6 +677,7 @@ static void handle_frame(const proto::Frame& f) {
                 break;
             }
             ota_in_progress = true;
+            Display::set_ota_progress(0, ota_total_size);
             proto::send_response(proto::STATUS_OK, f.seq);
             break;
         }
@@ -709,6 +712,7 @@ static void handle_frame(const proto::Frame& f) {
             }
             ota_running_crc = proto::crc32_step(ota_running_crc, f.payload + 4, dlen);
             ota_written += dlen;
+            Display::set_ota_progress(ota_written, ota_total_size);
             proto::send_response(proto::STATUS_OK, f.seq);
             break;
         }
@@ -735,6 +739,96 @@ static void handle_frame(const proto::Frame& f) {
             Serial.flush();
             delay(150);
             esp_restart();
+            break;
+        }
+
+        case proto::CMD_DISPLAY_GET_CONFIG: {
+            tx_used = Display::cmd_get_config(tx_buf, proto::MAX_PAYLOAD);
+            if (tx_used == 0) {
+                proto::send_response(proto::STATUS_ERR_IO, f.seq);
+                break;
+            }
+            proto::send_response(proto::STATUS_OK, f.seq, tx_buf, tx_used);
+            break;
+        }
+
+        case proto::CMD_DISPLAY_APPLY: {
+            if (f.len < 1 + DISPLAY_CFG_SIZE) {
+                proto::send_response(proto::STATUS_ERR_INVALID_ARGS, f.seq);
+                break;
+            }
+            bool persist = f.payload[0] != 0;
+            bool ok = Display::cmd_apply_config(f.payload + 1, static_cast<uint16_t>(f.len - 1), persist);
+            proto::send_response(ok ? proto::STATUS_OK : proto::STATUS_ERR_INVALID_ARGS, f.seq);
+            break;
+        }
+
+        case proto::CMD_DISPLAY_PREVIEW: {
+            tx_used = Display::cmd_preview(tx_buf, proto::MAX_PAYLOAD);
+            if (tx_used == 0) {
+                proto::send_response(proto::STATUS_ERR_IO, f.seq);
+                break;
+            }
+            proto::send_response(proto::STATUS_OK, f.seq, tx_buf, tx_used);
+            break;
+        }
+
+        case proto::CMD_GALLERY_LIST: {
+            tx_used = Display::cmd_gallery_list(tx_buf, proto::MAX_PAYLOAD);
+            proto::send_response(proto::STATUS_OK, f.seq, tx_buf, tx_used);
+            break;
+        }
+
+        case proto::CMD_GALLERY_BEGIN: {
+            if (f.len < 6) {
+                proto::send_response(proto::STATUS_ERR_INVALID_ARGS, f.seq);
+                break;
+            }
+            uint16_t nlen = proto::read_u16_le(f.payload);
+            if (static_cast<uint32_t>(2) + nlen + 4 != f.len) {
+                proto::send_response(proto::STATUS_ERR_INVALID_ARGS, f.seq);
+                break;
+            }
+            uint32_t total = proto::read_u32_le(f.payload + 2 + nlen);
+            bool ok = Display::cmd_gallery_begin(f.payload + 2, nlen, total);
+            proto::send_response(ok ? proto::STATUS_OK : proto::STATUS_ERR_IO, f.seq);
+            break;
+        }
+
+        case proto::CMD_GALLERY_CHUNK: {
+            if (f.len < 5) {
+                proto::send_response(proto::STATUS_ERR_INVALID_ARGS, f.seq);
+                break;
+            }
+            uint32_t off = proto::read_u32_le(f.payload);
+            bool ok = Display::cmd_gallery_chunk(off, f.payload + 4, static_cast<uint16_t>(f.len - 4));
+            proto::send_response(ok ? proto::STATUS_OK : proto::STATUS_ERR_IO, f.seq);
+            break;
+        }
+
+        case proto::CMD_GALLERY_END: {
+            if (f.len != 4) {
+                proto::send_response(proto::STATUS_ERR_INVALID_ARGS, f.seq);
+                break;
+            }
+            uint32_t crc = proto::read_u32_le(f.payload);
+            bool ok = Display::cmd_gallery_end(crc);
+            proto::send_response(ok ? proto::STATUS_OK : proto::STATUS_ERR_CRC, f.seq);
+            break;
+        }
+
+        case proto::CMD_GALLERY_DELETE: {
+            if (f.len < 2) {
+                proto::send_response(proto::STATUS_ERR_INVALID_ARGS, f.seq);
+                break;
+            }
+            uint16_t nlen = proto::read_u16_le(f.payload);
+            if (static_cast<uint32_t>(2) + nlen != f.len) {
+                proto::send_response(proto::STATUS_ERR_INVALID_ARGS, f.seq);
+                break;
+            }
+            bool ok = Display::cmd_gallery_delete(f.payload + 2, nlen);
+            proto::send_response(ok ? proto::STATUS_OK : proto::STATUS_ERR_NOT_FOUND, f.seq);
             break;
         }
 
@@ -783,40 +877,94 @@ void setup() {
         static_cast<unsigned long>(ESP.getFreeHeap())
     );
     StatusLed::blink(2, 40, 50); // Non-blocking!
+    Display::init();
 }
 
 void loop() {
     StatusLed::tick();
+    Display::tick();
+
+    // Periodic status feed for the OLED dashboard + menu
+    static uint32_t last_disp_status_ms = 0;
+    static bool disp_status_inited = false;
+    uint32_t loop_now = millis();
+    if (!disp_status_inited || (loop_now - last_disp_status_ms) >= 1000) {
+        last_disp_status_ms = loop_now;
+        disp_status_inited = true;
+        if (!flash_mode_active) {
+            StorageStatus dst = vault.get_status();
+            Display::update_storage(dst.sd_present, dst.sd_total_bytes, dst.sd_used_bytes,
+                                    static_cast<uint8_t>(dst.state), host_connected);
+        } else {
+            Display::update_storage(false, 0, 0,
+                                    static_cast<uint8_t>(proto::STATE_NO_SD), host_connected);
+        }
+    }
+
+    static bool hold_consumed_by_menu = false;
     switch (LockButton::poll()) {
-        case ButtonEvent::SingleClick:
+        case ButtonEvent::SingleClick: {
+            hold_consumed_by_menu = false;
             if (flash_mode_active && !ota_in_progress) {
                 // Short click exits accidental Flash Mode and reboots cleanly
                 esp_restart();
-            } else if (vault.is_unlocked()) {
-                vault.lock(LOCK_REASON_HW_BUTTON);
             } else {
-                StatusLed::blink(1, 50, 0);
+                Display::Action act = Display::on_single_click();
+                if (act == Display::Action::LockVault) {
+                    if (vault.is_unlocked()) vault.lock(LOCK_REASON_HW_BUTTON);
+                } else if (act == Display::Action::EnterFlashMode) {
+                    enter_flash_mode();
+                }
             }
             break;
+        }
         case ButtonEvent::DoubleClick:
+            hold_consumed_by_menu = false;
             if (!flash_mode_active) {
-                Ws2812Strip::cycle_brightness();
-                StatusLed::blink(1, 25, 0);
+                // Double click always locks the storage (wipes key, arms gatekeepers).
+                Display::on_double_click();
+                if (vault.is_unlocked()) {
+                    vault.lock(LOCK_REASON_HW_BUTTON);
+                } else {
+                    StatusLed::blink(1, 50, 0);
+                }
             }
             break;
         case ButtonEvent::HoldProgress:
             if (!flash_mode_active) {
-                StatusLed::set_flash_countdown(true);
+                if (Display::menu_active()) {
+                    // Long press (1 s) in menu = activate selected item
+                    hold_consumed_by_menu = true;
+                    Display::Action act = Display::on_hold_1s();
+                    if (act == Display::Action::LockVault) {
+                        if (vault.is_unlocked()) vault.lock(LOCK_REASON_HW_BUTTON);
+                    } else if (act == Display::Action::EnterFlashMode) {
+                        enter_flash_mode();
+                    }
+                } else if (!Display::gallery_active()) {
+                    // Legacy 5 s hold fallback toward Flash Mode
+                    StatusLed::set_flash_countdown(true);
+                }
             }
             break;
         case ButtonEvent::ReleasedEarly:
             if (!flash_mode_active) {
-                StatusLed::set_flash_countdown(false);
+                if (hold_consumed_by_menu) {
+                    hold_consumed_by_menu = false;
+                    Display::on_release_early();
+                } else {
+                    StatusLed::set_flash_countdown(false);
+                }
             }
             break;
         case ButtonEvent::LongHoldFlash:
             if (!flash_mode_active) {
-                enter_flash_mode();
+                StatusLed::set_flash_countdown(false);
+                if (hold_consumed_by_menu) {
+                    hold_consumed_by_menu = false;
+                } else {
+                    enter_flash_mode();
+                }
             }
             break;
         case ButtonEvent::None:

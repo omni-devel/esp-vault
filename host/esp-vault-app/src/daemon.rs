@@ -1,8 +1,8 @@
 use chrono::Local;
 use esp_vault_core::{
-    list_serial_ports, socket_path, DaemonSnapshot, DeviceInfo, DeviceStatus, IpcRequest,
-    IpcResponse, ParsedIndex, PortCache, PortMode, VaultClient, VaultConfig, VaultEntry,
-    VaultState, VaultVolume,
+    hex_decode, hex_encode, list_serial_ports, socket_path, DaemonSnapshot, DeviceInfo,
+    DeviceStatus, IpcRequest, IpcResponse, ParsedIndex, PortCache, PortMode, VaultClient,
+    VaultConfig, VaultEntry, VaultState, VaultVolume,
 };
 use esp_vault_fuse::{FsControl, MountedVault};
 use parking_lot::Mutex;
@@ -1365,6 +1365,112 @@ fn process_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) -> IpcRespo
                 Err(e) => IpcResponse::Err {
                     error: e.to_string(),
                 },
+            }
+        }
+
+        IpcRequest::DisplayGetConfig => {
+            let client = { state.lock().client.clone() };
+            let Some(client) = client else {
+                return IpcResponse::Err { error: "No device connected".into() };
+            };
+            let res = { client.lock().display_get_config() };
+            match res {
+                Ok(bytes) => IpcResponse::DisplayConfig { config_hex: hex_encode(&bytes) },
+                Err(e) => IpcResponse::Err { error: e.to_string() },
+            }
+        }
+
+        IpcRequest::DisplayApplyConfig { config_hex, persist } => {
+            let client = { state.lock().client.clone() };
+            let Some(client) = client else {
+                return IpcResponse::Err { error: "No device connected".into() };
+            };
+            let bytes = match hex_decode(&config_hex) {
+                Ok(b) => b,
+                Err(e) => return IpcResponse::Err { error: e.to_string() },
+            };
+            let res = { client.lock().display_apply_config(&bytes, persist) };
+            match res {
+                Ok(()) => {
+                    let st = state.lock();
+                    IpcResponse::Ok {
+                        snapshot: st.snapshot(),
+                        message: Some(if persist { "Display config saved.".into() } else { "Display config applied.".into() }),
+                    }
+                }
+                Err(e) => IpcResponse::Err { error: e.to_string() },
+            }
+        }
+
+        IpcRequest::DisplayPreview => {
+            let client = { state.lock().client.clone() };
+            let Some(client) = client else {
+                return IpcResponse::Err { error: "No device connected".into() };
+            };
+            let res = { client.lock().display_preview() };
+            match res {
+                Ok(p) if p.len() >= 4 => {
+                    let present = p[0] != 0;
+                    let panel = match p[1] { 1 => "SH1106", _ => "SSD1306" }.to_string();
+                    let width = p[2] as u32;
+                    let height = p[3] as u32;
+                    let pixels_hex = hex_encode(&p[4..]);
+                    IpcResponse::DisplayPreview { panel, present, width, height, pixels_hex }
+                }
+                Ok(_) => IpcResponse::Err { error: "Malformed display preview".into() },
+                Err(e) => IpcResponse::Err { error: e.to_string() },
+            }
+        }
+
+        IpcRequest::GalleryList => {
+            let client = { state.lock().client.clone() };
+            let Some(client) = client else {
+                return IpcResponse::Err { error: "No device connected".into() };
+            };
+            let res = { client.lock().gallery_list() };
+            match res {
+                Ok(list) => IpcResponse::GalleryList { list },
+                Err(e) => IpcResponse::Err { error: e.to_string() },
+            }
+        }
+
+        IpcRequest::GalleryUpload { name, data_hex } => {
+            let client = { state.lock().client.clone() };
+            let Some(client) = client else {
+                return IpcResponse::Err { error: "No device connected".into() };
+            };
+            let bytes = match hex_decode(&data_hex) {
+                Ok(b) => b,
+                Err(e) => return IpcResponse::Err { error: e.to_string() },
+            };
+            let res = { client.lock().gallery_upload(&name, &bytes) };
+            match res {
+                Ok(()) => {
+                    let st = state.lock();
+                    IpcResponse::Ok {
+                        snapshot: st.snapshot(),
+                        message: Some(format!("Gallery asset '{}' uploaded ({} bytes).", name, bytes.len())),
+                    }
+                }
+                Err(e) => IpcResponse::Err { error: e.to_string() },
+            }
+        }
+
+        IpcRequest::GalleryDelete { name } => {
+            let client = { state.lock().client.clone() };
+            let Some(client) = client else {
+                return IpcResponse::Err { error: "No device connected".into() };
+            };
+            let res = { client.lock().gallery_delete(&name) };
+            match res {
+                Ok(()) => {
+                    let st = state.lock();
+                    IpcResponse::Ok {
+                        snapshot: st.snapshot(),
+                        message: Some(format!("Gallery asset '{}' deleted.", name)),
+                    }
+                }
+                Err(e) => IpcResponse::Err { error: e.to_string() },
             }
         }
     }

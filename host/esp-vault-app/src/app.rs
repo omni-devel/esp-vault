@@ -1,3 +1,4 @@
+use crate::display_ui::DisplayTab;
 use crate::installer::{
     check_installation, control_daemon_service, install_to_system, uninstall_from_system,
     InstallStatus,
@@ -28,6 +29,7 @@ enum ActiveTab {
     Dashboard,
     Mounts,
     Explorer,
+    Display,
     Settings,
     Security,
     System,
@@ -49,6 +51,7 @@ impl ActiveTab {
                 "Manage isolated encrypted volumes & local mount directories",
             ),
             Self::Explorer => ("SD Explorer", "Browse encrypted directory structure on microSD"),
+            Self::Display => ("OLED Display", "Customize the SSD1306/SH1106 dashboard and manage gallery GIFs"),
             Self::Settings => ("Settings", "Configure serial discovery, auto-mount & session timer"),
             Self::Security => ("Security", "Master password rotation & SD card wipe"),
             Self::System => ("System & Driver", "Manage background daemon, launcher & USB rules"),
@@ -190,6 +193,7 @@ pub struct EspVaultApp {
     board_logs: Vec<String>,
     board_logs_loading: bool,
     board_logs_error: Option<String>,
+    display_tab: DisplayTab,
 }
 
 impl EspVaultApp {
@@ -272,6 +276,7 @@ impl EspVaultApp {
             board_logs: Vec::new(),
             board_logs_loading: false,
             board_logs_error: None,
+            display_tab: DisplayTab::new(),
         };
         app.log("ESP-Vault Manager started.");
         app.trigger_daemon_poll(&cc.egui_ctx, false);
@@ -427,6 +432,7 @@ impl EspVaultApp {
                 }
                 Ok(IpcResponse::BoardLogs { logs }) => BgResult::BoardLogs(Ok(logs)),
                 Ok(IpcResponse::Err { error }) => BgResult::Error(error),
+                Ok(_) => BgResult::Error("Unexpected daemon response".into()),
                 Err(e) => BgResult::Error(e.to_string()),
             };
             let _ = tx.send(res);
@@ -1518,6 +1524,16 @@ impl eframe::App for EspVaultApp {
                 }
                 if sidebar_nav(
                     ui,
+                    self.active_tab == ActiveTab::Display,
+                    Icon::Display,
+                    "OLED Display",
+                )
+                .clicked()
+                {
+                    self.active_tab = ActiveTab::Display;
+                }
+                if sidebar_nav(
+                    ui,
                     self.active_tab == ActiveTab::Settings,
                     Icon::Sliders,
                     "Settings",
@@ -1849,6 +1865,7 @@ impl eframe::App for EspVaultApp {
                             ActiveTab::Dashboard => self.render_dashboard_tab(ui, ctx),
                             ActiveTab::Mounts => self.render_mounts_tab(ui, ctx),
                             ActiveTab::Explorer => self.render_explorer_tab(ui, ctx),
+                            ActiveTab::Display => self.display_tab.render(ui, ctx),
                             ActiveTab::Settings => self.render_settings_tab(ui, ctx),
                             ActiveTab::Security => self.render_security_tab(ui, ctx),
                             ActiveTab::System => self.render_system_tab(ui, ctx),

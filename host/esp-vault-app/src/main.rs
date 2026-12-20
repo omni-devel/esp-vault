@@ -1,6 +1,7 @@
 mod app;
 mod cli;
 mod daemon;
+mod display_ui;
 mod installer;
 mod prompt;
 mod ui_kit;

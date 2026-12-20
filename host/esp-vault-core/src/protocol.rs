@@ -19,6 +19,8 @@ pub const CAP_READ_RANGE: u32 = 1 << 3;
 pub const CAP_REWRITE: u32 = 1 << 4;
 /// Firmware v2.3.1+ supports bounded incremental device-side rewrite steps.
 pub const CAP_REWRITE_STEP: u32 = 1 << 5;
+/// Firmware v2.4.0+ supports OLED display config/preview and gallery assets.
+pub const CAP_DISPLAY: u32 = 1 << 6;
 
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,6 +64,15 @@ pub enum Command {
     RewritePatch = 0x37,
     RewriteCopy = 0x38,
     RewriteEndStep = 0x39,
+
+    DisplayGetConfig = 0x40,
+    DisplayApply = 0x41,
+    DisplayPreview = 0x42,
+    GalleryList = 0x43,
+    GalleryBegin = 0x44,
+    GalleryChunk = 0x45,
+    GalleryEnd = 0x46,
+    GalleryDelete = 0x47,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

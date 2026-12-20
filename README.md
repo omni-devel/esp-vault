@@ -62,8 +62,17 @@ You will need:
    - Both LEDs show a fast magenta heartbeat during the 5 s Flash-Mode hold and a calm violet-magenta wave while waiting for `esp-vault flash`.
 
    The **built-in red LED (`GPIO 33`)** keeps its classic event-only role (hardware LEDC PWM for smooth edges): short blinks on boot, lock/unlock, format and password change; no continuous pulsing.
-4. *(Optional)* An **external hardware Lock button** (momentary push-button, no resistor needed):
-   - Wire between **`GPIO 16` (`IO16`)** and **`GND`** on ESP32-CAM. Pressing it immediately wipes the AES key on ESP32 and locks the Linux FUSE mountpoint within `< 1s`.
+4. *(Optional)* An **external hardware push-button** (momentary push-button, no resistor needed):
+   - Wire between **`GPIO 16` (`IO16`)** and **`GND`** on ESP32-CAM.
+   - **Short click**: open the OLED menu / move to the next item in the menu.
+   - **Hold 1 s** (while the menu is open): activate the selected item.
+   - **Double click**: lock storage immediately (wipe key, arm FUSE gatekeepers, `< 1s`).
+   - **Hold 5 s** (menu closed, fallback): enter USB Flash Mode; Flash Mode is also available as a menu item.
+5. *(Optional)* **0.96" SSD1306 or 1.3" SH1106 I2C OLED (128×64)** — live dashboard, menu, animations and GIF gallery:
+   - Wire **`VCC` → 3V3**, **`GND` → GND**, **`SDA` → GPIO 32 (`IO32`)**, **`SCL` → GPIO 0 (`IO0`)**. Most modules already have I2C pull-ups; otherwise add 4.7 kΩ resistors to 3.3 V. GPIO 0 is a boot strapping pin (must be HIGH at boot), which the I2C pull-ups satisfy — do not pull it low externally at power-on.
+   - Firmware auto-probes I2C addresses `0x3C`/`0x3D` and supports **SSD1306** and **SH1106** (switchable in the on-device menu or from the PC constructor). I2C pins can be changed via PlatformIO build flags `-DDISPLAY_SDA_PIN=… -DDISPLAY_SCL_PIN=…`.
+   - The dashboard shows full/free/used microSD volume, live host read/write speed (UART TX/RX) and animated graphs. Everything shown is customizable from the **OLED Display** tab in the manager: live WYSIWYG constructor (drag/resize widgets, presets, panel type, contrast, invert, idle slideshow timeout) and a gallery converter for PNG/JPEG/WebP/BMP/GIF (fit, brightness, contrast, threshold, invert, Floyd–Steinberg / Atkinson / Bayer 4×4 / threshold dithering, FPS, frame limit) uploaded to the 1.4 MB LittleFS partition. Gallery assets and settings remain available even when the vault is locked.
+   - On-device menu items: **Gallery · Lock Vault · Flash Mode · Contrast · LED Bright · Panel · Exit**.
 
 ### Step 2: Install System Dependencies (Linux)
 Make sure **Rust**, **FUSE3**, and **PlatformIO** are installed:
@@ -204,13 +213,16 @@ esp-vault/
 │       ├── protocol.{h,cpp}   # Framed serial protocol (921.6 Kbaud) + table IEEE CRC-32
 │       ├── crypto.{h,cpp}     # TRNG, NVS pepper/fails, PBKDF2-HMAC-SHA256, AES-256-GCM
 │       ├── storage.{h,cpp}    # 1-bit SD_MMC, encrypted index, 8 KB chunks & f_mkfs
-│       ├── led.h              # Non-blocking built-in LED (GPIO 33) state-animation engine (PWM)
-│       ├── ws2812.h           # Hardware RMT WS2812B 2-LED UART TX/RX activity indicators (GPIO 13)
-│       └── button.h           # Debounced external hardware Lock button (GPIO 16 -> GND)
+│       ├── led.h              # Built-in red LED (GPIO 33) event-blink engine via LEDC PWM
+│       ├── ws2812.h           # Hardware RMT WS2812B: classic status breathing + TX/RX flashes (GPIO 13)
+│       ├── display.{h,cpp}    # SSD1306/SH1106 I2C OLED, widgets, menu, animations, gallery, LittleFS
+│       ├── display_font.h     # Classic 5x7 bitmap font for the OLED
+│       ├── io_stats.h         # Lock-free UART byte counters for live read/write speed
+│       └── button.h           # Debounced external button (GPIO 16 -> GND)
 ├── host/
-│   ├── esp-vault-core/        # Serial protocol, PortCache auto-discovery, config & IPC
+│   ├── esp-vault-core/        # Serial protocol, display config schema, PortCache, config & IPC
 │   ├── esp-vault-fuse/        # Pure-Rust FUSE driver (fuser, no libfuse3-dev needed)
-│   └── esp-vault-app/         # egui Manager, Unlock Prompt, Daemon, Installer & CLI
+│   └── esp-vault-app/         # egui Manager (incl. OLED constructor), Unlock Prompt, Daemon, CLI
 ├── udev/
 │   └── 70-esp-vault.rules     # Non-root USB serial udev rules
 ├── Cargo.toml

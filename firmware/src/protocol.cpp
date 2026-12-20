@@ -1,5 +1,6 @@
 #include "protocol.h"
 #include "led.h"
+#include "io_stats.h"
 
 namespace proto {
 
@@ -67,6 +68,7 @@ static bool read_exact(uint8_t* buf, size_t count, uint32_t inter_byte_timeout_m
             size_t to_read = min(static_cast<size_t>(avail), count - got);
             size_t n = Serial.readBytes(buf + got, to_read);
             got += n;
+            if (n > 0) io_add_rx(static_cast<uint32_t>(n));
             last_progress = millis();
         } else {
             if (millis() - last_progress > inter_byte_timeout_ms) {
@@ -162,6 +164,7 @@ void send_response(uint8_t status, uint8_t seq, const uint8_t* payload, uint16_t
         Serial.write(payload, len);
     }
     Serial.write(crc_buf, 4);
+    io_add_tx(10UL + static_cast<uint32_t>(len));
     // LED 0 (TX) flashes for the real wire time of this response (10 bytes overhead + payload).
     if (!led_quiet) {
         Ws2812Strip::pulse_tx(10UL + static_cast<uint32_t>(len));

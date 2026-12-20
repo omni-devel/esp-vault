@@ -58,6 +58,7 @@ pub enum Icon {
     Usb,
     SdCard,
     Clock,
+    Display,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,6 +194,15 @@ pub fn paint_icon(p: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
                 p.line_segment([Pos2::new(c.x + d, r.top()), Pos2::new(c.x + d, r.top() - s * 0.14)], st);
                 p.line_segment([Pos2::new(c.x + d, r.bottom()), Pos2::new(c.x + d, r.bottom() + s * 0.14)], st);
             }
+        }
+        Icon::Display => {
+            let r = Rect::from_center_size(c, Vec2::new(s * 0.82, s * 0.58));
+            p.rect_stroke(r, CornerRadius::same(2), st, StrokeKind::Inside);
+            p.line_segment([Pos2::new(c.x - s * 0.16, r.bottom() + s * 0.12), Pos2::new(c.x + s * 0.16, r.bottom() + s * 0.12)], st);
+            p.line_segment([Pos2::new(c.x, r.bottom()), Pos2::new(c.x, r.bottom() + s * 0.12)], st);
+            p.circle_filled(Pos2::new(c.x - s * 0.16, c.y), s * 0.045, color);
+            p.circle_filled(Pos2::new(c.x + s * 0.02, c.y), s * 0.045, color);
+            p.circle_filled(Pos2::new(c.x + s * 0.20, c.y), s * 0.045, color);
         }
         Icon::Terminal => {
             let r = Rect::from_center_size(c, Vec2::new(s * 0.78, s * 0.62));

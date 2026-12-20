@@ -1387,6 +1387,22 @@ impl VaultClient {
         let total_size = firmware.len() as u32;
         let expected_crc = crc32fast::hash(firmware);
 
+        // Flash at the conservative boot rate (921.6 kbaud) instead of the negotiated
+        // 1.5 Mbaud: 8 KB chunks are much less sensitive to UART glitches/line noise and
+        // the board reboots right after OTA anyway.
+        if self.baud > DEFAULT_BAUD {
+            let req = DEFAULT_BAUD.to_le_bytes();
+            if self.send_and_recv(Command::SetBaud, &req, Duration::from_secs(3)).is_ok() {
+                std::thread::sleep(Duration::from_millis(30));
+                if self.port.set_baud_rate(DEFAULT_BAUD).is_ok() {
+                    self.baud = DEFAULT_BAUD;
+                    let _ = self.port.clear(serialport::ClearBuffer::Input);
+                    std::thread::sleep(Duration::from_millis(30));
+                    let _ = self.ping_once(Duration::from_millis(400));
+                }
+            }
+        }
+
         let mut begin_req = [0u8; 8];
         begin_req[0..4].copy_from_slice(&total_size.to_le_bytes());
         begin_req[4..8].copy_from_slice(&expected_crc.to_le_bytes());
@@ -1398,7 +1414,23 @@ impl VaultClient {
             let mut req = Vec::with_capacity(4 + chunk.len());
             req.extend_from_slice(&(offset as u32).to_le_bytes());
             req.extend_from_slice(chunk);
-            self.send_and_recv(Command::OtaChunk, &req, Duration::from_secs(6))?;
+            let mut ok = false;
+            let mut last_err: Option<VaultError> = None;
+            for _ in 0..4 {
+                match self.send_and_recv(Command::OtaChunk, &req, Duration::from_secs(8)) {
+                    Ok(_) => {
+                        ok = true;
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = Some(e);
+                        std::thread::sleep(Duration::from_millis(70));
+                    }
+                }
+            }
+            if !ok {
+                return Err(last_err.unwrap_or(VaultError::Timeout));
+            }
             offset += chunk.len();
             on_progress(offset, firmware.len());
         }

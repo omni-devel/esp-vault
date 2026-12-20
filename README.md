@@ -55,7 +55,7 @@ You will need:
 3. *(Optional)* A **2-LED WS2812B RGB strip** for the classic live status indication, split into TX/RX activity (smooth colour crossfades & breathing via ESP32 hardware RMT):
    - **`5V` (VCC)** → ESP32-CAM **`5V`**
    - **`GND`** → ESP32-CAM **`GND`**
-   - **`DIN`** → ESP32-CAM **`GPIO 13`** (`IO13`, optional 330 Ω series resistor)
+   - **`DIN`** → ESP32-CAM **`GPIO 12`** (`IO12`, optional 330 Ω series resistor; **add a 10 kΩ pull-down from DIN to GND** so GPIO12 stays LOW at reset — it is a boot strapping pin)
    - **LED 1 (index 0 — TX / PC Link)**: classic PC-link breathing — Electric Cyan-Blue = connected to PC daemon, Warm Amber/Red = waiting/disconnected. Additionally flashes bright cyan-blue whenever ESP32 transmits UART data to the PC.
    - **LED 2 (index 1 — RX / Vault Status)**: classic vault-status breathing — Crimson = no SD, Violet = uninitialized, Ruby Red/Amber = locked, Sky Blue = verifying password, Emerald Green = unlocked, Scarlet = wrong password. Additionally flashes bright emerald green whenever ESP32 receives UART data from the PC.
    - TX/RX flash duration follows the real wire time of each frame at the current baud rate; daemon keepalive frames are silent, so idle shows only the smooth breathing indication.
@@ -69,8 +69,9 @@ You will need:
    - **Double click**: lock storage immediately (wipe key, arm FUSE gatekeepers, `< 1s`).
    - **Hold 5 s** (menu closed, fallback): enter USB Flash Mode; Flash Mode is also available as a menu item.
 5. *(Optional)* **0.96" SSD1306 or 1.3" SH1106 I2C OLED (128×64)** — live dashboard, menu, animations and GIF gallery:
-   - Wire **`VCC` → 3V3**, **`GND` → GND**, **`SDA` → GPIO 32 (`IO32`)**, **`SCL` → GPIO 0 (`IO0`)**. Most modules already have I2C pull-ups; otherwise add 4.7 kΩ resistors to 3.3 V. GPIO 0 is a boot strapping pin (must be HIGH at boot), which the I2C pull-ups satisfy — do not pull it low externally at power-on.
-   - Firmware auto-probes I2C addresses `0x3C`/`0x3D` and supports **SSD1306** and **SH1106** (switchable in the on-device menu or from the PC constructor). I2C pins can be changed via PlatformIO build flags `-DDISPLAY_SDA_PIN=… -DDISPLAY_SCL_PIN=…`.
+   - Wire **`VCC` → 3V3**, **`GND` → GND**, **`SDA` → GPIO 13 (`IO13`)**, **`SCL` → GPIO 0 (`IO0`)**. On the AI-Thinker 16-pin header IO32 is NOT exposed; IO13 is SD DATA3 (free in 1-bit SD mode, has an onboard 47 kΩ pull-up) and IO0 is the boot strapping pin (must be HIGH at boot — satisfied by the OLED pull-ups; never pull it low externally at power-on). Most modules already have I2C pull-ups; otherwise add 4.7 kΩ resistors to 3.3 V.
+   - Because IO13 is used for OLED SDA, WS2812 `DIN` moves to **GPIO 12** (`IO12`). Do not use IO12 for anything pulled HIGH at reset; if you don't use the WS2812 strip, simply leave IO12 unconnected.
+   - Firmware auto-probes I2C addresses `0x3C`/`0x3D` and supports **SSD1306** and **SH1106** (switchable in the on-device menu or from the PC constructor). I2C pins and WS2812 pin can be changed via PlatformIO build flags `-DDISPLAY_SDA_PIN=… -DDISPLAY_SCL_PIN=… -DWS2812_PIN=…`.
    - The dashboard shows full/free/used microSD volume, live host read/write speed (UART TX/RX) and animated graphs. Everything shown is customizable from the **OLED Display** tab in the manager: live WYSIWYG constructor (drag/resize widgets, presets, panel type, contrast, invert, idle slideshow timeout) and a gallery converter for PNG/JPEG/WebP/BMP/GIF (fit, brightness, contrast, threshold, invert, Floyd–Steinberg / Atkinson / Bayer 4×4 / threshold dithering, FPS, frame limit) uploaded to the 1.4 MB LittleFS partition. Gallery assets and settings remain available even when the vault is locked.
    - On-device menu items: **Gallery · Lock Vault · Flash Mode · Contrast · LED Bright · Panel · Exit**.
 

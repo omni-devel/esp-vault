@@ -1,6 +1,7 @@
 #include "storage.h"
 #include "board_log.h"
 #include "led.h"
+#include "display.h"
 #include <Arduino.h>
 #include <SD_MMC.h>
 #include <esp_system.h>
@@ -201,6 +202,7 @@ bool VaultStorage::init_sd() {
     // Ensure GPIO 13 (SD DAT3/CS) is released HIGH before SD_MMC.begin() so the microSD
     // card enters SD mode instead of SPI mode!
     Ws2812Strip::suspend_for_sd_init();
+    Display::before_sd_init();
     delay(10);
 
     // 1-bit SDMMC mode frees GPIO 4 (white flash LED) and GPIO 13 after card init.
@@ -224,6 +226,7 @@ bool VaultStorage::init_sd() {
         state_ = proto::STATE_NO_SD;
         StatusLed::set_vault_state(VaultLedState::NoSd);
         Ws2812Strip::resume_after_sd_init();
+        Display::after_sd_init();
         return false;
     }
 
@@ -242,6 +245,7 @@ bool VaultStorage::init_sd() {
 
     // Now that the SD card is locked into 1-bit SD mode, GPIO 13 (DAT3) is unused by SD_MMC
     Ws2812Strip::resume_after_sd_init();
+    Display::after_sd_init();
     return true;
 }
 

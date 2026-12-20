@@ -77,6 +77,7 @@ Config cfg_;
 uint8_t cfg_dirty_snapshot_[DISPLAY_CFG_SIZE];
 
 bool panel_present_ = false;
+bool i2c_started_ = false;
 uint8_t panel_addr_ = 0x3C;
 uint8_t panel_type_ = 0;
 bool full_flush_needed_ = true;
@@ -1410,6 +1411,7 @@ void Display::init() {
     pinMode(DISPLAY_SCL_PIN, INPUT_PULLUP);
     Wire.begin(DISPLAY_SDA_PIN, DISPLAY_SCL_PIN, 400000);
     Wire.setTimeOut(50);
+    i2c_started_ = true;
     panel_present_ = probe_panel();
     if (panel_present_) {
         panel_init();
@@ -1500,6 +1502,27 @@ void Display::tick() {
 
 bool Display::is_present() {
     return panel_present_;
+}
+
+void Display::before_sd_init() {
+    // GPIO13 is microSD DAT3 in 4-bit mode and must be HIGH during CMD0 so the card
+    // enters SD mode; the OLED SDA may be on GPIO13, so release I2C for the SD init.
+    if (initialized_ && i2c_started_) {
+        Wire.end();
+        i2c_started_ = false;
+    }
+    pinMode(13, INPUT_PULLUP);
+}
+
+void Display::after_sd_init() {
+    if (initialized_ && !i2c_started_) {
+        Wire.begin(DISPLAY_SDA_PIN, DISPLAY_SCL_PIN, 400000);
+        Wire.setTimeOut(50);
+        i2c_started_ = true;
+        if (panel_present_) panel_init();
+        dirty_ = true;
+        full_flush_needed_ = true;
+    }
 }
 
 bool Display::menu_active() {

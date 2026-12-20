@@ -6,8 +6,14 @@
 #include <stdint.h>
 
 // WS2812B data pin on ESP32-CAM AI-Thinker.
-// GPIO 13 is 100% free in 1-bit SD_MMC mode after card init and is NOT a boot-strapping pin.
-constexpr uint8_t PIN_WS2812B = 13;
+// AI-Thinker headers only expose IO0/1/2/3/4/12/13/14/15/16; GPIO13 is now used for the
+// OLED I2C SDA line, so WS2812 DIN lives on GPIO12 (free in 1-bit SD_MMC mode).
+// GPIO12 is a boot strapping pin (must be LOW at reset) -> add a 10k pull-down on DIN
+// to GND if the strip does not hold it low by itself. Override with -DWS2812_PIN=13.
+#ifndef WS2812_PIN
+#define WS2812_PIN 12
+#endif
+constexpr uint8_t PIN_WS2812B = WS2812_PIN;
 constexpr uint8_t WS2812B_COUNT = 2;
 
 enum class HostLinkState : uint8_t {

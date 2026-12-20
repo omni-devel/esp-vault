@@ -4,9 +4,10 @@
 #include <stddef.h>
 
 // 0.96" SSD1306 / 1.3" SH1106 I2C OLED support (128x64), menu, animations and gallery.
-// I2C pins are configurable with build flags (defaults: SDA=GPIO32, SCL=GPIO0).
+// I2C pins are configurable with build flags (defaults for AI-Thinker ESP32-CAM:
+// SDA=GPIO13, SCL=GPIO0 — both present on the 16-pin header; WS2812 moves to GPIO12).
 #ifndef DISPLAY_SDA_PIN
-#define DISPLAY_SDA_PIN 32
+#define DISPLAY_SDA_PIN 13
 #endif
 #ifndef DISPLAY_SCL_PIN
 #define DISPLAY_SCL_PIN 0
@@ -49,6 +50,9 @@ public:
 
     static bool is_present();
     static bool menu_active();
+    // Called around SD_MMC.begin() to release/re-attach the I2C pins (GPIO13 is SD DAT3).
+    static void before_sd_init();
+    static void after_sd_init();
     static bool gallery_active();
 
     // Button input routed by main.cpp (LockButton events).

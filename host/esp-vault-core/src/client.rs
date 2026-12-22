@@ -75,6 +75,7 @@ pub struct VaultClient {
     baud: u32,
     baud_candidates: Vec<u32>,
     capabilities: u32,
+    consecutive_uart_errors: u32,
     /// Serializes multi-step write transactions (`write_begin` -> `write_chunk*` -> `write_end`)
     /// across concurrent FUSE mounts and parallel file copies so two writers never abort each other.
     write_gate: Arc<StdMutex<()>>,
@@ -109,6 +110,7 @@ impl VaultClient {
             baud: DEFAULT_BAUD,
             baud_candidates: baud_candidates_for_port(port_name),
             capabilities: 0,
+            consecutive_uart_errors: 0,
             write_gate: Arc::new(StdMutex::new(())),
         };
 
@@ -273,6 +275,48 @@ impl VaultClient {
 
     pub fn supports_rewrite_step(&self) -> bool {
         self.capabilities & CAP_REWRITE_STEP != 0
+    }
+
+    /// Steps down from a noisy high baud rate (e.g. 1.5 Mbaud dropping bytes on a marginal
+    /// USB-UART cable/bridge) to the next lower candidate (down to `DEFAULT_BAUD` = 921,600),
+    /// removing the noisy rate from `baud_candidates` so `recover_link()` will not jump back up.
+    pub fn step_down_baud(&mut self) -> bool {
+        if self.baud <= DEFAULT_BAUD {
+            return false;
+        }
+        let old_baud = self.baud;
+        self.baud_candidates.retain(|&b| b < old_baud);
+        if !self.baud_candidates.contains(&DEFAULT_BAUD) {
+            self.baud_candidates.push(DEFAULT_BAUD);
+        }
+        let target = self
+            .baud_candidates
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(DEFAULT_BAUD);
+        let req = target.to_le_bytes();
+        let _ = self.send_and_recv_once(Command::SetBaud, &req, Duration::from_millis(700));
+        std::thread::sleep(Duration::from_millis(35));
+        if self.port.set_baud_rate(target).is_ok() {
+            self.baud = target;
+            let _ = self.port.clear(serialport::ClearBuffer::Input);
+            if self.ping_once(Duration::from_millis(400)).is_ok() {
+                self.consecutive_uart_errors = 0;
+                log::warn!(
+                    "UART link noisy at {} baud; stepped down to {} baud",
+                    old_baud,
+                    self.baud
+                );
+                return true;
+            }
+        }
+        // If SetBaud was lost due to noise, re-sync at any remaining candidate or old_baud.
+        if self.sync_any_baud().is_some() {
+            self.consecutive_uart_errors = 0;
+            return self.baud < old_baud;
+        }
+        false
     }
 
     /// Re-synchronizes the UART after a device reset/glitch: tries the current baud
@@ -531,7 +575,10 @@ impl VaultClient {
 
         loop {
             match self.send_and_recv_once(cmd, payload, timeout) {
-                Ok(Ok(resp)) => return Ok(resp),
+                Ok(Ok(resp)) => {
+                    self.consecutive_uart_errors = 0;
+                    return Ok(resp);
+                }
                 Ok(Err(STATUS_ERR_CRC_CODE)) => {
                     // ESP32 rejected request CRC before executing `handle_frame` -> always safe to retry!
                     if req_crc_retries < 2 {
@@ -550,15 +597,28 @@ impl VaultClient {
                     if attempt + 1 < max_attempts =>
                 {
                     attempt += 1;
+                    self.consecutive_uart_errors = self.consecutive_uart_errors.saturating_add(1);
                     log::warn!(
                         "Transient UART timeout/CRC on {:?} (attempt {}/{}), retransmitting...",
                         cmd,
                         attempt,
                         max_attempts
                     );
+                    if self.consecutive_uart_errors >= 3 && self.baud > DEFAULT_BAUD {
+                        self.step_down_baud();
+                    }
                     std::thread::sleep(Duration::from_millis(35));
                 }
-                Err(e) => return Err(e),
+                Err(e) => {
+                    if matches!(e, VaultError::Timeout | VaultError::CrcMismatch) {
+                        self.consecutive_uart_errors =
+                            self.consecutive_uart_errors.saturating_add(1);
+                        if self.consecutive_uart_errors >= 3 && self.baud > DEFAULT_BAUD {
+                            self.step_down_baud();
+                        }
+                    }
+                    return Err(e);
+                }
             }
         }
     }

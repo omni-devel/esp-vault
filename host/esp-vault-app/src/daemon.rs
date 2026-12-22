@@ -890,7 +890,11 @@ fn process_request(state: &Arc<Mutex<DaemonState>>, req: IpcRequest) -> IpcRespo
                     }
                 }
                 if attempt < 2 {
-                    let _ = client.lock().recover_link();
+                    let mut c = client.lock();
+                    if !c.step_down_baud() {
+                        let _ = c.recover_link();
+                    }
+                    drop(c);
                     std::thread::sleep(Duration::from_millis(250));
                 }
             }

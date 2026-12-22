@@ -93,6 +93,7 @@ fn truncate_overlay_ranges(ranges: &mut Vec<(usize, Vec<u8>)>, max_len: usize) {
 
 const UNLOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_LOCKED_WAITERS: usize = 32;
+const MAX_LOCKED_SPOOL_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LockedCallerPolicy {
@@ -478,6 +479,7 @@ impl Drop for IoActivityGuard {
 pub struct VaultFsControl {
     unlocked: AtomicBool,
     needs_wipe: AtomicBool,
+    needs_spool_wipe: AtomicBool,
     needs_reload: AtomicBool,
     active_io: AtomicUsize,
     last_io_unix: AtomicU64,
@@ -493,6 +495,7 @@ impl VaultFsControl {
         Self {
             unlocked: AtomicBool::new(initially_unlocked),
             needs_wipe: AtomicBool::new(false),
+            needs_spool_wipe: AtomicBool::new(false),
             needs_reload: AtomicBool::new(false),
             active_io: AtomicUsize::new(0),
             last_io_unix: AtomicU64::new(0),
@@ -547,6 +550,7 @@ impl VaultFsControl {
 
     pub fn set_unlocked(&self) {
         self.needs_wipe.store(false, Ordering::Release);
+        self.needs_spool_wipe.store(false, Ordering::Release);
         self.needs_reload.store(true, Ordering::Release);
         self.unlocked.store(true, Ordering::Release);
         let mut g = self.wait_gen.lock();
@@ -557,6 +561,7 @@ impl VaultFsControl {
     /// Wakes all frozen FUSE operations immediately (e.g., user cancelled password prompt
     /// or unplugged ESP32) so they return `EACCES` instead of hanging until timeout.
     pub fn cancel_waiters(&self) {
+        self.needs_spool_wipe.store(true, Ordering::Release);
         let mut g = self.wait_gen.lock();
         *g = g.wrapping_add(1);
         self.wait_cv.notify_all();
@@ -567,6 +572,7 @@ impl VaultFsControl {
         self.needs_reload.store(false, Ordering::Release);
         *self.preloaded_entries.lock() = None;
         self.needs_wipe.store(true, Ordering::Release);
+        self.needs_spool_wipe.store(true, Ordering::Release);
         self.cancel_waiters();
     }
 
@@ -1299,6 +1305,13 @@ struct EspVaultFsInner {
     open_handles: HashMap<u64, OpenHandle>,
     nodes: HashMap<u64, Node>,
     path_to_ino: HashMap<String, u64>,
+    // Ephemeral RAM-only staging for compositor writes (e.g. `gnome-shell` saving
+    // `/home/omni/Изображения/Screenshot.png` for `flameshot gui` / PrintScreen) while
+    // locked + unlock-prompt is open. Never touches disk; zeroized on Drop/Cancel/Lock.
+    locked_spool_nodes: HashMap<u64, Node>,
+    locked_spool_paths: HashMap<String, u64>,
+    locked_spool_bytes: usize,
+    spooled_pending_flush: Vec<u64>,
     index_loaded: bool,
     active_writes: HashMap<u64, ActiveStreamWrite>,
     read_worker: AsyncReadWorker,
@@ -1343,6 +1356,10 @@ impl EspVaultFs {
             open_handles: HashMap::new(),
             nodes: HashMap::new(),
             path_to_ino: HashMap::new(),
+            locked_spool_nodes: HashMap::new(),
+            locked_spool_paths: HashMap::new(),
+            locked_spool_bytes: 0,
+            spooled_pending_flush: Vec::new(),
             index_loaded: false,
             active_writes: HashMap::new(),
             read_worker,
@@ -1360,6 +1377,42 @@ impl EspVaultFs {
         })
     }
 
+    fn schedule_spooled_flush_if_needed(&self, has_spooled: bool) {
+        if !has_spooled {
+            return;
+        }
+        let inner = Arc::clone(&self.inner);
+        let control = Arc::clone(&self.control);
+        std::thread::spawn(move || {
+            // Brief grace window: temporary portal screenshots (e.g. `flameshot gui`
+            // reading and immediately unlinking `Screenshot.png`) finish in RAM without
+            // unnecessary UART/SD traffic, while permanent screenshots are encrypted &
+            // persisted to ESP32 right after.
+            std::thread::sleep(Duration::from_secs(2));
+            if !control.is_unlocked() {
+                return;
+            }
+            let pending: Vec<u64> = {
+                let mut fs = inner.lock();
+                std::mem::take(&mut fs.spooled_pending_flush)
+            };
+            for ino in pending {
+                if !control.is_unlocked() {
+                    break;
+                }
+                let mut fs = inner.lock();
+                let still_dirty = fs
+                    .nodes
+                    .get(&ino)
+                    .map(|n| !n.is_dir && n.dirty && n.device_id.load(Ordering::Acquire) == 0)
+                    .unwrap_or(false);
+                if still_dirty {
+                    let _ = fs.flush_node(ino);
+                }
+            }
+        });
+    }
+
     /// Runs `on_unlocked` immediately if the vault is already unlocked; otherwise applies
     /// caller-aware locking policy and, for interactive user apps, freezes the request on a
     /// background waiter thread until unlock/cancel/timeout WITHOUT blocking the FUSE event loop.
@@ -1375,8 +1428,12 @@ impl EspVaultFs {
         FRun: FnOnce(&mut EspVaultFsInner, R) + Send + 'static,
     {
         if self.control.is_unlocked() {
-            let mut fs = self.inner.lock();
-            on_unlocked(&mut fs, reply);
+            let has_spooled = {
+                let mut fs = self.inner.lock();
+                on_unlocked(&mut fs, reply);
+                !fs.spooled_pending_flush.is_empty()
+            };
+            self.schedule_spooled_flush_if_needed(has_spooled);
             return;
         }
         match classify_locked_caller(req_pid) {
@@ -1397,8 +1454,12 @@ impl EspVaultFs {
                     .map(|cb| cb())
                     .unwrap_or(false);
                 if self.control.is_unlocked() {
-                    let mut fs = self.inner.lock();
-                    on_unlocked(&mut fs, reply);
+                    let has_spooled = {
+                        let mut fs = self.inner.lock();
+                        on_unlocked(&mut fs, reply);
+                        !fs.spooled_pending_flush.is_empty()
+                    };
+                    self.schedule_spooled_flush_if_needed(has_spooled);
                     return;
                 }
                 if !prompt_visible {
@@ -1422,9 +1483,42 @@ impl EspVaultFs {
                     }
                     let _guard = WaiterGuard(waiters);
                     if control.wait_until_unlocked(start_gen, UNLOCK_WAIT_TIMEOUT) {
-                        let mut fs = inner.lock();
-                        on_unlocked(&mut fs, reply);
+                        let pending_flush = {
+                            let mut fs = inner.lock();
+                            on_unlocked(&mut fs, reply);
+                            !fs.spooled_pending_flush.is_empty()
+                        };
+                        if pending_flush {
+                            std::thread::sleep(Duration::from_secs(2));
+                            if control.is_unlocked() {
+                                let pending: Vec<u64> = {
+                                    let mut fs = inner.lock();
+                                    std::mem::take(&mut fs.spooled_pending_flush)
+                                };
+                                for ino in pending {
+                                    if !control.is_unlocked() {
+                                        break;
+                                    }
+                                    let mut fs = inner.lock();
+                                    let still_dirty = fs
+                                        .nodes
+                                        .get(&ino)
+                                        .map(|n| {
+                                            !n.is_dir
+                                                && n.dirty
+                                                && n.device_id.load(Ordering::Acquire) == 0
+                                        })
+                                        .unwrap_or(false);
+                                    if still_dirty {
+                                        let _ = fs.flush_node(ino);
+                                    }
+                                }
+                            }
+                        }
                     } else {
+                        if control.needs_spool_wipe.swap(false, Ordering::AcqRel) {
+                            inner.lock().wipe_locked_spool();
+                        }
                         on_fail(reply, EACCES);
                     }
                 });
@@ -1478,6 +1572,281 @@ impl EspVaultFsInner {
             .any(|(&h, info)| h != except_fh && info.ino == ino && info.writable)
     }
 
+    fn wipe_locked_spool(&mut self) {
+        self.locked_spool_nodes.clear(); // Node::drop zeroizes every RAM buffer
+        self.locked_spool_paths.clear();
+        self.locked_spool_bytes = 0;
+        self.spooled_pending_flush.clear();
+    }
+
+    fn maybe_wipe_locked_spool(&mut self) {
+        if self.control.needs_spool_wipe.swap(false, Ordering::AcqRel) {
+            self.wipe_locked_spool();
+        }
+    }
+
+    fn spool_parent_rel(&self, parent: u64) -> Option<String> {
+        if parent == FUSE_ROOT_ID {
+            return Some(String::new());
+        }
+        self.locked_spool_nodes
+            .get(&parent)
+            .filter(|n| n.is_dir)
+            .map(|n| n.rel_path.clone())
+    }
+
+    fn spool_lookup(&mut self, parent: u64, name: &OsStr, reply: ReplyEntry) {
+        self.maybe_wipe_locked_spool();
+        let Some(name_str) = name.to_str() else {
+            reply.error(ENOENT);
+            return;
+        };
+        let Some(parent_rel) = self.spool_parent_rel(parent) else {
+            reply.error(ENOENT);
+            return;
+        };
+        let rel = join_rel(&parent_rel, name_str);
+        if let Some(&ino) = self.locked_spool_paths.get(&rel) {
+            if let Some(n) = self.locked_spool_nodes.get(&ino) {
+                reply.entry(&TTL, &self.node_attr(n), 0);
+                return;
+            }
+        }
+        reply.error(ENOENT);
+    }
+
+    fn spool_mkdir(&mut self, parent: u64, name: &OsStr, mode: u32, reply: ReplyEntry) {
+        self.maybe_wipe_locked_spool();
+        let Some(name_str) = name.to_str() else {
+            reply.error(EINVAL);
+            return;
+        };
+        let Some(parent_rel) = self.spool_parent_rel(parent) else {
+            reply.error(ENOENT);
+            return;
+        };
+        let rel = join_rel(&parent_rel, name_str);
+        if self.locked_spool_paths.contains_key(&rel) {
+            reply.error(EEXIST);
+            return;
+        }
+        let perm = if mode == 0 { 0o700 } else { mode & 0o7777 };
+        let ino = self.next_ino;
+        self.next_ino += 1;
+        let node = Node {
+            ino,
+            parent,
+            name: name_str.to_string(),
+            rel_path: rel.clone(),
+            device_id: Arc::new(AtomicU32::new(0)),
+            is_dir: true,
+            mode: perm,
+            size: 0,
+            mtime: now_unix(),
+            data: None,
+            dirty: true,
+            overlay: BTreeMap::new(),
+            overlay_active: false,
+            overlay_base_size: 0,
+        };
+        let attr = self.node_attr(&node);
+        self.locked_spool_paths.insert(rel, ino);
+        self.locked_spool_nodes.insert(ino, node);
+        reply.entry(&TTL, &attr, 0);
+    }
+
+    fn spool_create(
+        &mut self,
+        req_pid: u32,
+        parent: u64,
+        name: &OsStr,
+        mode: u32,
+        reply: ReplyCreate,
+    ) {
+        self.maybe_wipe_locked_spool();
+        let Some(name_str) = name.to_str() else {
+            reply.error(EINVAL);
+            return;
+        };
+        let Some(parent_rel) = self.spool_parent_rel(parent) else {
+            reply.error(ENOENT);
+            return;
+        };
+        let rel = join_rel(&parent_rel, name_str);
+        if let Some(old_ino) = self.locked_spool_paths.remove(&rel) {
+            if let Some(old_n) = self.locked_spool_nodes.remove(&old_ino) {
+                self.locked_spool_bytes = self
+                    .locked_spool_bytes
+                    .saturating_sub(old_n.data.as_ref().map(|d| d.len()).unwrap_or(0));
+            }
+        }
+        let perm = if mode == 0 { 0o600 } else { mode & 0o7777 };
+        let ino = self.next_ino;
+        self.next_ino += 1;
+        let node = Node {
+            ino,
+            parent,
+            name: name_str.to_string(),
+            rel_path: rel.clone(),
+            device_id: Arc::new(AtomicU32::new(0)),
+            is_dir: false,
+            mode: perm,
+            size: 0,
+            mtime: now_unix(),
+            data: Some(Vec::new()),
+            dirty: true,
+            overlay: BTreeMap::new(),
+            overlay_active: false,
+            overlay_base_size: 0,
+        };
+        let attr = self.node_attr(&node);
+        self.locked_spool_paths.insert(rel, ino);
+        self.locked_spool_nodes.insert(ino, node);
+        let fh = self.alloc_fh(ino, true, req_pid);
+        reply.created(&TTL, &attr, 0, fh, fuser::consts::FOPEN_DIRECT_IO);
+    }
+
+    fn spool_write(&mut self, ino: u64, offset: i64, data: &[u8], reply: ReplyWrite) -> bool {
+        let Some(n) = self.locked_spool_nodes.get_mut(&ino) else {
+            return false;
+        };
+        let start = offset.max(0) as usize;
+        let end = start.saturating_add(data.len());
+        let old_len = n.data.as_ref().map(|d| d.len()).unwrap_or(0);
+        let growth = end.saturating_sub(old_len);
+        if end > MAX_LOCKED_SPOOL_BYTES
+            || self.locked_spool_bytes.saturating_add(growth) > MAX_LOCKED_SPOOL_BYTES
+        {
+            reply.error(libc::ENOSPC);
+            return true;
+        }
+        let buf = n.data.get_or_insert_with(Vec::new);
+        if end > buf.len() {
+            buf.resize(end, 0);
+            self.locked_spool_bytes = self.locked_spool_bytes.saturating_add(growth);
+        }
+        buf[start..end].copy_from_slice(data);
+        n.size = buf.len() as u32;
+        n.mtime = now_unix();
+        n.dirty = true;
+        reply.written(data.len() as u32);
+        true
+    }
+
+    fn spool_rename(
+        &mut self,
+        parent: u64,
+        name: &OsStr,
+        newparent: u64,
+        newname: &OsStr,
+        reply: ReplyEmpty,
+    ) {
+        let (Some(old_name), Some(new_name)) = (name.to_str(), newname.to_str()) else {
+            reply.error(EINVAL);
+            return;
+        };
+        let (Some(old_p), Some(new_p)) = (
+            self.spool_parent_rel(parent),
+            self.spool_parent_rel(newparent),
+        ) else {
+            reply.error(ENOENT);
+            return;
+        };
+        let old_rel = join_rel(&old_p, old_name);
+        let Some(&src_ino) = self.locked_spool_paths.get(&old_rel) else {
+            reply.error(ENOENT);
+            return;
+        };
+        let new_rel = join_rel(&new_p, new_name);
+        if let Some(replaced) = self.locked_spool_paths.remove(&new_rel) {
+            if replaced != src_ino {
+                if let Some(old_n) = self.locked_spool_nodes.remove(&replaced) {
+                    self.locked_spool_bytes = self
+                        .locked_spool_bytes
+                        .saturating_sub(old_n.data.as_ref().map(|d| d.len()).unwrap_or(0));
+                }
+            }
+        }
+        self.locked_spool_paths.remove(&old_rel);
+        self.locked_spool_paths.insert(new_rel.clone(), src_ino);
+        if let Some(n) = self.locked_spool_nodes.get_mut(&src_ino) {
+            n.parent = newparent;
+            n.name = new_name.to_string();
+            n.rel_path = new_rel;
+        }
+        reply.ok();
+    }
+
+    fn spool_unlink(&mut self, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        let Some(name_str) = name.to_str() else {
+            reply.error(ENOENT);
+            return;
+        };
+        let Some(parent_rel) = self.spool_parent_rel(parent) else {
+            reply.error(ENOENT);
+            return;
+        };
+        let rel = join_rel(&parent_rel, name_str);
+        let Some(ino) = self.locked_spool_paths.remove(&rel) else {
+            reply.error(ENOENT);
+            return;
+        };
+        if let Some(n) = self.locked_spool_nodes.remove(&ino) {
+            self.locked_spool_bytes = self
+                .locked_spool_bytes
+                .saturating_sub(n.data.as_ref().map(|d| d.len()).unwrap_or(0));
+        }
+        reply.ok();
+    }
+
+    fn merge_locked_spool_after_unlock(&mut self) {
+        if self.locked_spool_nodes.is_empty() {
+            return;
+        }
+        let mut spooled: Vec<Node> = std::mem::take(&mut self.locked_spool_nodes)
+            .into_values()
+            .collect();
+        self.locked_spool_paths.clear();
+        self.locked_spool_bytes = 0;
+        spooled.sort_by_key(|n| (if n.is_dir { 0u8 } else { 1u8 }, n.rel_path.matches('/').count()));
+
+        for mut node in spooled {
+            if node.rel_path.is_empty() {
+                continue;
+            }
+            if node.is_dir {
+                if !self.path_to_ino.contains_key(&node.rel_path) {
+                    let dev_path = self.device_path(&node.rel_path);
+                    let _io = self.control.begin_io();
+                    let mut c = lock_meta(&self.client);
+                    let _ = c.mkdir(&dev_path, node.mode, node.mtime);
+                    drop(c);
+                    let (parent_path, name) = split_parent_name(&node.rel_path);
+                    let parent_ino = self.ensure_parent_dirs(&parent_path);
+                    let ino = node.ino;
+                    node.parent = parent_ino;
+                    node.name = name;
+                    node.dirty = false;
+                    self.path_to_ino.insert(node.rel_path.clone(), ino);
+                    self.nodes.insert(ino, node);
+                }
+            } else {
+                let (parent_path, name) = split_parent_name(&node.rel_path);
+                let parent_ino = self.ensure_parent_dirs(&parent_path);
+                if let Some(existing_ino) = self.path_to_ino.remove(&node.rel_path) {
+                    self.nodes.remove(&existing_ino);
+                }
+                let ino = node.ino;
+                node.parent = parent_ino;
+                node.name = name;
+                node.dirty = true;
+                self.path_to_ino.insert(node.rel_path.clone(), ino);
+                self.nodes.insert(ino, node);
+                self.spooled_pending_flush.push(ino);
+            }
+        }
+    }
+
     fn reset_to_root(&mut self) {
         // Dropping nodes & stream buffers zeroizes all decrypted RAM buffers.
         // Keep `next_ino` monotonic across lock/unlock cycles so stale kernel inodes
@@ -1486,6 +1855,10 @@ impl EspVaultFsInner {
         self.open_handles.clear();
         self.nodes.clear();
         self.path_to_ino.clear();
+        self.spooled_pending_flush.clear();
+        if self.control.needs_spool_wipe.swap(false, Ordering::AcqRel) {
+            self.wipe_locked_spool();
+        }
         if self.next_ino < 2 {
             self.next_ino = 2;
         }
@@ -1546,6 +1919,7 @@ impl EspVaultFsInner {
         for e in scoped {
             self.insert_entry(e);
         }
+        self.merge_locked_spool_after_unlock();
         self.index_loaded = true;
         self.control.needs_reload.store(false, Ordering::Release);
         Ok(())
@@ -1967,6 +2341,11 @@ impl EspVaultFsInner {
             }
         }
         if !self.control.is_unlocked() {
+            self.maybe_wipe_locked_spool();
+            if let Some(n) = self.locked_spool_nodes.get(&ino) {
+                reply.attr(&TTL, &self.node_attr(n));
+                return;
+            }
             reply.error(ENOENT);
             return;
         }
@@ -2872,6 +3251,10 @@ impl Filesystem for EspVaultFs {
                     return;
                 }
             }
+            if classify_locked_caller(req.pid()) == LockedCallerPolicy::FailFastWithPrompt {
+                self.inner.lock().spool_lookup(parent, name, reply);
+                return;
+            }
         }
         let name_owned = name.to_os_string();
         self.with_unlocked(
@@ -2909,6 +3292,57 @@ impl Filesystem for EspVaultFs {
                 .lock()
                 .do_setattr(ino, mode, size, mtime, fh, reply);
             return;
+        }
+        if !self.control.is_unlocked() {
+            let mut fs = self.inner.lock();
+            if fs.locked_spool_nodes.contains_key(&ino) {
+                let mut bytes_delta: isize = 0;
+                if let Some(n) = fs.locked_spool_nodes.get_mut(&ino) {
+                    if let Some(m) = mode {
+                        n.mode = m & 0o7777;
+                    }
+                    if let Some(mt) = mtime {
+                        n.mtime = match mt {
+                            TimeOrNow::SpecificTime(t) => t
+                                .duration_since(UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or_else(|_| now_unix()),
+                            TimeOrNow::Now => now_unix(),
+                        };
+                    }
+                    if let Some(new_sz) = size {
+                        if !n.is_dir && (new_sz as usize) <= MAX_LOCKED_SPOOL_BYTES {
+                            let buf = n.data.get_or_insert_with(Vec::new);
+                            let old_len = buf.len();
+                            let new_len = new_sz as usize;
+                            if new_len < old_len {
+                                buf[new_len..].zeroize();
+                                buf.truncate(new_len);
+                                bytes_delta = -((old_len - new_len) as isize);
+                            } else if new_len > old_len {
+                                buf.resize(new_len, 0);
+                                bytes_delta = (new_len - old_len) as isize;
+                            }
+                            n.size = new_len as u32;
+                        }
+                    }
+                }
+                if bytes_delta < 0 {
+                    fs.locked_spool_bytes = fs
+                        .locked_spool_bytes
+                        .saturating_sub((-bytes_delta) as usize);
+                } else if bytes_delta > 0 {
+                    fs.locked_spool_bytes = fs
+                        .locked_spool_bytes
+                        .saturating_add(bytes_delta as usize);
+                }
+                if let Some(n_ro) = fs.locked_spool_nodes.get(&ino) {
+                    reply.attr(&TTL, &fs.node_attr(n_ro));
+                } else {
+                    reply.error(ENOENT);
+                }
+                return;
+            }
         }
         self.with_unlocked(
             req.pid(),
@@ -2965,6 +3399,23 @@ impl Filesystem for EspVaultFs {
         _umask: u32,
         reply: ReplyEntry,
     ) {
+        if !self.control.is_unlocked()
+            && classify_locked_caller(req.pid()) == LockedCallerPolicy::FailFastWithPrompt
+        {
+            let visible = self
+                .on_locked_access
+                .as_ref()
+                .map(|cb| cb())
+                .unwrap_or(false);
+            if !self.control.is_unlocked() {
+                if visible {
+                    self.inner.lock().spool_mkdir(parent, name, mode, reply);
+                } else {
+                    reply.error(EACCES);
+                }
+                return;
+            }
+        }
         let name_owned = name.to_os_string();
         self.with_unlocked(
             req.pid(),
@@ -2985,6 +3436,25 @@ impl Filesystem for EspVaultFs {
         reply: ReplyCreate,
     ) {
         let pid = req.pid();
+        if !self.control.is_unlocked()
+            && classify_locked_caller(pid) == LockedCallerPolicy::FailFastWithPrompt
+        {
+            let visible = self
+                .on_locked_access
+                .as_ref()
+                .map(|cb| cb())
+                .unwrap_or(false);
+            if !self.control.is_unlocked() {
+                if visible {
+                    self.inner
+                        .lock()
+                        .spool_create(pid, parent, name, mode, reply);
+                } else {
+                    reply.error(EACCES);
+                }
+                return;
+            }
+        }
         let name_owned = name.to_os_string();
         self.with_unlocked(
             pid,
@@ -2999,6 +3469,18 @@ impl Filesystem for EspVaultFs {
         if is_background_indexer(pid) {
             reply.error(EACCES);
             return;
+        }
+        if !self.control.is_unlocked()
+            && classify_locked_caller(pid) == LockedCallerPolicy::FailFastWithPrompt
+        {
+            let mut fs = self.inner.lock();
+            if fs.locked_spool_nodes.contains_key(&ino) {
+                let acc = flags & libc::O_ACCMODE;
+                let writable = acc == libc::O_WRONLY || acc == libc::O_RDWR;
+                let fh = fs.alloc_fh(ino, writable, pid);
+                reply.opened(fh, fuser::consts::FOPEN_DIRECT_IO);
+                return;
+            }
         }
         self.with_unlocked(
             pid,
@@ -3023,6 +3505,18 @@ impl Filesystem for EspVaultFs {
             reply.error(EACCES);
             return;
         }
+        if !self.control.is_unlocked()
+            && classify_locked_caller(req.pid()) == LockedCallerPolicy::FailFastWithPrompt
+        {
+            let fs = self.inner.lock();
+            if let Some(n) = fs.locked_spool_nodes.get(&ino) {
+                let data = n.data.as_deref().unwrap_or(&[]);
+                let start = (offset.max(0) as usize).min(data.len());
+                let end = (start + size as usize).min(data.len());
+                reply.data(&data[start..end]);
+                return;
+            }
+        }
         self.inner.lock().do_read(ino, offset, size, reply);
     }
 
@@ -3038,7 +3532,12 @@ impl Filesystem for EspVaultFs {
         _lock_owner: Option<u64>,
         reply: ReplyWrite,
     ) {
-        self.inner.lock().do_write(ino, fh, offset, data, reply);
+        let mut fs = self.inner.lock();
+        if !self.control.is_unlocked() && fs.locked_spool_nodes.contains_key(&ino) {
+            let _ = fs.spool_write(ino, offset, data, reply);
+            return;
+        }
+        fs.do_write(ino, fh, offset, data, reply);
     }
 
     fn flush(
@@ -3049,7 +3548,12 @@ impl Filesystem for EspVaultFs {
         _lock_owner: u64,
         reply: ReplyEmpty,
     ) {
-        self.inner.lock().do_flush(req.pid(), ino, fh, reply);
+        let mut fs = self.inner.lock();
+        if !self.control.is_unlocked() && fs.locked_spool_nodes.contains_key(&ino) {
+            reply.ok();
+            return;
+        }
+        fs.do_flush(req.pid(), ino, fh, reply);
     }
 
     fn release(
@@ -3062,7 +3566,13 @@ impl Filesystem for EspVaultFs {
         _flush: bool,
         reply: ReplyEmpty,
     ) {
-        self.inner.lock().do_release(ino, fh, reply);
+        let mut fs = self.inner.lock();
+        if !self.control.is_unlocked() && fs.locked_spool_nodes.contains_key(&ino) {
+            fs.open_handles.remove(&fh);
+            reply.ok();
+            return;
+        }
+        fs.do_release(ino, fh, reply);
     }
 
     fn fsync(
@@ -3073,10 +3583,21 @@ impl Filesystem for EspVaultFs {
         _datasync: bool,
         reply: ReplyEmpty,
     ) {
-        self.inner.lock().do_fsync(ino, fh, reply);
+        let mut fs = self.inner.lock();
+        if !self.control.is_unlocked() && fs.locked_spool_nodes.contains_key(&ino) {
+            reply.ok();
+            return;
+        }
+        fs.do_fsync(ino, fh, reply);
     }
 
     fn unlink(&mut self, req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        if !self.control.is_unlocked()
+            && classify_locked_caller(req.pid()) == LockedCallerPolicy::FailFastWithPrompt
+        {
+            self.inner.lock().spool_unlink(parent, name, reply);
+            return;
+        }
         let name_owned = name.to_os_string();
         self.with_unlocked(
             req.pid(),
@@ -3106,6 +3627,14 @@ impl Filesystem for EspVaultFs {
         _flags: u32,
         reply: ReplyEmpty,
     ) {
+        if !self.control.is_unlocked()
+            && classify_locked_caller(req.pid()) == LockedCallerPolicy::FailFastWithPrompt
+        {
+            self.inner
+                .lock()
+                .spool_rename(parent, name, newparent, newname, reply);
+            return;
+        }
         let old_owned = name.to_os_string();
         let new_owned = newname.to_os_string();
         self.with_unlocked(

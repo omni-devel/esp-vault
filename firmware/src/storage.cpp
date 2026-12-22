@@ -4,6 +4,7 @@
 #include "display.h"
 #include <Arduino.h>
 #include <SD_MMC.h>
+#include <esp_heap_caps.h>
 #include <esp_system.h>
 #include <ff.h>
 #include <string.h>
@@ -19,9 +20,10 @@ static const uint8_t INDEX_MAGIC_V1[4] = {'E','V','I','1'};
 static const uint8_t INDEX_MAGIC_V2[4] = {'E','V','I','2'};
 static const uint8_t FILE_MAGIC[4]     = {'E','V','F','1'};
 
-static uint8_t read_io_buf[2 + proto::CHUNK_SIZE + crypto::TAG_LEN];
-static uint8_t write_batch_buf[proto::WRITE_BATCH_CHUNKS * (2 + proto::CHUNK_SIZE + crypto::TAG_LEN)];
-static uint8_t rewrite_plain_buf[proto::CHUNK_SIZE];
+// 4-byte aligned for direct ESP32 SDMMC DMA transfers where sector alignment permits.
+alignas(4) static uint8_t read_io_buf[2 + proto::CHUNK_SIZE + crypto::TAG_LEN];
+alignas(4) static uint8_t write_batch_buf[proto::WRITE_BATCH_CHUNKS * (2 + proto::CHUNK_SIZE + crypto::TAG_LEN)];
+alignas(4) static uint8_t rewrite_plain_buf[proto::CHUNK_SIZE];
 
 static bool is_valid_vault_path(const std::string& p) {
     if (p.empty() || p.size() > 240) return false;
@@ -56,6 +58,7 @@ VaultStorage::VaultStorage()
       write_buf_slot_(-1),
       write_buf_chunks_(0),
       write_buf_disk_len_(0),
+      last_err_write_pos_(0),
       rewrite_active_(false),
       rewrite_file_id_(0),
       rewrite_old_size_(0),
@@ -72,6 +75,7 @@ VaultStorage::VaultStorage()
       rewrite_mtime_(0),
       read_active_(false),
       read_file_id_(0) {
+    memset(last_err_write_fids_, 0, sizeof(last_err_write_fids_));
     crypto::zeroize(dek_, sizeof(dek_));
     crypto::zeroize(read_base_nonce_, sizeof(read_base_nonce_));
     crypto::zeroize(rewrite_base_nonce_, sizeof(rewrite_base_nonce_));
@@ -130,6 +134,30 @@ void VaultStorage::abort_write_slot(int slot) {
     clear_write_slot_state(slot);
 }
 
+void VaultStorage::record_err_write_fid(uint32_t fid) {
+    if (fid == 0) return;
+    for (uint8_t i = 0; i < MAX_WRITE_SLOTS; ++i) {
+        if (last_err_write_fids_[i] == fid) return;
+    }
+    last_err_write_fids_[last_err_write_pos_] = fid;
+    last_err_write_pos_ = static_cast<uint8_t>((last_err_write_pos_ + 1) % MAX_WRITE_SLOTS);
+}
+
+void VaultStorage::clear_err_write_fid(uint32_t fid) {
+    if (fid == 0) return;
+    for (uint8_t i = 0; i < MAX_WRITE_SLOTS; ++i) {
+        if (last_err_write_fids_[i] == fid) last_err_write_fids_[i] = 0;
+    }
+}
+
+bool VaultStorage::was_err_write_fid(uint32_t fid) const {
+    if (fid == 0) return false;
+    for (uint8_t i = 0; i < MAX_WRITE_SLOTS; ++i) {
+        if (last_err_write_fids_[i] == fid) return true;
+    }
+    return false;
+}
+
 void VaultStorage::abort_all_writes() {
     for (uint8_t i = 0; i < MAX_WRITE_SLOTS; ++i) {
         abort_write_slot(static_cast<int>(i));
@@ -137,6 +165,8 @@ void VaultStorage::abort_all_writes() {
     write_buf_slot_ = -1;
     write_buf_chunks_ = 0;
     write_buf_disk_len_ = 0;
+    memset(last_err_write_fids_, 0, sizeof(last_err_write_fids_));
+    last_err_write_pos_ = 0;
     crypto::zeroize(write_batch_buf, sizeof(write_batch_buf));
 }
 
@@ -155,15 +185,14 @@ void VaultStorage::abort_rewrite() {
     rewrite_old_chunks_ = 0;
     rewrite_new_chunks_ = 0;
     if (rewrite_batch_buf_) {
-        size_t cap = static_cast<size_t>(rewrite_batch_capacity_) * (2 + proto::CHUNK_SIZE + crypto::TAG_LEN);
-        crypto::zeroize(rewrite_batch_buf_, cap);
-        free(rewrite_batch_buf_);
+        if (write_buf_chunks_ == 0) {
+            crypto::zeroize(write_batch_buf, sizeof(write_batch_buf));
+        }
         rewrite_batch_buf_ = nullptr;
     }
     rewrite_batch_len_ = 0;
     rewrite_batch_chunks_ = 0;
     rewrite_batch_capacity_ = 0;
-    rewrite_path_.clear();
     crypto::zeroize(rewrite_base_nonce_, sizeof(rewrite_base_nonce_));
     crypto::zeroize(rewrite_old_base_nonce_, sizeof(rewrite_old_base_nonce_));
     crypto::zeroize(rewrite_plain_buf, sizeof(rewrite_plain_buf));
@@ -223,6 +252,7 @@ bool VaultStorage::init_sd() {
         SD_MMC.end();
         sd_mounted_ = false;
         BoardLog::set_sd_ready(false);
+        BoardLog::log("SD", "microSD card not detected");
         state_ = proto::STATE_NO_SD;
         StatusLed::set_vault_state(VaultLedState::NoSd);
         Ws2812Strip::resume_after_sd_init();
@@ -568,6 +598,12 @@ struct IndexDecryptReader {
         if (n == 0) return true;
         return read_bytes(reinterpret_cast<uint8_t*>(&out[0]), n);
     }
+    bool read_compact_path(CompactPath& out, uint16_t n) {
+        if (n > 1024) return false;
+        if (!out.resize_uninit(n)) return false;
+        if (n == 0) return true;
+        return read_bytes(reinterpret_cast<uint8_t*>(out.mutable_data()), n);
+    }
     bool drain_remaining() {
         if (!ok) return false;
         pos = len;
@@ -629,14 +665,16 @@ bool parse_index_stream(IndexDecryptReader& r,
     for (uint32_t i = 0; i < cnt; ++i) {
         VaultEntry e;
         uint8_t is_dir = 0;
+        uint32_t raw_mode = 0;
         uint16_t plen = 0;
         if (!r.read_u32(e.id) || !r.read_u8(is_dir) ||
-            !r.read_u32(e.mode) || !r.read_u32(e.size) || !r.read_u64(e.mtime) ||
+            !r.read_u32(raw_mode) || !r.read_u32(e.size) || !r.read_u64(e.mtime) ||
             !r.read_u16(plen)) {
             return false;
         }
         e.is_dir = (is_dir != 0);
-        if (!r.read_string(e.path, plen)) return false;
+        e.mode = static_cast<uint16_t>(raw_mode & 0xFFFFu);
+        if (!r.read_compact_path(e.path, plen)) return false;
         parsed.push_back(std::move(e));
     }
 
@@ -660,11 +698,13 @@ bool VaultStorage::save_index() {
 
     File f = SD_MMC.open(PATH_INDEX_TMP, FILE_WRITE);
     if (!f) {
+        BoardLog::log("INDEX", "open tmp err");
         return false;
     }
     if (f.write(nonce, sizeof(nonce)) != sizeof(nonce)) {
         f.close();
         SD_MMC.remove(PATH_INDEX_TMP);
+        BoardLog::log("INDEX", "SD full or nonce write err");
         return false;
     }
 
@@ -677,6 +717,7 @@ bool VaultStorage::save_index() {
         sink.wipe();
         f.close();
         SD_MMC.remove(PATH_INDEX_TMP);
+        BoardLog::log("INDEX", "SD full or index write err");
         return false;
     }
     sink.wipe();
@@ -684,6 +725,7 @@ bool VaultStorage::save_index() {
     if (f.write(tag, sizeof(tag)) != sizeof(tag)) {
         f.close();
         SD_MMC.remove(PATH_INDEX_TMP);
+        BoardLog::log("INDEX", "SD full or tag write err");
         return false;
     }
     f.flush();
@@ -692,7 +734,11 @@ bool VaultStorage::save_index() {
     if (SD_MMC.exists(PATH_INDEX)) {
         SD_MMC.remove(PATH_INDEX);
     }
-    return SD_MMC.rename(PATH_INDEX_TMP, PATH_INDEX);
+    if (!SD_MMC.rename(PATH_INDEX_TMP, PATH_INDEX)) {
+        BoardLog::log("INDEX", "index rename err");
+        return false;
+    }
+    return true;
 }
 
 bool VaultStorage::load_index() {
@@ -784,7 +830,7 @@ bool VaultStorage::load_index() {
         def_vol.label = "Default Vault";
         std::string prefix = def_vol.id + "/";
         for (auto& e : parsed) {
-            e.path = prefix + e.path;
+            e.path = prefix + e.path.to_string();
         }
         parsed_vols.push_back(std::move(def_vol));
         migrated = true;
@@ -1284,6 +1330,14 @@ proto::Status VaultStorage::append_chunk_to_buffer(int slot, uint32_t file_id, u
     if (slot < 0 || slot >= MAX_WRITE_SLOTS) return proto::STATUS_ERR_INVALID_ARGS;
     WriteSlot& s = write_slots_[slot];
     if (!s.active || s.file_id != file_id) return proto::STATUS_ERR_INVALID_ARGS;
+    if (rewrite_active_ && rewrite_batch_len_ > 0) {
+        if (!rewrite_flush_batch()) {
+            uint32_t rw_fid = rewrite_file_id_;
+            abort_rewrite();
+            BoardLog::logf("REWRITE", "SD full or flush err fid=%lu", static_cast<unsigned long>(rw_fid));
+            return proto::STATUS_ERR_IO;
+        }
+    }
     if (write_buf_chunks_ > 0 && write_buf_slot_ != slot) return proto::STATUS_ERR_INVALID_ARGS;
     if (write_buf_chunks_ >= proto::WRITE_BATCH_CHUNKS) {
         return proto::STATUS_ERR_INVALID_ARGS;
@@ -1358,16 +1412,29 @@ proto::Status VaultStorage::write_begin(const std::string& path, uint32_t mode,
         int old_slot = find_write_slot(fid);
         if (old_slot >= 0) abort_write_slot(old_slot);
     } else {
+        // Guard DMA-capable heap reserve so SDMMC bounce/descriptor allocations
+        // never fail mid-stream with ESP_ERR_NO_MEM (257).
+        if (heap_caps_get_largest_free_block(MALLOC_CAP_DMA) < 4096 || ESP.getFreeHeap() < 8192) {
+            BoardLog::logf("WRITE", "RAM index limit err (%lu files)",
+                           static_cast<unsigned long>(index_.size()));
+            return proto::STATUS_ERR_IO;
+        }
         fid = next_id_++;
     }
 
     int slot = alloc_write_slot();
-    if (slot < 0) return proto::STATUS_ERR_IO;
+    if (slot < 0) {
+        BoardLog::logf("WRITE", "no free write slots fid=%lu", static_cast<unsigned long>(fid));
+        return proto::STATUS_ERR_IO;
+    }
 
     SdActivityLed led;
     std::string tmp_path = data_file_path(fid, true);
     File f = SD_MMC.open(tmp_path.c_str(), FILE_WRITE);
-    if (!f) return proto::STATUS_ERR_IO;
+    if (!f) {
+        BoardLog::logf("WRITE", "open tmp err fid=%lu", static_cast<unsigned long>(fid));
+        return proto::STATUS_ERR_IO;
+    }
 
     WriteSlot& ws = write_slots_[slot];
     crypto::random_bytes(ws.base_nonce, sizeof(ws.base_nonce));
@@ -1377,9 +1444,11 @@ proto::Status VaultStorage::write_begin(const std::string& path, uint32_t mode,
     if (f.write(hdr, 16) != 16) {
         f.close();
         SD_MMC.remove(tmp_path.c_str());
+        BoardLog::logf("WRITE", "SD full or hdr write err fid=%lu", static_cast<unsigned long>(fid));
         return proto::STATUS_ERR_IO;
     }
 
+    clear_err_write_fid(fid);
     ws.active = true;
     ws.file_id = fid;
     ws.path = path;
@@ -1397,7 +1466,12 @@ proto::Status VaultStorage::write_chunk_prepare(uint32_t file_id, uint32_t chunk
     needs_commit = false;
     if (state_ != proto::STATE_UNLOCKED) return proto::STATUS_ERR_LOCKED;
     int slot = find_write_slot(file_id);
-    if (slot < 0) return proto::STATUS_ERR_INVALID_ARGS;
+    if (slot < 0) {
+        if (was_err_write_fid(file_id)) {
+            return proto::STATUS_ERR_IO;
+        }
+        return proto::STATUS_ERR_INVALID_ARGS;
+    }
     WriteSlot& s = write_slots_[slot];
     // Idempotent handling if the host retransmitted the last chunk after a lost ACK
     if (s.expected_chunk > 0 && chunk_idx == s.expected_chunk - 1) {
@@ -1410,13 +1484,27 @@ proto::Status VaultStorage::write_chunk_prepare(uint32_t file_id, uint32_t chunk
         abort_write_slot(slot);
         return proto::STATUS_ERR_INVALID_ARGS;
     }
-    // Global write batch buffer must be flushed before switching to another file.
+    // Global write batch buffer is shared with `rewrite_batch_buf_` to avoid
+    // 32 KB heap allocations: flush any pending rewrite batch or other file's batch first.
+    if (rewrite_active_ && rewrite_batch_len_ > 0) {
+        if (!rewrite_flush_batch()) {
+            uint32_t rw_fid = rewrite_file_id_;
+            abort_rewrite();
+            BoardLog::logf("REWRITE", "SD full or flush err fid=%lu", static_cast<unsigned long>(rw_fid));
+            return proto::STATUS_ERR_IO;
+        }
+    }
     if (write_buf_chunks_ > 0 && write_buf_slot_ != slot) {
         int prev = write_buf_slot_;
+        uint32_t prev_fid = (prev >= 0 && prev < MAX_WRITE_SLOTS) ? write_slots_[prev].file_id : 0;
         proto::Status fst = flush_write_buffer();
         if (fst != proto::STATUS_OK) {
+            record_err_write_fid(prev_fid);
+            record_err_write_fid(file_id);
             abort_write_slot(prev);
             abort_write_slot(slot);
+            BoardLog::logf("WRITE", "SD full or batch flush err fid=%lu",
+                           static_cast<unsigned long>(prev_fid ? prev_fid : file_id));
             return fst;
         }
     }
@@ -1443,8 +1531,9 @@ proto::Status VaultStorage::write_chunk_commit(uint32_t file_id, uint32_t chunk_
         }
     }
     if (st != proto::STATUS_OK) {
+        record_err_write_fid(file_id);
         abort_write_slot(slot);
-        BoardLog::logf("WRITE", "chunk err=%d fid=%lu chunk=%lu", static_cast<int>(st),
+        BoardLog::logf("WRITE", "SD full or chunk err=%d fid=%lu c=%lu", static_cast<int>(st),
                        static_cast<unsigned long>(file_id), static_cast<unsigned long>(chunk_idx));
     }
     return st;
@@ -1453,7 +1542,12 @@ proto::Status VaultStorage::write_chunk_commit(uint32_t file_id, uint32_t chunk_
 proto::Status VaultStorage::write_end(uint32_t file_id, uint32_t total_size) {
     if (state_ != proto::STATE_UNLOCKED) return proto::STATUS_ERR_LOCKED;
     int slot = find_write_slot(file_id);
-    if (slot < 0) return proto::STATUS_ERR_INVALID_ARGS;
+    if (slot < 0) {
+        if (was_err_write_fid(file_id)) {
+            return proto::STATUS_ERR_IO;
+        }
+        return proto::STATUS_ERR_INVALID_ARGS;
+    }
     WriteSlot& s = write_slots_[slot];
     if (total_size != s.total_bytes) {
         abort_write_slot(slot);
@@ -1475,6 +1569,9 @@ proto::Status VaultStorage::write_end(uint32_t file_id, uint32_t total_size) {
     SdActivityLed led;
     s.file.flush();
     s.file.close();
+    // A parallel reader may have reopened `final_path` in the read cache between chunks;
+    // FatFs/VFS refuses to remove/rename an open file, so close the read cache first.
+    close_read_cache();
 
     std::string tmp_path = data_file_path(file_id, true);
     std::string final_path = data_file_path(file_id, false);
@@ -1493,17 +1590,21 @@ proto::Status VaultStorage::write_end(uint32_t file_id, uint32_t total_size) {
     if (existing >= 0) {
         uint64_t old_disk = estimate_encrypted_size(index_[existing].size);
         index_[existing].size = total_size;
-        index_[existing].mode = mode;
+        index_[existing].mode = static_cast<uint16_t>(mode & 0xFFFFu);
         index_[existing].mtime = mtime;
         adjust_cached_usage(static_cast<int64_t>(new_disk) - static_cast<int64_t>(old_disk));
     } else {
         VaultEntry e;
         e.id = file_id;
         e.is_dir = false;
-        e.mode = mode;
+        e.mode = static_cast<uint16_t>(mode & 0xFFFFu);
         e.size = total_size;
         e.mtime = mtime;
-        e.path = path;
+        if (!e.path.assign(path.data(), path.size())) {
+            clear_write_slot_state(slot);
+            BoardLog::logf("WRITE", "RAM index limit err fid=%lu", static_cast<unsigned long>(file_id));
+            return proto::STATUS_ERR_IO;
+        }
         index_.push_back(std::move(e));
         adjust_cached_usage(static_cast<int64_t>(new_disk));
     }
@@ -1514,6 +1615,7 @@ proto::Status VaultStorage::write_end(uint32_t file_id, uint32_t total_size) {
 
 proto::Status VaultStorage::write_abort(uint32_t file_id) {
     if (state_ != proto::STATE_UNLOCKED) return proto::STATUS_ERR_LOCKED;
+    clear_err_write_fid(file_id);
     int slot = find_write_slot(file_id);
     if (slot < 0) return proto::STATUS_OK; // idempotent after timeout/retry
     abort_write_slot(slot);
@@ -1541,6 +1643,16 @@ bool VaultStorage::rewrite_flush_batch() {
 
 bool VaultStorage::rewrite_write_chunk_plain(uint32_t chunk_idx, const uint8_t* plain, uint16_t len) {
     if (!rewrite_batch_buf_ || rewrite_batch_capacity_ == 0) return false;
+    if (write_buf_chunks_ > 0) {
+        int prev = write_buf_slot_;
+        uint32_t prev_fid = (prev >= 0 && prev < MAX_WRITE_SLOTS) ? write_slots_[prev].file_id : 0;
+        if (flush_write_buffer() != proto::STATUS_OK) {
+            record_err_write_fid(prev_fid);
+            abort_write_slot(prev);
+            BoardLog::logf("WRITE", "SD full or batch flush err fid=%lu", static_cast<unsigned long>(prev_fid));
+            return false;
+        }
+    }
     size_t disk_bytes = 2 + static_cast<size_t>(len) + crypto::TAG_LEN;
     if (rewrite_batch_chunks_ >= rewrite_batch_capacity_ ||
         rewrite_batch_len_ + disk_bytes > static_cast<size_t>(rewrite_batch_capacity_) * (2 + proto::CHUNK_SIZE + crypto::TAG_LEN)) {
@@ -1623,10 +1735,14 @@ proto::Status VaultStorage::rewrite_begin(uint32_t file_id, uint32_t new_size,
     std::string final_path = data_file_path(file_id, false);
     std::string tmp_path = data_file_path(file_id, true);
     File old_f = SD_MMC.open(final_path.c_str(), FILE_READ);
-    if (!old_f) return proto::STATUS_ERR_IO;
+    if (!old_f) {
+        BoardLog::logf("REWRITE", "open src err fid=%lu", static_cast<unsigned long>(file_id));
+        return proto::STATUS_ERR_IO;
+    }
     uint8_t hdr[16];
     if (old_f.read(hdr, 16) != 16 || memcmp(hdr, FILE_MAGIC, 4) != 0) {
         old_f.close();
+        BoardLog::logf("REWRITE", "bad header err fid=%lu", static_cast<unsigned long>(file_id));
         return proto::STATUS_ERR_IO;
     }
     uint8_t old_nonce[crypto::NONCE_LEN];
@@ -1635,6 +1751,7 @@ proto::Status VaultStorage::rewrite_begin(uint32_t file_id, uint32_t new_size,
     File new_f = SD_MMC.open(tmp_path.c_str(), FILE_WRITE);
     if (!new_f) {
         old_f.close();
+        BoardLog::logf("REWRITE", "open tmp err fid=%lu", static_cast<unsigned long>(file_id));
         return proto::STATUS_ERR_IO;
     }
     uint8_t new_nonce[crypto::NONCE_LEN];
@@ -1645,23 +1762,28 @@ proto::Status VaultStorage::rewrite_begin(uint32_t file_id, uint32_t new_size,
         new_f.close();
         old_f.close();
         SD_MMC.remove(tmp_path.c_str());
+        BoardLog::logf("REWRITE", "SD full or hdr err fid=%lu", static_cast<unsigned long>(file_id));
         return proto::STATUS_ERR_IO;
     }
 
-    size_t one_chunk = 2 + proto::CHUNK_SIZE + crypto::TAG_LEN;
-    uint8_t cap = proto::WRITE_BATCH_CHUNKS;
-    rewrite_batch_buf_ = static_cast<uint8_t*>(malloc(one_chunk * cap));
-    if (!rewrite_batch_buf_ && cap > 1) {
-        cap = 1;
-        rewrite_batch_buf_ = static_cast<uint8_t*>(malloc(one_chunk * cap));
+    // Reuse the static 32 KB `write_batch_buf` instead of `malloc()` so rewrites
+    // never fail with out-of-memory when the encrypted index holds hundreds of entries.
+    if (write_buf_chunks_ > 0) {
+        int prev = write_buf_slot_;
+        uint32_t prev_fid = (prev >= 0 && prev < MAX_WRITE_SLOTS) ? write_slots_[prev].file_id : 0;
+        proto::Status fst = flush_write_buffer();
+        if (fst != proto::STATUS_OK) {
+            record_err_write_fid(prev_fid);
+            abort_write_slot(prev);
+            new_f.close();
+            old_f.close();
+            SD_MMC.remove(tmp_path.c_str());
+            BoardLog::logf("WRITE", "SD full or batch flush err fid=%lu", static_cast<unsigned long>(prev_fid));
+            return fst;
+        }
     }
-    if (!rewrite_batch_buf_) {
-        new_f.close();
-        old_f.close();
-        SD_MMC.remove(tmp_path.c_str());
-        return proto::STATUS_ERR_IO;
-    }
-    rewrite_batch_capacity_ = cap;
+    rewrite_batch_buf_ = write_batch_buf;
+    rewrite_batch_capacity_ = proto::WRITE_BATCH_CHUNKS;
     rewrite_batch_len_ = 0;
     rewrite_batch_chunks_ = 0;
 
@@ -1675,7 +1797,6 @@ proto::Status VaultStorage::rewrite_begin(uint32_t file_id, uint32_t new_size,
     rewrite_new_chunks_ = rewrite_chunk_count(new_size);
     rewrite_mode_ = mode;
     rewrite_mtime_ = mtime;
-    rewrite_path_ = index_[idx].path;
     memcpy(rewrite_base_nonce_, new_nonce, crypto::NONCE_LEN);
     memcpy(rewrite_old_base_nonce_, old_nonce, crypto::NONCE_LEN);
     rewrite_old_file_ = old_f;
@@ -1694,13 +1815,18 @@ proto::Status VaultStorage::rewrite_chunk(uint32_t file_id, uint32_t chunk_idx,
     if (len != expected) return proto::STATUS_ERR_INVALID_ARGS;
     while (rewrite_next_chunk_ < chunk_idx) {
         if (!rewrite_copy_old_chunk(rewrite_next_chunk_)) {
+            uint32_t bad_c = rewrite_next_chunk_;
             abort_rewrite();
+            BoardLog::logf("REWRITE", "SD full or copy err fid=%lu c=%lu",
+                           static_cast<unsigned long>(file_id), static_cast<unsigned long>(bad_c));
             return proto::STATUS_ERR_IO;
         }
         rewrite_next_chunk_++;
     }
     if (!rewrite_write_chunk_plain(chunk_idx, data, len)) {
         abort_rewrite();
+        BoardLog::logf("REWRITE", "SD full or write err fid=%lu c=%lu",
+                       static_cast<unsigned long>(file_id), static_cast<unsigned long>(chunk_idx));
         return proto::STATUS_ERR_IO;
     }
     rewrite_next_chunk_ = chunk_idx + 1;
@@ -1723,19 +1849,26 @@ proto::Status VaultStorage::rewrite_patch(uint32_t file_id, uint32_t chunk_idx,
         static_cast<uint32_t>(rewrite_pending_chunk_) != chunk_idx) {
         if (!rewrite_finalize_pending()) {
             abort_rewrite();
+            BoardLog::logf("REWRITE", "SD full or patch flush err fid=%lu c=%lu",
+                           static_cast<unsigned long>(file_id), static_cast<unsigned long>(chunk_idx));
             return proto::STATUS_ERR_IO;
         }
     }
     if (rewrite_pending_chunk_ < 0) {
         while (rewrite_next_chunk_ < chunk_idx) {
             if (!rewrite_copy_old_chunk(rewrite_next_chunk_)) {
+                uint32_t bad_c = rewrite_next_chunk_;
                 abort_rewrite();
+                BoardLog::logf("REWRITE", "SD full or copy err fid=%lu c=%lu",
+                               static_cast<unsigned long>(file_id), static_cast<unsigned long>(bad_c));
                 return proto::STATUS_ERR_IO;
             }
             rewrite_next_chunk_++;
         }
         if (!rewrite_load_old_chunk_plain(chunk_idx)) {
             abort_rewrite();
+            BoardLog::logf("REWRITE", "read old chunk err fid=%lu c=%lu",
+                           static_cast<unsigned long>(file_id), static_cast<unsigned long>(chunk_idx));
             return proto::STATUS_ERR_IO;
         }
         rewrite_pending_chunk_ = static_cast<int32_t>(chunk_idx);
@@ -1746,6 +1879,8 @@ proto::Status VaultStorage::rewrite_patch(uint32_t file_id, uint32_t chunk_idx,
     if (final_for_chunk) {
         if (!rewrite_finalize_pending()) {
             abort_rewrite();
+            BoardLog::logf("REWRITE", "SD full or patch write err fid=%lu c=%lu",
+                           static_cast<unsigned long>(file_id), static_cast<unsigned long>(chunk_idx));
             return proto::STATUS_ERR_IO;
         }
     }
@@ -1760,13 +1895,18 @@ proto::Status VaultStorage::rewrite_copy(uint32_t file_id, uint16_t max_chunks,
     if (rewrite_pending_chunk_ >= 0) {
         if (!rewrite_finalize_pending()) {
             abort_rewrite();
+            BoardLog::logf("REWRITE", "SD full or copy flush err fid=%lu",
+                           static_cast<unsigned long>(file_id));
             return proto::STATUS_ERR_IO;
         }
     }
     uint16_t copied = 0;
     while (copied < max_chunks && rewrite_next_chunk_ < rewrite_new_chunks_) {
         if (!rewrite_copy_old_chunk(rewrite_next_chunk_)) {
+            uint32_t bad_c = rewrite_next_chunk_;
             abort_rewrite();
+            BoardLog::logf("REWRITE", "SD full or copy err fid=%lu c=%lu",
+                           static_cast<unsigned long>(file_id), static_cast<unsigned long>(bad_c));
             return proto::STATUS_ERR_IO;
         }
         rewrite_next_chunk_++;
@@ -1777,8 +1917,10 @@ proto::Status VaultStorage::rewrite_copy(uint32_t file_id, uint16_t max_chunks,
 }
 
 proto::Status VaultStorage::rewrite_finalize() {
+    uint32_t rw_fid = rewrite_file_id_;
     if (!rewrite_flush_batch()) {
         abort_rewrite();
+        BoardLog::logf("REWRITE", "SD full or flush err fid=%lu", static_cast<unsigned long>(rw_fid));
         return proto::STATUS_ERR_IO;
     }
 
@@ -1786,8 +1928,11 @@ proto::Status VaultStorage::rewrite_finalize() {
     rewrite_new_file_.flush();
     rewrite_new_file_.close();
     rewrite_old_file_.close();
-    std::string tmp_path = data_file_path(rewrite_file_id_, true);
-    std::string final_path = data_file_path(rewrite_file_id_, false);
+    // A parallel reader may have opened `final_path` between rewrite steps; FatFs/VFS
+    // fails rename() on an open file with EBUSY/EIO unless we close the read cache first.
+    close_read_cache();
+    std::string tmp_path = data_file_path(rw_fid, true);
+    std::string final_path = data_file_path(rw_fid, false);
     std::string bak_path = final_path + ".bak";
     // Replace the old file atomically-ish: keep a backup until the new file is
     // in place so a failed rename never destroys the only copy.
@@ -1797,6 +1942,7 @@ proto::Status VaultStorage::rewrite_finalize() {
     if (SD_MMC.exists(final_path.c_str())) {
         if (!SD_MMC.rename(final_path.c_str(), bak_path.c_str())) {
             abort_rewrite();
+            BoardLog::logf("REWRITE", "bak rename err fid=%lu", static_cast<unsigned long>(rw_fid));
             return proto::STATUS_ERR_IO;
         }
     }
@@ -1805,6 +1951,7 @@ proto::Status VaultStorage::rewrite_finalize() {
             SD_MMC.rename(bak_path.c_str(), final_path.c_str());
         }
         abort_rewrite();
+        BoardLog::logf("REWRITE", "final rename err fid=%lu", static_cast<unsigned long>(rw_fid));
         return proto::STATUS_ERR_IO;
     }
     if (SD_MMC.exists(bak_path.c_str())) {
@@ -1819,7 +1966,7 @@ proto::Status VaultStorage::rewrite_finalize() {
     uint64_t old_disk = estimate_encrypted_size(index_[idx].size);
     uint64_t new_disk = estimate_encrypted_size(rewrite_new_size_);
     index_[idx].size = rewrite_new_size_;
-    index_[idx].mode = rewrite_mode_;
+    index_[idx].mode = static_cast<uint16_t>(rewrite_mode_ & 0xFFFFu);
     index_[idx].mtime = rewrite_mtime_;
     adjust_cached_usage(static_cast<int64_t>(new_disk) - static_cast<int64_t>(old_disk));
 
@@ -1832,15 +1979,14 @@ proto::Status VaultStorage::rewrite_finalize() {
     rewrite_old_chunks_ = 0;
     rewrite_new_chunks_ = 0;
     if (rewrite_batch_buf_) {
-        size_t cap = static_cast<size_t>(rewrite_batch_capacity_) * (2 + proto::CHUNK_SIZE + crypto::TAG_LEN);
-        crypto::zeroize(rewrite_batch_buf_, cap);
-        free(rewrite_batch_buf_);
+        if (write_buf_chunks_ == 0) {
+            crypto::zeroize(write_batch_buf, sizeof(write_batch_buf));
+        }
         rewrite_batch_buf_ = nullptr;
     }
     rewrite_batch_len_ = 0;
     rewrite_batch_chunks_ = 0;
     rewrite_batch_capacity_ = 0;
-    rewrite_path_.clear();
     crypto::zeroize(rewrite_base_nonce_, sizeof(rewrite_base_nonce_));
     crypto::zeroize(rewrite_old_base_nonce_, sizeof(rewrite_old_base_nonce_));
     crypto::zeroize(rewrite_plain_buf, sizeof(rewrite_plain_buf));
@@ -1858,13 +2004,18 @@ proto::Status VaultStorage::rewrite_end_step(uint32_t file_id, uint16_t max_chun
     if (rewrite_pending_chunk_ >= 0) {
         if (!rewrite_finalize_pending()) {
             abort_rewrite();
+            BoardLog::logf("REWRITE", "SD full or end flush err fid=%lu",
+                           static_cast<unsigned long>(file_id));
             return proto::STATUS_ERR_IO;
         }
     }
     uint16_t copied = 0;
     while (copied < max_chunks && rewrite_next_chunk_ < rewrite_new_chunks_) {
         if (!rewrite_copy_old_chunk(rewrite_next_chunk_)) {
+            uint32_t bad_c = rewrite_next_chunk_;
             abort_rewrite();
+            BoardLog::logf("REWRITE", "SD full or end copy err fid=%lu c=%lu",
+                           static_cast<unsigned long>(file_id), static_cast<unsigned long>(bad_c));
             return proto::STATUS_ERR_IO;
         }
         rewrite_next_chunk_++;
@@ -1901,14 +2052,22 @@ proto::Status VaultStorage::mkdir_entry(const std::string& path, uint32_t mode, 
     if (state_ != proto::STATE_UNLOCKED) return proto::STATUS_ERR_LOCKED;
     if (!is_valid_vault_path(path)) return proto::STATUS_ERR_INVALID_ARGS;
     if (find_entry_by_path(path) >= 0) return proto::STATUS_ERR_ALREADY_EXISTS;
+    if (heap_caps_get_largest_free_block(MALLOC_CAP_DMA) < 4096 || ESP.getFreeHeap() < 8192) {
+        BoardLog::logf("WRITE", "RAM index limit err (%lu files)",
+                       static_cast<unsigned long>(index_.size()));
+        return proto::STATUS_ERR_IO;
+    }
 
     VaultEntry e;
     e.id = 0;
     e.is_dir = true;
-    e.mode = mode;
+    e.mode = static_cast<uint16_t>(mode & 0xFFFFu);
     e.size = 0;
     e.mtime = mtime;
-    e.path = path;
+    if (!e.path.assign(path.data(), path.size())) {
+        BoardLog::log("WRITE", "RAM index limit err");
+        return proto::STATUS_ERR_IO;
+    }
     index_.push_back(std::move(e));
     return save_index() ? proto::STATUS_OK : proto::STATUS_ERR_IO;
 }
@@ -1989,7 +2148,7 @@ proto::Status VaultStorage::setattr_entry(const std::string& path, uint32_t mode
     if (state_ != proto::STATE_UNLOCKED) return proto::STATUS_ERR_LOCKED;
     int idx = find_entry_by_path(path);
     if (idx < 0) return proto::STATUS_ERR_NOT_FOUND;
-    index_[idx].mode = mode;
+    index_[idx].mode = static_cast<uint16_t>(mode & 0xFFFFu);
     index_[idx].mtime = mtime;
     return save_index() ? proto::STATUS_OK : proto::STATUS_ERR_IO;
 }

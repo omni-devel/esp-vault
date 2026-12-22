@@ -108,6 +108,15 @@ public:
         }
     }
 
+    static uint8_t brightness_index() {
+        StripState& s = state();
+        if (!s.bri_loaded) {
+            load_brightness_from_nvs();
+            s.bri_loaded = true;
+        }
+        return s.brightness_idx % BRIGHTNESS_LEVELS;
+    }
+
     static void set_host_state(HostLinkState link) {
         StripState& s = state();
         s.host_state = link;

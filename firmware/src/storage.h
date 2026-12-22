@@ -4,6 +4,8 @@
 #include <FS.h>
 #include <deque>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 #include <string>
 #include <vector>
 
@@ -12,13 +14,112 @@ struct VaultVolume {
     std::string label; // Human-readable label stored inside encrypted index
 };
 
+// Exact-fit zeroizing path buffer (8 bytes vs 24-byte `std::string` SSO union,
+// zero 2x capacity overallocation, and wipes decrypted filenames on lock/destroy).
+class CompactPath {
+public:
+    CompactPath() : ptr_(nullptr), len_(0) {}
+    CompactPath(const char* s, size_t n) : ptr_(nullptr), len_(0) { assign(s, n); }
+    CompactPath(const std::string& s) : ptr_(nullptr), len_(0) { assign(s.data(), s.size()); }
+    CompactPath(const CompactPath& o) : ptr_(nullptr), len_(0) { assign(o.data(), o.size()); }
+    CompactPath(CompactPath&& o) noexcept : ptr_(o.ptr_), len_(o.len_) {
+        o.ptr_ = nullptr;
+        o.len_ = 0;
+    }
+    ~CompactPath() { clear(); }
+
+    CompactPath& operator=(const CompactPath& o) {
+        if (this != &o) assign(o.data(), o.size());
+        return *this;
+    }
+    CompactPath& operator=(CompactPath&& o) noexcept {
+        if (this != &o) {
+            clear();
+            ptr_ = o.ptr_;
+            len_ = o.len_;
+            o.ptr_ = nullptr;
+            o.len_ = 0;
+        }
+        return *this;
+    }
+    CompactPath& operator=(const std::string& s) {
+        assign(s.data(), s.size());
+        return *this;
+    }
+
+    void clear() {
+        if (ptr_) {
+            crypto::zeroize(ptr_, len_);
+            free(ptr_);
+            ptr_ = nullptr;
+        }
+        len_ = 0;
+    }
+
+    bool resize_uninit(size_t n) {
+        if (n > 0xFFFEu) return false;
+        clear();
+        if (n == 0) return true;
+        char* p = static_cast<char*>(malloc(n + 1));
+        if (!p) return false;
+        p[n] = '\0';
+        ptr_ = p;
+        len_ = static_cast<uint16_t>(n);
+        return true;
+    }
+
+    bool assign(const char* s, size_t n) {
+        if (!resize_uninit(n)) return false;
+        if (n > 0 && s) memcpy(ptr_, s, n);
+        return true;
+    }
+
+    char* mutable_data() { return ptr_; }
+    const char* data() const { return ptr_ ? ptr_ : ""; }
+    const char* c_str() const { return ptr_ ? ptr_ : ""; }
+    size_t size() const { return len_; }
+    bool empty() const { return len_ == 0; }
+
+    bool operator==(const std::string& rhs) const {
+        return len_ == rhs.size() && (len_ == 0 || memcmp(ptr_, rhs.data(), len_) == 0);
+    }
+
+    int compare(size_t pos, size_t count, const std::string& s) const {
+        if (pos > len_) return -1;
+        size_t avail = len_ - pos;
+        size_t cmp_len = avail < count ? avail : count;
+        size_t rhs_len = s.size();
+        size_t min_len = cmp_len < rhs_len ? cmp_len : rhs_len;
+        int c = (min_len > 0 && ptr_) ? memcmp(ptr_ + pos, s.data(), min_len) : 0;
+        if (c != 0) return c;
+        if (cmp_len < rhs_len) return -1;
+        if (cmp_len > rhs_len) return 1;
+        return 0;
+    }
+
+    std::string substr(size_t pos) const {
+        if (pos >= len_ || !ptr_) return std::string();
+        return std::string(ptr_ + pos, len_ - pos);
+    }
+
+    std::string to_string() const {
+        if (!ptr_ || len_ == 0) return std::string();
+        return std::string(ptr_, len_);
+    }
+
+private:
+    char* ptr_;
+    uint16_t len_;
+};
+
+// Packed to 32 bytes (down from 48 bytes; 512 B std::deque slab holds 16 entries with 0 B waste).
 struct VaultEntry {
-    uint32_t id;
-    bool     is_dir;
-    uint32_t mode;
-    uint32_t size;
-    uint64_t mtime;
-    std::string path;  // "<vol_id>/<relative_path>"
+    uint64_t mtime = 0;
+    uint32_t id = 0;
+    uint32_t size = 0;
+    CompactPath path;  // "<vol_id>/<relative_path>"
+    uint16_t mode = 0600;
+    bool     is_dir = false;
 };
 
 enum LockReason : uint8_t {
@@ -135,6 +236,12 @@ private:
     int write_buf_slot_;
     uint16_t write_buf_chunks_;
     size_t write_buf_disk_len_;
+    uint32_t last_err_write_fids_[MAX_WRITE_SLOTS];
+    uint8_t last_err_write_pos_;
+
+    void record_err_write_fid(uint32_t fid);
+    void clear_err_write_fid(uint32_t fid);
+    bool was_err_write_fid(uint32_t fid) const;
 
     // Device-side full-file rekey/rewrite with host patch chunks (preserves EVF1 format,
     // avoids sending unchanged chunks over UART for random writes).
@@ -152,7 +259,6 @@ private:
     uint8_t rewrite_batch_capacity_;
     uint32_t rewrite_mode_;
     uint64_t rewrite_mtime_;
-    std::string rewrite_path_;
     uint8_t rewrite_base_nonce_[crypto::NONCE_LEN];
     uint8_t rewrite_old_base_nonce_[crypto::NONCE_LEN];
     File rewrite_old_file_;

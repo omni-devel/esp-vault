@@ -91,6 +91,114 @@ fn truncate_overlay_ranges(ranges: &mut Vec<(usize, Vec<u8>)>, max_len: usize) {
     *ranges = out;
 }
 
+const UNLOCK_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_LOCKED_WAITERS: usize = 32;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LockedCallerPolicy {
+    /// Interactive user process (CLI, Nautilus, SSH, VirtualBox, Monero, etc.):
+    /// trigger unlock prompt and freeze asynchronously until unlock or cancel.
+    FreezeAndPrompt,
+    /// Desktop compositor / shell (e.g. gnome-shell saving a screenshot into ~/Pictures):
+    /// trigger unlock prompt if a display is ready, but fail fast so the compositor
+    /// never freezes (otherwise the user cannot see or type into the unlock dialog!).
+    FailFastWithPrompt,
+    /// Background desktop/session/login daemon, volume monitor, portal, indexer, or self:
+    /// fail fast silently without popping up dialogs or blocking login.
+    FailFastSilent,
+}
+
+/// Classifies a FUSE caller PID so interactive user apps freeze cleanly until unlock
+/// while compositors, login/session daemons, volume monitors, and indexers NEVER hang.
+fn classify_locked_caller(pid: u32) -> LockedCallerPolicy {
+    if pid == 0 {
+        return LockedCallerPolicy::FailFastSilent;
+    }
+    let Ok(comm_raw) = std::fs::read_to_string(format!("/proc/{}/comm", pid)) else {
+        return LockedCallerPolicy::FailFastSilent;
+    };
+    let c = comm_raw.trim();
+
+    // Compositors & window managers: never block them, or the unlock prompt cannot be drawn/focused.
+    if matches!(
+        c,
+        "gnome-shell"
+            | "mutter"
+            | "kwin"
+            | "kwin_wayland"
+            | "kwin_x11"
+            | "plasmashell"
+            | "sway"
+            | "hyprland"
+            | "Hyprland"
+            | "wayfire"
+            | "river"
+            | "niri"
+            | "i3"
+            | "xfwm4"
+            | "cinnamon"
+            | "labwc"
+            | "weston"
+    ) {
+        return LockedCallerPolicy::FailFastWithPrompt;
+    }
+
+    // Login/session infrastructure, volume monitors, portals, thumbnailers, indexers, and self.
+    // Note: Linux `/proc/<pid>/comm` is truncated to 15 chars.
+    if c.starts_with("esp-vault")
+        || c.starts_with("systemd")
+        || c.starts_with("dbus-")
+        || c.starts_with("gnome-session")
+        || c.starts_with("mate-session")
+        || c.starts_with("gsd-")
+        || c.starts_with("gvfs")
+        || c.starts_with("xdg-desktop-por")
+        || c.starts_with("xdg-document-po")
+        || c.starts_with("xdg-permission-")
+        || c.starts_with("xdg-user-dirs")
+        || c.starts_with("localsearch")
+        || c.starts_with("tracker")
+        || c.starts_with("baloo")
+        || c.starts_with("gnome-keyring")
+        || c.starts_with("at-spi")
+        || c.starts_with("evolution-")
+        || c.starts_with("gdk-pixbuf-thum")
+        || c.starts_with("ffmpegthumbnail")
+        || c.starts_with("evince-thumbnai")
+        || matches!(
+            c,
+            "Xwayland"
+                | "Xorg"
+                | "gdm"
+                | "gdm3"
+                | "gdm-wayland-ses"
+                | "gdm-x-session"
+                | "sddm"
+                | "lightdm"
+                | "bwrap"
+                | "glycin"
+                | "glycin-image-rs"
+                | "tumblerd"
+                | "updatedb"
+                | "plocate"
+                | "mlocate"
+                | "pipewire"
+                | "wireplumber"
+                | "pulseaudio"
+                | "goa-daemon"
+                | "upowerd"
+                | "udisksd"
+                | "polkitd"
+                | "colord"
+                | "rtkit-daemon"
+        )
+    {
+        return LockedCallerPolicy::FailFastSilent;
+    }
+
+    LockedCallerPolicy::FreezeAndPrompt
+}
+
 /// Desktop indexers (GNOME LocalSearch/Tracker) must not read decrypted vault
 /// contents: besides leaking plaintext into their index, they would saturate
 /// the UART with background scans. Deny their open/read/readdir cheaply.
@@ -346,7 +454,10 @@ fn execute_rewrite(
     res
 }
 
-pub type UnlockCallback = Arc<dyn Fn() + Send + Sync>;
+/// Invoked when a locked mountpoint is accessed.
+/// Returns `true` if a live graphical unlock prompt is visible (or already open),
+/// or `false` if no graphical session is ready yet, prompt spawn failed, or cooldown is active.
+pub type UnlockCallback = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// RAII guard that marks an active FUSE read/write transfer so the daemon
 /// never auto-locks the vault mid-transfer and automatically extends the session.
@@ -525,6 +636,9 @@ enum WriteJob {
         data: Vec<u8>,
         reply: Option<(ReplyWrite, u32)>,
     },
+    Sync {
+        reply: ReplyEmpty,
+    },
     FinishSync {
         total_bytes: u32,
         done_tx: SyncSender<Result<(), VaultError>>,
@@ -533,6 +647,73 @@ enum WriteJob {
         total_bytes: u32,
         reply: ReplyEmpty,
     },
+}
+
+const STREAM_PREVIEW_BYTES: usize = 32 * 1024;
+
+struct OpenHandle {
+    ino: u64,
+    writable: bool,
+    owner_tgid: u32,
+}
+
+fn process_tgid(pid: u32) -> u32 {
+    if pid == 0 {
+        return 0;
+    }
+    let status_path = format!("/proc/{}/status", pid);
+    if let Ok(content) = std::fs::read_to_string(&status_path) {
+        for line in content.lines() {
+            if let Some(rest) = line.strip_prefix("Tgid:") {
+                if let Ok(tgid) = rest.trim().parse::<u32>() {
+                    return tgid;
+                }
+            }
+        }
+    }
+    pid
+}
+
+/// Checks if `tgid` still holds another open writable file descriptor referencing `rel_path`.
+/// Inside Linux `close(fd)`, the kernel removes `fd` from `current->files` BEFORE calling
+/// `fuse_flush`. Thus on the final `close(fd)` this returns `false`, whereas on `dup()+close()`
+/// mid-copy it returns `true` so `flush()` does not prematurely seal `ActiveStreamWrite`.
+fn process_still_has_writable_fd(tgid: u32, rel_path: &str) -> bool {
+    if tgid == 0 || rel_path.is_empty() {
+        return false;
+    }
+    let fd_dir = format!("/proc/{}/fd", tgid);
+    let Ok(entries) = std::fs::read_dir(&fd_dir) else {
+        return false;
+    };
+    let suffix = format!("/{}", rel_path);
+    for entry in entries.flatten() {
+        let Ok(target) = std::fs::read_link(entry.path()) else {
+            continue;
+        };
+        let Some(target_str) = target.to_str() else {
+            continue;
+        };
+        if !target_str.ends_with(&suffix) {
+            continue;
+        }
+        if let Some(fd_name) = entry.file_name().to_str() {
+            let fdinfo_path = format!("/proc/{}/fdinfo/{}", tgid, fd_name);
+            if let Ok(info) = std::fs::read_to_string(&fdinfo_path) {
+                for line in info.lines() {
+                    if let Some(flags_str) = line.strip_prefix("flags:") {
+                        if let Ok(flags) = u32::from_str_radix(flags_str.trim(), 8) {
+                            let acc = (flags as i32) & libc::O_ACCMODE;
+                            if acc == libc::O_WRONLY || acc == libc::O_RDWR {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Non-blocking background stream writer:
@@ -544,15 +725,20 @@ enum WriteJob {
 /// across the full `write_begin -> write_chunk* -> write_end/abort` transaction
 /// so parallel copies across multiple files/volumes never abort each other.
 struct ActiveStreamWrite {
+    owner_fh: u64,
     chunks_sent: u32,
     bytes_sent: usize,
     pending: Vec<u8>,
+    head_preview: Vec<u8>,
+    worker_err: Arc<Mutex<Option<i32>>>,
+    deferred_setattr: Arc<Mutex<Option<(String, u32, u64)>>>,
     cancel: Arc<AtomicBool>,
     tx: Option<Sender<WriteJob>>,
 }
 
 impl ActiveStreamWrite {
     fn spawn(
+        owner_fh: u64,
         dev_path: String,
         mode: u32,
         mtime: u64,
@@ -565,6 +751,10 @@ impl ActiveStreamWrite {
         let (tx, rx) = mpsc::channel::<WriteJob>();
         let cancel = Arc::new(AtomicBool::new(false));
         let worker_cancel = Arc::clone(&cancel);
+        let worker_err = Arc::new(Mutex::new(None));
+        let worker_err_slot = Arc::clone(&worker_err);
+        let deferred_setattr: Arc<Mutex<Option<(String, u32, u64)>>> = Arc::new(Mutex::new(None));
+        let worker_setattr = Arc::clone(&deferred_setattr);
         let io_guard = control.begin_io();
         let worker_control = Arc::clone(&control);
 
@@ -585,6 +775,7 @@ impl ActiveStreamWrite {
             let mut file_id = 0u32;
 
             if worker_cancel.load(Ordering::Acquire) {
+                *worker_err_slot.lock() = Some(libc::EIO);
                 failed = Some(VaultError::DeviceIo);
             } else {
                 worker_control.touch_io();
@@ -593,10 +784,13 @@ impl ActiveStreamWrite {
                     Ok(id) => {
                         file_id = id;
                         write_started = true;
-                        node_dev_id.store(id, Ordering::Release);
+                        // NOTE: Do NOT store `id` into `node_dev_id` until `write_end`
+                        // succeeds! Before `WRITE_END`, `id` only exists as `.enc.tmp`
+                        // in a write slot and is not committed to ESP32's index yet.
                     }
                     Err(e) => {
                         log::warn!("FUSE write_begin({}) failed: {}", dev_path, e);
+                        *worker_err_slot.lock() = Some(err_to_errno_ref(&e));
                         failed = Some(e);
                     }
                 }
@@ -636,6 +830,7 @@ impl ActiveStreamWrite {
                                         chunk_idx,
                                         e
                                     );
+                                    *worker_err_slot.lock() = Some(err_to_errno_ref(&e));
                                     failed = Some(e);
                                 }
                             }
@@ -647,6 +842,15 @@ impl ActiveStreamWrite {
                             } else {
                                 rep.written(written_len);
                             }
+                        }
+                    }
+                    WriteJob::Sync { reply } => {
+                        if let Some(ref err) = failed {
+                            reply.error(err_to_errno_ref(err));
+                        } else if worker_cancel.load(Ordering::Acquire) {
+                            reply.error(libc::EIO);
+                        } else {
+                            reply.ok();
                         }
                     }
                     WriteJob::FinishSync {
@@ -663,6 +867,12 @@ impl ActiveStreamWrite {
                             let r = c.write_end(file_id, total_bytes);
                             if r.is_ok() {
                                 device_completed = true;
+                                node_dev_id.store(file_id, Ordering::Release);
+                                if let Some((ap, am, amt)) = worker_setattr.lock().take() {
+                                    let _ = c.setattr(&ap, am, amt);
+                                }
+                            } else if let Err(ref e) = r {
+                                *worker_err_slot.lock() = Some(err_to_errno_ref(e));
                             }
                             r
                         };
@@ -680,6 +890,12 @@ impl ActiveStreamWrite {
                             let r = c.write_end(file_id, total_bytes);
                             if r.is_ok() {
                                 device_completed = true;
+                                node_dev_id.store(file_id, Ordering::Release);
+                                if let Some((ap, am, amt)) = worker_setattr.lock().take() {
+                                    let _ = c.setattr(&ap, am, amt);
+                                }
+                            } else if let Err(ref e) = r {
+                                *worker_err_slot.lock() = Some(err_to_errno_ref(e));
                             }
                             r
                         };
@@ -712,11 +928,22 @@ impl ActiveStreamWrite {
         });
 
         Self {
+            owner_fh,
             chunks_sent: 0,
             bytes_sent: 0,
             pending: Vec::with_capacity(CHUNK_SIZE * 2),
+            head_preview: Vec::new(),
+            worker_err,
+            deferred_setattr,
             cancel,
             tx: Some(tx),
+        }
+    }
+
+    fn append_preview(&mut self, data: &[u8]) {
+        if self.head_preview.len() < STREAM_PREVIEW_BYTES && !data.is_empty() {
+            let take = (STREAM_PREVIEW_BYTES - self.head_preview.len()).min(data.len());
+            self.head_preview.extend_from_slice(&data[..take]);
         }
     }
 
@@ -742,6 +969,23 @@ impl ActiveStreamWrite {
         self.chunks_sent += 1;
         self.bytes_sent += len;
         Ok(())
+    }
+
+    /// Waits asynchronously for all enqueued full chunks to reach ESP32 without
+    /// terminating the stream (`WRITE_END`), used for mid-stream `fsync()` or
+    /// intermediate duplicated-fd `flush()`.
+    fn sync_async(&self, reply: ReplyEmpty) {
+        if let Some(errno) = *self.worker_err.lock() {
+            reply.error(errno);
+            return;
+        }
+        if let Some(ref tx) = self.tx {
+            if tx.send(WriteJob::Sync { reply }).is_err() {
+                // Worker exited early
+            }
+        } else {
+            reply.ok();
+        }
     }
 
     fn finish_sync(mut self) -> Result<usize, VaultError> {
@@ -792,6 +1036,7 @@ impl ActiveStreamWrite {
 impl Drop for ActiveStreamWrite {
     fn drop(&mut self) {
         self.pending.zeroize();
+        self.head_preview.zeroize();
         if self.tx.is_some() {
             // Dropped without a graceful finish (unlink/rmdir/lock): stop the worker
             // immediately and make it abort the partial device write.
@@ -1041,21 +1286,29 @@ impl Drop for AsyncReadWorker {
     }
 }
 
-pub struct EspVaultFs {
+struct EspVaultFsInner {
     client: Arc<Mutex<VaultClient>>,
     write_gate: Arc<StdMutex<()>>,
     multi_write: bool,
     volume_id: Option<String>,
     control: Arc<VaultFsControl>,
-    on_locked_access: Option<UnlockCallback>,
     uid: u32,
     gid: u32,
     next_ino: u64,
+    next_fh: u64,
+    open_handles: HashMap<u64, OpenHandle>,
     nodes: HashMap<u64, Node>,
     path_to_ino: HashMap<String, u64>,
     index_loaded: bool,
     active_writes: HashMap<u64, ActiveStreamWrite>,
     read_worker: AsyncReadWorker,
+}
+
+pub struct EspVaultFs {
+    inner: Arc<Mutex<EspVaultFsInner>>,
+    control: Arc<VaultFsControl>,
+    on_locked_access: Option<UnlockCallback>,
+    waiters: Arc<AtomicUsize>,
 }
 
 impl EspVaultFs {
@@ -1077,16 +1330,17 @@ impl EspVaultFs {
             Arc::clone(&control),
         );
 
-        let mut fs = Self {
+        let mut inner = EspVaultFsInner {
             client,
             write_gate,
             multi_write,
             volume_id,
-            control,
-            on_locked_access,
+            control: Arc::clone(&control),
             uid,
             gid,
             next_ino: 2,
+            next_fh: 1,
+            open_handles: HashMap::new(),
             nodes: HashMap::new(),
             path_to_ino: HashMap::new(),
             index_loaded: false,
@@ -1094,12 +1348,92 @@ impl EspVaultFs {
             read_worker,
         };
 
-        fs.reset_to_root();
-        if fs.control.is_unlocked() {
-            fs.reload_index()?;
+        inner.reset_to_root();
+        if inner.control.is_unlocked() {
+            inner.reload_index()?;
         }
-        Ok(fs)
+        Ok(Self {
+            inner: Arc::new(Mutex::new(inner)),
+            control,
+            on_locked_access,
+            waiters: Arc::new(AtomicUsize::new(0)),
+        })
     }
+
+    /// Runs `on_unlocked` immediately if the vault is already unlocked; otherwise applies
+    /// caller-aware locking policy and, for interactive user apps, freezes the request on a
+    /// background waiter thread until unlock/cancel/timeout WITHOUT blocking the FUSE event loop.
+    fn with_unlocked<R, FFail, FRun>(
+        &self,
+        req_pid: u32,
+        reply: R,
+        on_fail: FFail,
+        on_unlocked: FRun,
+    ) where
+        R: Send + 'static,
+        FFail: FnOnce(R, i32) + Send + 'static,
+        FRun: FnOnce(&mut EspVaultFsInner, R) + Send + 'static,
+    {
+        if self.control.is_unlocked() {
+            let mut fs = self.inner.lock();
+            on_unlocked(&mut fs, reply);
+            return;
+        }
+        match classify_locked_caller(req_pid) {
+            LockedCallerPolicy::FailFastSilent => {
+                on_fail(reply, EACCES);
+            }
+            LockedCallerPolicy::FailFastWithPrompt => {
+                if let Some(ref cb) = self.on_locked_access {
+                    let _ = cb();
+                }
+                on_fail(reply, EACCES);
+            }
+            LockedCallerPolicy::FreezeAndPrompt => {
+                let start_gen = self.control.wait_generation();
+                let prompt_visible = self
+                    .on_locked_access
+                    .as_ref()
+                    .map(|cb| cb())
+                    .unwrap_or(false);
+                if self.control.is_unlocked() {
+                    let mut fs = self.inner.lock();
+                    on_unlocked(&mut fs, reply);
+                    return;
+                }
+                if !prompt_visible {
+                    on_fail(reply, EACCES);
+                    return;
+                }
+                if self.waiters.fetch_add(1, Ordering::AcqRel) >= MAX_LOCKED_WAITERS {
+                    self.waiters.fetch_sub(1, Ordering::AcqRel);
+                    on_fail(reply, EACCES);
+                    return;
+                }
+                let inner = Arc::clone(&self.inner);
+                let control = Arc::clone(&self.control);
+                let waiters = Arc::clone(&self.waiters);
+                std::thread::spawn(move || {
+                    struct WaiterGuard(Arc<AtomicUsize>);
+                    impl Drop for WaiterGuard {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, Ordering::AcqRel);
+                        }
+                    }
+                    let _guard = WaiterGuard(waiters);
+                    if control.wait_until_unlocked(start_gen, UNLOCK_WAIT_TIMEOUT) {
+                        let mut fs = inner.lock();
+                        on_unlocked(&mut fs, reply);
+                    } else {
+                        on_fail(reply, EACCES);
+                    }
+                });
+            }
+        }
+    }
+}
+
+impl EspVaultFsInner {
 
     /// Maps a mount-local relative path (e.g. `id_ed25519`) to the ESP32 device index path
     /// (`<volume_id>/id_ed25519`) when scoped to a volume.
@@ -1116,12 +1450,45 @@ impl EspVaultFs {
         }
     }
 
+    fn alloc_fh(&mut self, ino: u64, writable: bool, req_pid: u32) -> u64 {
+        let fh = self.next_fh;
+        self.next_fh += 1;
+        let owner_tgid = if writable { process_tgid(req_pid) } else { 0 };
+        self.open_handles.insert(
+            fh,
+            OpenHandle {
+                ino,
+                writable,
+                owner_tgid,
+            },
+        );
+        fh
+    }
+
+    fn is_writable_fh(&self, fh: u64) -> bool {
+        self.open_handles
+            .get(&fh)
+            .map(|h| h.writable)
+            .unwrap_or(false)
+    }
+
+    fn has_other_writable_fh(&self, ino: u64, except_fh: u64) -> bool {
+        self.open_handles
+            .iter()
+            .any(|(&h, info)| h != except_fh && info.ino == ino && info.writable)
+    }
+
     fn reset_to_root(&mut self) {
         // Dropping nodes & stream buffers zeroizes all decrypted RAM buffers.
+        // Keep `next_ino` monotonic across lock/unlock cycles so stale kernel inodes
+        // from an earlier unlocked session never collide with newly loaded files.
         self.active_writes.clear();
+        self.open_handles.clear();
         self.nodes.clear();
         self.path_to_ino.clear();
-        self.next_ino = 2;
+        if self.next_ino < 2 {
+            self.next_ino = 2;
+        }
         self.index_loaded = false;
 
         let now = now_unix();
@@ -1184,23 +1551,14 @@ impl EspVaultFs {
         Ok(())
     }
 
-    /// Ensures the vault is unlocked before serving any directory/file access.
-    /// When locked, triggers the password prompt and fails fast with `EACCES` instead of
-    /// blocking the kernel FUSE request. Blocking here froze the whole GNOME desktop:
-    /// GNOME Shell saves screenshots synchronously into ~/Pictures/Снимки экрана (our locked
-    /// gatekeeper mount), and a stalled FUSE lookup/mkdir left the shell stuck in its modal
-    /// screenshot state where the password prompt could not be shown or used. Failing fast
-    /// keeps the desktop responsive, lets the prompt appear, and callers simply retry after
-    /// the vault is unlocked.
+    /// Ensures the vault is unlocked and the in-memory index is loaded.
+    /// Wait-until-unlocked deferral happens in `EspVaultFs::with_unlocked` before this runs.
     fn ensure_unlocked(&mut self) -> Result<(), i32> {
         if self.control.needs_wipe.swap(false, Ordering::AcqRel) {
             self.reset_to_root();
         }
 
         if !self.control.is_unlocked() {
-            if let Some(ref cb) = self.on_locked_access {
-                cb();
-            }
             return Err(EACCES);
         }
 
@@ -1343,26 +1701,43 @@ impl EspVaultFs {
     }
 
     /// Finalizes an open pipelined streaming write for `ino` synchronously (used before
-    /// random-access edits, truncate, read, or rename on the same inode).
+    /// random-access edits, non-zero truncate, or rename on the same inode).
     fn finish_active_write_for(&mut self, ino: u64) -> Result<(), i32> {
         let Some(w) = self.active_writes.remove(&ino) else {
             return Ok(());
         };
-        let total_bytes = w.finish_sync().map_err(err_to_errno)?;
-        if let Some(n) = self.nodes.get_mut(&ino) {
-            n.size = total_bytes as u32;
-            n.dirty = false;
+        match w.finish_sync() {
+            Ok(total_bytes) => {
+                if let Some(n) = self.nodes.get_mut(&ino) {
+                    n.size = total_bytes as u32;
+                    n.dirty = false;
+                }
+                Ok(())
+            }
+            Err(e) => {
+                if let Some(n) = self.nodes.get_mut(&ino) {
+                    if n.device_id.load(Ordering::Acquire) == 0 {
+                        n.size = 0;
+                    }
+                    n.dirty = false;
+                }
+                Err(err_to_errno(e))
+            }
         }
-        Ok(())
     }
 
     /// Non-blocking finalization for FUSE `flush` / `release` / `fsync`:
     /// replies asynchronously from the writer thread without stalling the FUSE event loop.
     fn flush_node_async(&mut self, ino: u64, reply: ReplyEmpty) {
         if let Some(w) = self.active_writes.remove(&ino) {
+            let had_err = w.worker_err.lock().is_some();
             let total_bytes = w.finish_async(reply);
             if let Some(n) = self.nodes.get_mut(&ino) {
-                n.size = total_bytes as u32;
+                if had_err && n.device_id.load(Ordering::Acquire) == 0 {
+                    n.size = 0;
+                } else {
+                    n.size = total_bytes as u32;
+                }
                 n.dirty = false;
             }
             return;
@@ -1560,37 +1935,8 @@ impl EspVaultFs {
         let child_path = join_rel(&parent_node.rel_path, name);
         self.path_to_ino.get(&child_path).copied()
     }
-}
 
-impl Filesystem for EspVaultFs {
-    fn init(&mut self, _req: &Request<'_>, config: &mut KernelConfig) -> Result<(), libc::c_int> {
-        // Negotiate one UART chunk (8 KiB) per FUSE write request. fuser otherwise
-        // advertises max_write=16 MiB and the kernel sends up to ~1 MiB per write;
-        // that queued 128 encrypted chunks and made Ctrl+C / Cancel take 10-15 s.
-        let _ = config.set_max_write(CHUNK_SIZE as u32);
-        Ok(())
-    }
-
-    fn lookup(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
-        // Ignore background desktop volume-monitor & indexer probes while locked
-        if !self.control.is_unlocked() {
-            if let Some(n) = name.to_str() {
-                if matches!(
-                    n,
-                    ".xdg-volume-info"
-                        | "autorun.inf"
-                        | ".DS_Store"
-                        | ".directory"
-                        | ".hidden"
-                        | "folder.jpg"
-                        | "cover.jpg"
-                ) || n.starts_with(".Trash")
-                {
-                    reply.error(ENOENT);
-                    return;
-                }
-            }
-        }
+    fn do_lookup(&mut self, parent: u64, name: &OsStr, reply: ReplyEntry) {
         if let Err(e) = self.ensure_unlocked() {
             reply.error(e);
             return;
@@ -1608,7 +1954,7 @@ impl Filesystem for EspVaultFs {
         reply.error(ENOENT);
     }
 
-    fn getattr(&mut self, _req: &Request<'_>, ino: u64, _fh: Option<u64>, reply: ReplyAttr) {
+    fn do_getattr(&mut self, ino: u64, reply: ReplyAttr) {
         if self.control.needs_wipe.swap(false, Ordering::AcqRel) {
             self.reset_to_root();
         }
@@ -1631,22 +1977,13 @@ impl Filesystem for EspVaultFs {
         }
     }
 
-    fn setattr(
+    fn do_setattr(
         &mut self,
-        _req: &Request<'_>,
         ino: u64,
         mode: Option<u32>,
-        _uid: Option<u32>,
-        _gid: Option<u32>,
         size: Option<u64>,
-        _atime: Option<TimeOrNow>,
         mtime: Option<TimeOrNow>,
-        _ctime: Option<SystemTime>,
         fh: Option<u64>,
-        _crtime: Option<SystemTime>,
-        _chgtime: Option<SystemTime>,
-        _bkuptime: Option<SystemTime>,
-        _flags: Option<u32>,
         reply: ReplyAttr,
     ) {
         if ino == FUSE_ROOT_ID {
@@ -1661,18 +1998,25 @@ impl Filesystem for EspVaultFs {
         }
 
         if let Some(new_sz) = size {
-            if self.active_writes.contains_key(&ino) {
-                let _ = self.finish_active_write_for(ino);
-            }
-            let is_new_file = self
-                .nodes
-                .get(&ino)
-                .map(|n| n.device_id.load(Ordering::Acquire) == 0)
-                .unwrap_or(true);
-            if is_new_file && new_sz > 0 {
-                if let Err(e) = self.ensure_loaded(ino) {
-                    reply.error(e);
-                    return;
+            if new_sz == 0 {
+                // Truncating to 0 bytes resets any in-progress write so a subsequent
+                // sequential overwrite streams directly via `ActiveStreamWrite` instead
+                // of buffering hundreds of MB in RAM `overlay`.
+                self.active_writes.remove(&ino);
+            } else {
+                if self.active_writes.contains_key(&ino) {
+                    let _ = self.finish_active_write_for(ino);
+                }
+                let is_new_file = self
+                    .nodes
+                    .get(&ino)
+                    .map(|n| n.device_id.load(Ordering::Acquire) == 0)
+                    .unwrap_or(true);
+                if is_new_file {
+                    if let Err(e) = self.ensure_loaded(ino) {
+                        reply.error(e);
+                        return;
+                    }
                 }
             }
         }
@@ -1701,7 +2045,20 @@ impl Filesystem for EspVaultFs {
             if let Some(new_sz) = size {
                 if !n.is_dir {
                     let dev_id = n.device_id.load(Ordering::Acquire);
-                    if dev_id != 0 {
+                    if new_sz == 0 {
+                        for (_, ranges) in std::mem::take(&mut n.overlay) {
+                            for (_, mut b) in ranges {
+                                b.zeroize();
+                            }
+                        }
+                        n.overlay_active = false;
+                        n.overlay_base_size = 0;
+                        if let Some(mut old) = n.data.take() {
+                            old.zeroize();
+                        }
+                        n.data = Some(Vec::new());
+                        n.size = 0;
+                    } else if dev_id != 0 {
                         if !n.overlay_active {
                             n.overlay_base_size = n.size;
                             n.overlay_active = true;
@@ -1746,20 +2103,15 @@ impl Filesystem for EspVaultFs {
             }
         } else if meta_changed {
             // If a streaming write is still in progress on this inode (e.g. `fchmod`/`futimens`
-            // during folder copy before `close()`), finalize it first so the file exists in
-            // ESP32's index and `setattr` doesn't fail with ENOENT or get clobbered by write_end.
-            let was_streaming = self.active_writes.contains_key(&ino);
-            if was_streaming {
-                if let Err(e) = self.finish_active_write_for(ino) {
-                    reply.error(e);
-                    return;
-                }
-            }
-            // If this is a newly created 0-byte/dirty file not yet flushed to ESP32, its updated
-            // mode & mtime are already stored in memory and will be written on flush/write_begin.
-            if was_streaming || !is_unflushed_new_file {
+            // during folder copy before `close()`), defer the device `setattr` until right after
+            // `WRITE_END` instead of prematurely closing the stream mid-copy!
+            let dev_path = self.device_path(&rel_path);
+            if let Some(w) = self.active_writes.get(&ino) {
+                *w.deferred_setattr.lock() = Some((dev_path, new_mode, new_mtime));
+            } else if !is_unflushed_new_file {
+                // If this is an existing committed file (not an unflushed new 0-byte file),
+                // persist updated mode & mtime immediately.
                 let _io = self.control.begin_io();
-                let dev_path = self.device_path(&rel_path);
                 let mut c = lock_meta(&self.client);
                 if let Err(e) = c.setattr(&dev_path, new_mode, new_mtime) {
                     reply.error(err_to_errno(e));
@@ -1775,28 +2127,7 @@ impl Filesystem for EspVaultFs {
         }
     }
 
-    fn readdir(
-        &mut self,
-        _req: &Request<'_>,
-        ino: u64,
-        _fh: u64,
-        offset: i64,
-        mut reply: ReplyDirectory,
-    ) {
-        if is_background_indexer(_req.pid()) {
-            reply.ok();
-            return;
-        }
-        if !self.control.is_unlocked() {
-            // Never block directory enumeration while locked: desktop volume monitors
-            // (gvfs-udisks2) opendir every mount at login, and blocking here hangs GNOME.
-            // Trigger the unlock prompt asynchronously and return an empty listing.
-            if let Some(ref cb) = self.on_locked_access {
-                cb();
-            }
-            reply.ok();
-            return;
-        }
+    fn do_readdir(&mut self, ino: u64, offset: i64, mut reply: ReplyDirectory) {
         if let Err(e) = self.ensure_unlocked() {
             reply.error(e);
             return;
@@ -1834,15 +2165,7 @@ impl Filesystem for EspVaultFs {
         reply.ok();
     }
 
-    fn mkdir(
-        &mut self,
-        _req: &Request<'_>,
-        parent: u64,
-        name: &OsStr,
-        mode: u32,
-        _umask: u32,
-        reply: ReplyEntry,
-    ) {
+    fn do_mkdir(&mut self, parent: u64, name: &OsStr, mode: u32, reply: ReplyEntry) {
         if let Err(e) = self.ensure_unlocked() {
             reply.error(e);
             return;
@@ -1896,14 +2219,12 @@ impl Filesystem for EspVaultFs {
         reply.entry(&TTL, &attr, 0);
     }
 
-    fn create(
+    fn do_create(
         &mut self,
-        _req: &Request<'_>,
+        req_pid: u32,
         parent: u64,
         name: &OsStr,
         mode: u32,
-        _umask: u32,
-        _flags: i32,
         reply: ReplyCreate,
     ) {
         if let Err(e) = self.ensure_unlocked() {
@@ -1951,56 +2272,75 @@ impl Filesystem for EspVaultFs {
         let attr = self.node_attr(&node);
         self.path_to_ino.insert(rel, ino);
         self.nodes.insert(ino, node);
-        reply.created(&TTL, &attr, 0, ino, 0);
+        let fh = self.alloc_fh(ino, true, req_pid);
+        reply.created(&TTL, &attr, 0, fh, fuser::consts::FOPEN_DIRECT_IO);
     }
 
-    fn open(&mut self, _req: &Request<'_>, ino: u64, _flags: i32, reply: ReplyOpen) {
-        if is_background_indexer(_req.pid()) {
-            reply.error(EACCES);
-            return;
-        }
+    fn do_open(&mut self, req_pid: u32, ino: u64, flags: i32, reply: ReplyOpen) {
         if let Err(e) = self.ensure_unlocked() {
             reply.error(e);
             return;
         }
-        match self.nodes.get(&ino) {
-            Some(n) if !n.is_dir => {
-                // Bypass the Linux kernel page cache so every read/write reaches the
-                // daemon and ESP32 (no host-side caching of file contents).
-                let _ = n;
-                reply.opened(ino, fuser::consts::FOPEN_DIRECT_IO);
+        let is_file = match self.nodes.get(&ino) {
+            Some(n) if !n.is_dir => true,
+            Some(_) => {
+                reply.error(EINVAL);
+                return;
             }
-            Some(_) => reply.error(EINVAL),
-            None => reply.error(ENOENT),
+            None => {
+                reply.error(ENOENT);
+                return;
+            }
+        };
+        let _ = is_file;
+        let acc = flags & libc::O_ACCMODE;
+        let writable = acc == libc::O_WRONLY || acc == libc::O_RDWR;
+        if writable && (flags & libc::O_TRUNC) != 0 {
+            self.active_writes.remove(&ino);
+            if let Some(n) = self.nodes.get_mut(&ino) {
+                for (_, ranges) in std::mem::take(&mut n.overlay) {
+                    for (_, mut b) in ranges {
+                        b.zeroize();
+                    }
+                }
+                n.overlay_active = false;
+                n.overlay_base_size = 0;
+                if let Some(mut old) = n.data.take() {
+                    old.zeroize();
+                }
+                n.data = Some(Vec::new());
+                n.size = 0;
+                n.mtime = now_unix();
+                n.dirty = true;
+            }
         }
+        let fh = self.alloc_fh(ino, writable, req_pid);
+        // Bypass the Linux kernel page cache so every read/write reaches the
+        // daemon and ESP32 (no host-side caching of file contents).
+        reply.opened(fh, fuser::consts::FOPEN_DIRECT_IO);
     }
 
-    fn read(
-        &mut self,
-        _req: &Request<'_>,
-        ino: u64,
-        _fh: u64,
-        offset: i64,
-        size: u32,
-        _flags: i32,
-        _lock_owner: Option<u64>,
-        reply: ReplyData,
-    ) {
-        if is_background_indexer(_req.pid()) {
-            reply.error(EACCES);
-            return;
-        }
+    fn do_read(&mut self, ino: u64, offset: i64, size: u32, reply: ReplyData) {
         if let Err(e) = self.ensure_unlocked() {
             reply.error(e);
             return;
         }
         // Any read() is a file I/O operation and refreshes the session timer.
         self.control.touch_io();
-        if self.active_writes.contains_key(&ino) {
-            if let Err(e) = self.finish_active_write_for(ino) {
-                reply.error(e);
-                return;
+
+        let start = offset.max(0) as usize;
+        // CRITICAL: Never finalize an ongoing streaming write (`ActiveStreamWrite`) when a
+        // background reader (Nautilus / GIO / MIME sniffer / thumbnailer) inspects a file
+        // currently being copied into an open folder! Doing so prematurely terminates
+        // `WRITE_END` mid-copy and forces the remaining hundreds of MB into RAM `overlay`.
+        if let Some(w) = self.active_writes.get(&ino) {
+            if size == 0 || start >= w.head_preview.len() {
+                reply.data(&[]);
+            } else {
+                let end = (start + size as usize).min(w.head_preview.len());
+                reply.data(&w.head_preview[start..end]);
             }
+            return;
         }
 
         let (has_ram_data, dev_id, file_size) = {
@@ -2019,7 +2359,6 @@ impl Filesystem for EspVaultFs {
             )
         };
 
-        let start = offset.max(0) as usize;
         if start >= file_size || size == 0 {
             reply.data(&[]);
             return;
@@ -2072,24 +2411,24 @@ impl Filesystem for EspVaultFs {
         });
     }
 
-    fn write(
-        &mut self,
-        _req: &Request<'_>,
-        ino: u64,
-        _fh: u64,
-        offset: i64,
-        data: &[u8],
-        _write_flags: u32,
-        _flags: i32,
-        _lock_owner: Option<u64>,
-        reply: ReplyWrite,
-    ) {
+    fn do_write(&mut self, ino: u64, fh: u64, offset: i64, data: &[u8], reply: ReplyWrite) {
         if let Err(e) = self.ensure_unlocked() {
             reply.error(e);
             return;
         }
         // Every write() refreshes the session timer, including small/random writes.
         self.control.touch_io();
+
+        // Fail fast if the background streaming worker already encountered an SD/UART error:
+        // never fall through to RAM buffering after a device write failure!
+        if let Some(errno) = self
+            .active_writes
+            .get(&ino)
+            .and_then(|w| *w.worker_err.lock())
+        {
+            reply.error(errno);
+            return;
+        }
 
         let start = offset.max(0) as usize;
 
@@ -2133,6 +2472,7 @@ impl Filesystem for EspVaultFs {
                     n.dirty = true;
                 }
                 let writer = ActiveStreamWrite::spawn(
+                    fh,
                     dev_path,
                     mode,
                     mtime,
@@ -2148,6 +2488,7 @@ impl Filesystem for EspVaultFs {
             let mut deferred_reply = Some(reply);
             if let Some(w) = self.active_writes.get_mut(&ino) {
                 self.control.touch_io();
+                w.append_preview(data);
                 w.pending.extend_from_slice(data);
                 if w.pending.len() >= CHUNK_SIZE {
                     let full_chunks = w.pending.len() / CHUNK_SIZE;
@@ -2231,33 +2572,55 @@ impl Filesystem for EspVaultFs {
         reply.written(data.len() as u32);
     }
 
-    fn flush(
-        &mut self,
-        _req: &Request<'_>,
-        ino: u64,
-        _fh: u64,
-        _lock_owner: u64,
-        reply: ReplyEmpty,
-    ) {
+    fn do_flush(&mut self, req_pid: u32, ino: u64, fh: u64, reply: ReplyEmpty) {
         if !self.control.is_unlocked() {
             reply.error(EACCES);
             return;
         }
-        self.control.touch_io();
-        self.flush_node_async(ino, reply);
-    }
-
-    fn release(
-        &mut self,
-        _req: &Request<'_>,
-        ino: u64,
-        _fh: u64,
-        _flags: i32,
-        _lock_owner: Option<u64>,
-        _flush: bool,
-        reply: ReplyEmpty,
-    ) {
-        if !self.control.is_unlocked() {
+        let (writable, owner_tgid) = self
+            .open_handles
+            .get(&fh)
+            .map(|h| (h.writable, h.owner_tgid))
+            .unwrap_or((false, 0));
+        // Closing a read-only file descriptor MUST NEVER flush or finalize an active write!
+        if !writable {
+            reply.ok();
+            return;
+        }
+        // CRITICAL: When Nautilus (or any app) has a writer `fd` open with `O_CLOEXEC` and
+        // `fork()`s a child process (e.g. `bwrap`/`glycin` thumbnailer for the open folder),
+        // the child inherits the same kernel `struct file` (identical `fh`!) and closes it on
+        // `execve()` (`do_close_on_exec` -> `filp_close` -> `fuse_flush`) while the parent
+        // copy thread is still actively streaming! Ignore `flush()` from any forked child
+        // process (`caller_tgid != owner_tgid`); `release()` still guarantees cleanup if
+        // ownership was handed off and the parent exited first.
+        if owner_tgid != 0 {
+            let caller_tgid = process_tgid(req_pid);
+            if caller_tgid != 0 && caller_tgid != owner_tgid {
+                reply.ok();
+                return;
+            }
+        }
+        if let Some(w) = self.active_writes.get(&ino) {
+            if w.owner_fh != fh {
+                reply.ok();
+                return;
+            }
+            // Also guard against same-process `dup() + close()` while another writable fd
+            // to this file remains open in `owner_tgid`.
+            if owner_tgid != 0 {
+                let still_open = self
+                    .nodes
+                    .get(&ino)
+                    .map(|n| process_still_has_writable_fd(owner_tgid, &n.rel_path))
+                    .unwrap_or(false);
+                if still_open {
+                    self.control.touch_io();
+                    w.sync_async(reply);
+                    return;
+                }
+            }
+        } else if self.has_other_writable_fh(ino, fh) {
             reply.ok();
             return;
         }
@@ -2265,23 +2628,55 @@ impl Filesystem for EspVaultFs {
         self.flush_node_async(ino, reply);
     }
 
-    fn fsync(
-        &mut self,
-        _req: &Request<'_>,
-        ino: u64,
-        _fh: u64,
-        _datasync: bool,
-        reply: ReplyEmpty,
-    ) {
-        if !self.control.is_unlocked() {
-            reply.error(EACCES);
+    fn do_release(&mut self, ino: u64, fh: u64, reply: ReplyEmpty) {
+        let was_writable = self
+            .open_handles
+            .remove(&fh)
+            .map(|h| h.writable)
+            .unwrap_or(false);
+        if !self.control.is_unlocked() || !was_writable {
+            reply.ok();
+            return;
+        }
+        if let Some(w) = self.active_writes.get(&ino) {
+            if w.owner_fh != fh {
+                reply.ok();
+                return;
+            }
+        } else if self.has_other_writable_fh(ino, fh) {
+            reply.ok();
             return;
         }
         self.control.touch_io();
         self.flush_node_async(ino, reply);
     }
 
-    fn unlink(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+    fn do_fsync(&mut self, ino: u64, fh: u64, reply: ReplyEmpty) {
+        if !self.control.is_unlocked() {
+            reply.error(EACCES);
+            return;
+        }
+        if !self.is_writable_fh(fh) {
+            reply.ok();
+            return;
+        }
+        // Mid-copy `fsync()` / `fdatasync()` must wait for queued 8 KB chunks to hit ESP32
+        // WITHOUT calling `WRITE_END` (which would prematurely seal the stream and force
+        // subsequent writes into RAM `overlay`).
+        if let Some(w) = self.active_writes.get(&ino) {
+            if w.owner_fh == fh {
+                self.control.touch_io();
+                w.sync_async(reply);
+            } else {
+                reply.ok();
+            }
+            return;
+        }
+        self.control.touch_io();
+        self.flush_node_async(ino, reply);
+    }
+
+    fn do_unlink(&mut self, parent: u64, name: &OsStr, reply: ReplyEmpty) {
         if let Err(e) = self.ensure_unlocked() {
             reply.error(e);
             return;
@@ -2322,7 +2717,7 @@ impl Filesystem for EspVaultFs {
         reply.ok();
     }
 
-    fn rmdir(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+    fn do_rmdir(&mut self, parent: u64, name: &OsStr, reply: ReplyEmpty) {
         if let Err(e) = self.ensure_unlocked() {
             reply.error(e);
             return;
@@ -2369,14 +2764,12 @@ impl Filesystem for EspVaultFs {
         reply.ok();
     }
 
-    fn rename(
+    fn do_rename(
         &mut self,
-        _req: &Request<'_>,
         parent: u64,
         name: &OsStr,
         newparent: u64,
         newname: &OsStr,
-        _flags: u32,
         reply: ReplyEmpty,
     ) {
         if let Err(e) = self.ensure_unlocked() {
@@ -2448,6 +2841,279 @@ impl Filesystem for EspVaultFs {
         }
 
         reply.ok();
+    }
+}
+
+impl Filesystem for EspVaultFs {
+    fn init(&mut self, _req: &Request<'_>, config: &mut KernelConfig) -> Result<(), libc::c_int> {
+        // Negotiate one UART chunk (8 KiB) per FUSE write request. fuser otherwise
+        // advertises max_write=16 MiB and the kernel sends up to ~1 MiB per write;
+        // that queued 128 encrypted chunks and made Ctrl+C / Cancel take 10-15 s.
+        let _ = config.set_max_write(CHUNK_SIZE as u32);
+        Ok(())
+    }
+
+    fn lookup(&mut self, req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
+        // Ignore background desktop volume-monitor & indexer probes while locked
+        if !self.control.is_unlocked() {
+            if let Some(n) = name.to_str() {
+                if matches!(
+                    n,
+                    ".xdg-volume-info"
+                        | "autorun.inf"
+                        | ".DS_Store"
+                        | ".directory"
+                        | ".hidden"
+                        | "folder.jpg"
+                        | "cover.jpg"
+                ) || n.starts_with(".Trash")
+                {
+                    reply.error(ENOENT);
+                    return;
+                }
+            }
+        }
+        let name_owned = name.to_os_string();
+        self.with_unlocked(
+            req.pid(),
+            reply,
+            |r, e| r.error(e),
+            move |fs, r| fs.do_lookup(parent, &name_owned, r),
+        );
+    }
+
+    fn getattr(&mut self, _req: &Request<'_>, ino: u64, _fh: Option<u64>, reply: ReplyAttr) {
+        self.inner.lock().do_getattr(ino, reply);
+    }
+
+    fn setattr(
+        &mut self,
+        req: &Request<'_>,
+        ino: u64,
+        mode: Option<u32>,
+        _uid: Option<u32>,
+        _gid: Option<u32>,
+        size: Option<u64>,
+        _atime: Option<TimeOrNow>,
+        mtime: Option<TimeOrNow>,
+        _ctime: Option<SystemTime>,
+        fh: Option<u64>,
+        _crtime: Option<SystemTime>,
+        _chgtime: Option<SystemTime>,
+        _bkuptime: Option<SystemTime>,
+        _flags: Option<u32>,
+        reply: ReplyAttr,
+    ) {
+        if ino == FUSE_ROOT_ID {
+            self.inner
+                .lock()
+                .do_setattr(ino, mode, size, mtime, fh, reply);
+            return;
+        }
+        self.with_unlocked(
+            req.pid(),
+            reply,
+            |r, e| r.error(e),
+            move |fs, r| fs.do_setattr(ino, mode, size, mtime, fh, r),
+        );
+    }
+
+    fn readdir(
+        &mut self,
+        req: &Request<'_>,
+        ino: u64,
+        _fh: u64,
+        offset: i64,
+        reply: ReplyDirectory,
+    ) {
+        if is_background_indexer(req.pid()) {
+            reply.ok();
+            return;
+        }
+        if !self.control.is_unlocked() {
+            match classify_locked_caller(req.pid()) {
+                LockedCallerPolicy::FailFastSilent => {
+                    // Volume monitors (gvfs-udisks2) opendir every mount at login; return
+                    // empty listing immediately without prompting or hanging login.
+                    reply.ok();
+                    return;
+                }
+                LockedCallerPolicy::FailFastWithPrompt => {
+                    if let Some(ref cb) = self.on_locked_access {
+                        let _ = cb();
+                    }
+                    reply.ok();
+                    return;
+                }
+                LockedCallerPolicy::FreezeAndPrompt => {}
+            }
+        }
+        self.with_unlocked(
+            req.pid(),
+            reply,
+            |r, e| r.error(e),
+            move |fs, r| fs.do_readdir(ino, offset, r),
+        );
+    }
+
+    fn mkdir(
+        &mut self,
+        req: &Request<'_>,
+        parent: u64,
+        name: &OsStr,
+        mode: u32,
+        _umask: u32,
+        reply: ReplyEntry,
+    ) {
+        let name_owned = name.to_os_string();
+        self.with_unlocked(
+            req.pid(),
+            reply,
+            |r, e| r.error(e),
+            move |fs, r| fs.do_mkdir(parent, &name_owned, mode, r),
+        );
+    }
+
+    fn create(
+        &mut self,
+        req: &Request<'_>,
+        parent: u64,
+        name: &OsStr,
+        mode: u32,
+        _umask: u32,
+        _flags: i32,
+        reply: ReplyCreate,
+    ) {
+        let pid = req.pid();
+        let name_owned = name.to_os_string();
+        self.with_unlocked(
+            pid,
+            reply,
+            |r, e| r.error(e),
+            move |fs, r| fs.do_create(pid, parent, &name_owned, mode, r),
+        );
+    }
+
+    fn open(&mut self, req: &Request<'_>, ino: u64, flags: i32, reply: ReplyOpen) {
+        let pid = req.pid();
+        if is_background_indexer(pid) {
+            reply.error(EACCES);
+            return;
+        }
+        self.with_unlocked(
+            pid,
+            reply,
+            |r, e| r.error(e),
+            move |fs, r| fs.do_open(pid, ino, flags, r),
+        );
+    }
+
+    fn read(
+        &mut self,
+        req: &Request<'_>,
+        ino: u64,
+        _fh: u64,
+        offset: i64,
+        size: u32,
+        _flags: i32,
+        _lock_owner: Option<u64>,
+        reply: ReplyData,
+    ) {
+        if is_background_indexer(req.pid()) {
+            reply.error(EACCES);
+            return;
+        }
+        self.inner.lock().do_read(ino, offset, size, reply);
+    }
+
+    fn write(
+        &mut self,
+        _req: &Request<'_>,
+        ino: u64,
+        fh: u64,
+        offset: i64,
+        data: &[u8],
+        _write_flags: u32,
+        _flags: i32,
+        _lock_owner: Option<u64>,
+        reply: ReplyWrite,
+    ) {
+        self.inner.lock().do_write(ino, fh, offset, data, reply);
+    }
+
+    fn flush(
+        &mut self,
+        req: &Request<'_>,
+        ino: u64,
+        fh: u64,
+        _lock_owner: u64,
+        reply: ReplyEmpty,
+    ) {
+        self.inner.lock().do_flush(req.pid(), ino, fh, reply);
+    }
+
+    fn release(
+        &mut self,
+        _req: &Request<'_>,
+        ino: u64,
+        fh: u64,
+        _flags: i32,
+        _lock_owner: Option<u64>,
+        _flush: bool,
+        reply: ReplyEmpty,
+    ) {
+        self.inner.lock().do_release(ino, fh, reply);
+    }
+
+    fn fsync(
+        &mut self,
+        _req: &Request<'_>,
+        ino: u64,
+        fh: u64,
+        _datasync: bool,
+        reply: ReplyEmpty,
+    ) {
+        self.inner.lock().do_fsync(ino, fh, reply);
+    }
+
+    fn unlink(&mut self, req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        let name_owned = name.to_os_string();
+        self.with_unlocked(
+            req.pid(),
+            reply,
+            |r, e| r.error(e),
+            move |fs, r| fs.do_unlink(parent, &name_owned, r),
+        );
+    }
+
+    fn rmdir(&mut self, req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
+        let name_owned = name.to_os_string();
+        self.with_unlocked(
+            req.pid(),
+            reply,
+            |r, e| r.error(e),
+            move |fs, r| fs.do_rmdir(parent, &name_owned, r),
+        );
+    }
+
+    fn rename(
+        &mut self,
+        req: &Request<'_>,
+        parent: u64,
+        name: &OsStr,
+        newparent: u64,
+        newname: &OsStr,
+        _flags: u32,
+        reply: ReplyEmpty,
+    ) {
+        let old_owned = name.to_os_string();
+        let new_owned = newname.to_os_string();
+        self.with_unlocked(
+            req.pid(),
+            reply,
+            |r, e| r.error(e),
+            move |fs, r| fs.do_rename(parent, &old_owned, newparent, &new_owned, r),
+        );
     }
 
     fn statfs(&mut self, _req: &Request<'_>, _ino: u64, reply: ReplyStatfs) {

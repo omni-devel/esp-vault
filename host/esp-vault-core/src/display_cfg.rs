@@ -9,6 +9,11 @@ pub const DISPLAY_CFG_SIZE: usize = 192;
 pub const DISPLAY_CFG_VERSION: u8 = 1;
 pub const WIDGET_REC_SIZE: usize = 23;
 
+pub const DISPLAY_FLAG_INVERT: u8 = 0x01;
+/// When set (`1`), automatic idle transition to the gallery screensaver is disabled.
+/// Kept inverted (`0` = enabled) for seamless backwards compatibility with saved v1 configs.
+pub const DISPLAY_FLAG_NO_SCREENSAVER: u8 = 0x02;
+
 pub const DW_NONE: u8 = 0;
 pub const DW_HEADER: u8 = 1;
 pub const DW_STORAGE_BAR: u8 = 2;
@@ -59,7 +64,7 @@ impl DisplayWidget {
 pub struct DisplayConfig {
     pub panel: u8, // 0 = SSD1306, 1 = SH1106
     pub contrast: u8,
-    pub flags: u8, // bit0 = invert
+    pub flags: u8, // bit0 = invert, bit1 = disable idle screensaver
     pub gallery_idle_sec: u16,
     pub widgets: Vec<DisplayWidget>,
 }
@@ -68,14 +73,14 @@ impl Default for DisplayConfig {
     fn default() -> Self {
         Self {
             panel: 0,
-            contrast: 0xCF,
+            contrast: 0xC8,
             flags: 0,
             gallery_idle_sec: 20,
             widgets: vec![
                 DisplayWidget { type_id: DW_HEADER, x: 0, y: 0, w: 128, h: 10, p1: 0, p2: 0, text: String::new() },
                 DisplayWidget { type_id: DW_STORAGE_BAR, x: 0, y: 11, w: 128, h: 19, p1: 1, p2: 0, text: String::new() },
-                DisplayWidget { type_id: DW_SPEED_READ, x: 0, y: 31, w: 64, h: 13, p1: 0, p2: 0, text: String::new() },
-                DisplayWidget { type_id: DW_SPEED_WRITE, x: 64, y: 31, w: 64, h: 13, p1: 0, p2: 0, text: String::new() },
+                DisplayWidget { type_id: DW_SPEED_READ, x: 0, y: 31, w: 63, h: 13, p1: 0, p2: 0, text: String::new() },
+                DisplayWidget { type_id: DW_SPEED_WRITE, x: 65, y: 31, w: 63, h: 13, p1: 0, p2: 0, text: String::new() },
                 DisplayWidget { type_id: DW_SPEED_GRAPH, x: 0, y: 45, w: 128, h: 19, p1: 0, p2: 0, text: String::new() },
             ],
         }
@@ -83,12 +88,39 @@ impl Default for DisplayConfig {
 }
 
 impl DisplayConfig {
+    pub fn is_inverted(&self) -> bool {
+        (self.flags & DISPLAY_FLAG_INVERT) != 0
+    }
+
+    pub fn set_inverted(&mut self, inv: bool) {
+        if inv {
+            self.flags |= DISPLAY_FLAG_INVERT;
+        } else {
+            self.flags &= !DISPLAY_FLAG_INVERT;
+        }
+    }
+
+    pub fn screensaver_enabled(&self) -> bool {
+        (self.flags & DISPLAY_FLAG_NO_SCREENSAVER) == 0 && self.gallery_idle_sec > 0
+    }
+
+    pub fn set_screensaver_enabled(&mut self, enabled: bool) {
+        if enabled {
+            self.flags &= !DISPLAY_FLAG_NO_SCREENSAVER;
+            if self.gallery_idle_sec == 0 {
+                self.gallery_idle_sec = 20;
+            }
+        } else {
+            self.flags |= DISPLAY_FLAG_NO_SCREENSAVER;
+        }
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut out = vec![0u8; DISPLAY_CFG_SIZE];
         out[0] = DISPLAY_CFG_VERSION;
         out[1] = if self.panel != 0 { 1 } else { 0 };
         out[2] = self.contrast;
-        out[3] = self.flags & 1;
+        out[3] = self.flags & (DISPLAY_FLAG_INVERT | DISPLAY_FLAG_NO_SCREENSAVER);
         let idle = self.gallery_idle_sec.min(3600);
         out[4] = (idle & 0xFF) as u8;
         out[5] = (idle >> 8) as u8;
@@ -135,8 +167,8 @@ impl DisplayConfig {
         }
         Some(Self {
             panel: if data[1] != 0 { 1 } else { 0 },
-            contrast: if data[2] == 0 { 0xCF } else { data[2] },
-            flags: data[3] & 1,
+            contrast: if data[2] == 0 { 0xC8 } else { data[2] },
+            flags: data[3] & (DISPLAY_FLAG_INVERT | DISPLAY_FLAG_NO_SCREENSAVER),
             gallery_idle_sec: u16::from_le_bytes([data[4], data[5]]).min(3600),
             widgets,
         })
@@ -202,7 +234,8 @@ pub const WIDGET_SPECS: &[WidgetSpec] = &[
     WidgetSpec {
         type_id: DW_GALLERY, name: "Gallery frame", desc: "Animated GIF asset rendered inside the widget box",
         default_w: 64, default_h: 32, has_text: false,
-        p1_label: "Fit", p1_options: &["Stretch", "Cover", "Contain"], p2_label: "", p2_options: EMPTY,
+        p1_label: "Fit", p1_options: &["Stretch", "Cover", "Contain"],
+        p2_label: "Background", p2_options: &["Black (off)", "White (lit)", "Checker 50%", "Dots 25%"],
     },
     WidgetSpec {
         type_id: DW_CUSTOM_TEXT, name: "Custom text", desc: "Your text; scrolls as marquee if it doesn't fit",

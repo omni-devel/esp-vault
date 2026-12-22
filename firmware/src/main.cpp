@@ -2,6 +2,7 @@
 #include <Update.h>
 #include <esp32-hal-bt.h>
 #include <esp32-hal-cpu.h>
+#include <esp_bt.h>
 #include <soc/rtc_cntl_reg.h>
 #include <soc/soc.h>
 #include "board_log.h"
@@ -13,10 +14,10 @@
 #include "storage.h"
 
 static VaultStorage vault;
-static proto::Frame rx_frame;
-static uint8_t tx_buf[proto::MAX_PAYLOAD];
+alignas(4) static proto::Frame rx_frame;
+alignas(4) static uint8_t tx_buf[proto::MAX_PAYLOAD];
 
-static const char* FW_VERSION = "2.4.1";
+static const char* FW_VERSION = "2.4.2";
 static const char* BOARD_NAME = "ESP32-CAM-AI-Thinker";
 
 static constexpr uint32_t BOOT_BAUD = 921600;
@@ -854,12 +855,21 @@ void setup() {
     WRITE_PERI_REG(RTC_CNTL_BROWN_OUT_REG, 0);
 
     setCpuFrequencyMhz(240);
-    btStop(); // Disable unused Bluetooth radio to save power, heat, and ~30 KB RAM
+    // NOTE: On ESP32, `btStop()` alone is a no-op when BT is idle because `btInUse()`
+    // returns true in Arduino-ESP32, leaving ~64 KB of contiguous DMA-capable internal
+    // DRAM reserved for BTDM forever! Explicitly release all BTDM controller memory to
+    // the heap so large vault indexes + SDMMC DMA never hit ESP_ERR_NO_MEM (257).
+    btStop();
+#ifdef CONFIG_BT_ENABLED
+    esp_bt_controller_mem_release(ESP_BT_MODE_BTDM);
+#endif
 
     StatusLed::init();
     LockButton::init();
-    Serial.setRxBufferSize(16384);
-    Serial.setTxBufferSize(16384);
+    // Protocol is strictly 1-frame-in-flight (max frame = 8410 B); right-sizing RX/TX
+    // ring buffers saves ~14 KB of internal DRAM without reducing 1.5 Mbaud throughput.
+    Serial.setRxBufferSize(10240);
+    Serial.setTxBufferSize(8448);
     // Boot at the universally supported rate; host negotiates 1.5 Mbaud via CMD_SET_BAUD.
     Serial.begin(BOOT_BAUD);
 
@@ -882,7 +892,7 @@ void setup() {
 
 void loop() {
     StatusLed::tick();
-    Display::tick();
+    Display::tick(vault.is_io_active());
 
     // Periodic status feed for the OLED dashboard + menu
     static uint32_t last_disp_status_ms = 0;
@@ -901,10 +911,11 @@ void loop() {
         }
     }
 
-    static bool hold_consumed_by_menu = false;
-    switch (LockButton::poll()) {
+    static bool hold_consumed_by_ui = false;
+    const bool ui_fast_click = !flash_mode_active && Display::captures_rapid_clicks();
+    switch (LockButton::poll(ui_fast_click)) {
         case ButtonEvent::SingleClick: {
-            hold_consumed_by_menu = false;
+            hold_consumed_by_ui = false;
             if (flash_mode_active && !ota_in_progress) {
                 // Short click exits accidental Flash Mode and reboots cleanly
                 esp_restart();
@@ -919,38 +930,47 @@ void loop() {
             break;
         }
         case ButtonEvent::DoubleClick:
-            hold_consumed_by_menu = false;
-            if (!flash_mode_active) {
-                // Double click always locks the storage (wipes key, arms gatekeepers).
-                Display::on_double_click();
-                if (vault.is_unlocked()) {
+            hold_consumed_by_ui = false;
+            if (!flash_mode_active && !Display::captures_rapid_clicks()) {
+                Display::on_double_click(vault.is_unlocked());
+            }
+            break;
+        case ButtonEvent::TripleClick:
+            hold_consumed_by_ui = false;
+            if (!flash_mode_active && !Display::captures_rapid_clicks()) {
+                // 3 quick presses lock the storage (wipes DEK, arms host gatekeepers).
+                bool was_unlocked = vault.is_unlocked();
+                if (was_unlocked) {
                     vault.lock(LOCK_REASON_HW_BUTTON);
                 } else {
                     StatusLed::blink(1, 50, 0);
                 }
+                Display::on_triple_click_lock(was_unlocked);
             }
             break;
         case ButtonEvent::HoldProgress:
             if (!flash_mode_active) {
-                if (Display::menu_active()) {
-                    // Long press (1 s) in menu = activate selected item
-                    hold_consumed_by_menu = true;
+                if (Display::menu_active() || Display::gallery_active()) {
+                    // ~0.85 s hold in menu/value-bar activates item or navigates back;
+                    // in screensaver it simply wakes back to the main dashboard.
+                    hold_consumed_by_ui = true;
                     Display::Action act = Display::on_hold_1s();
                     if (act == Display::Action::LockVault) {
                         if (vault.is_unlocked()) vault.lock(LOCK_REASON_HW_BUTTON);
+                        Display::on_triple_click_lock(true);
                     } else if (act == Display::Action::EnterFlashMode) {
                         enter_flash_mode();
                     }
-                } else if (!Display::gallery_active()) {
-                    // Legacy 5 s hold fallback toward Flash Mode
+                } else {
+                    // Legacy 5 s hold fallback toward Flash Mode (Dashboard / headless only)
                     StatusLed::set_flash_countdown(true);
                 }
             }
             break;
         case ButtonEvent::ReleasedEarly:
             if (!flash_mode_active) {
-                if (hold_consumed_by_menu) {
-                    hold_consumed_by_menu = false;
+                if (hold_consumed_by_ui) {
+                    hold_consumed_by_ui = false;
                     Display::on_release_early();
                 } else {
                     StatusLed::set_flash_countdown(false);
@@ -960,8 +980,8 @@ void loop() {
         case ButtonEvent::LongHoldFlash:
             if (!flash_mode_active) {
                 StatusLed::set_flash_countdown(false);
-                if (hold_consumed_by_menu) {
-                    hold_consumed_by_menu = false;
+                if (hold_consumed_by_ui) {
+                    hold_consumed_by_ui = false;
                 } else {
                     enter_flash_mode();
                 }
@@ -985,6 +1005,7 @@ void loop() {
         uart_baud = BOOT_BAUD;
     }
     BoardLog::tick(vault.is_io_active());
+    static uint32_t last_wdt_yield_ms = 0;
     if (proto::read_frame(rx_frame, 350)) {
         handle_frame(rx_frame);
         if (pending_write_commit) {
@@ -995,7 +1016,14 @@ void loop() {
         }
         // A long device-side operation must not look like a dead host link.
         last_host_frame_ms = millis();
+        // Guarantee FreeRTOS IDLE1 gets CPU time periodically even under 100%
+        // saturated parallel read+write traffic so the Task WDT never resets the board.
+        if (last_host_frame_ms - last_wdt_yield_ms >= 200UL) {
+            last_wdt_yield_ms = last_host_frame_ms;
+            vTaskDelay(1);
+        }
     } else if (Serial.available() == 0) {
+        last_wdt_yield_ms = millis();
         vTaskDelay(1);
     }
 }

@@ -23,8 +23,23 @@ extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
 
 /// Injects live Wayland/X11 session variables into spawned GUI child processes.
 /// Returns false when no usable graphical display is available yet (e.g., during
-/// early login before gnome-shell creates the Wayland socket).
+/// early login before gnome-shell finishes starting `graphical-session.target` or
+/// when `/tmp/.X11-unix/X0` belongs to GDM rather than the logged-in user).
 fn apply_graphical_env(cmd: &mut std::process::Command) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    // If systemd --user is actively starting the graphical session (mid-login),
+    // wait until it finishes rather than spawning a prompt that cannot be shown.
+    if let Ok(out) = std::process::Command::new("systemctl")
+        .args(["--user", "is-active", "graphical-session.target"])
+        .output()
+    {
+        let st = String::from_utf8_lossy(&out.stdout);
+        if st.trim() == "activating" {
+            return false;
+        }
+    }
+
     let mut wayland_name: Option<String> = std::env::var("WAYLAND_DISPLAY").ok();
     let mut display_name: Option<String> = std::env::var("DISPLAY").ok();
     let uid = unsafe { libc::geteuid() };
@@ -64,16 +79,21 @@ fn apply_graphical_env(cmd: &mut std::process::Command) -> bool {
     }
     cmd.env("XDG_RUNTIME_DIR", &runtime_dir);
 
+    let socket_owned_by_user = |p: &std::path::Path| -> bool {
+        std::fs::metadata(p).map(|m| m.uid() == uid).unwrap_or(false)
+    };
+
     let mut has_wayland = wayland_name
         .as_deref()
         .map(|w| {
             let p = std::path::Path::new(&runtime_dir).join(w);
-            p.exists() || std::path::Path::new("/tmp").join(w).exists()
+            socket_owned_by_user(&p) || socket_owned_by_user(&std::path::Path::new("/tmp").join(w))
         })
         .unwrap_or(false);
     if !has_wayland {
         for candidate in ["wayland-0", "wayland-1"] {
-            if std::path::Path::new(&runtime_dir).join(candidate).exists() {
+            let p = std::path::Path::new(&runtime_dir).join(candidate);
+            if socket_owned_by_user(&p) {
                 cmd.env("WAYLAND_DISPLAY", candidate);
                 has_wayland = true;
                 break;
@@ -90,7 +110,8 @@ fn apply_graphical_env(cmd: &mut std::process::Command) -> bool {
         .and_then(|d| d.split('.').next())
         .map(|n| std::path::Path::new(&format!("/tmp/.X11-unix/X{}", n)).exists())
         .unwrap_or(false);
-    if !has_x11 && std::path::Path::new("/tmp/.X11-unix/X0").exists() {
+    // Only fall back to `:0` if the socket is owned by THIS user (never GDM's `:0`!).
+    if !has_x11 && socket_owned_by_user(std::path::Path::new("/tmp/.X11-unix/X0")) {
         cmd.env("DISPLAY", ":0");
         has_x11 = true;
     }
@@ -101,29 +122,60 @@ fn apply_graphical_env(cmd: &mut std::process::Command) -> bool {
     has_wayland || has_x11
 }
 
-/// Ensures at most ONE `unlock-prompt` dialog is open at any time, with a brief cooldown after cancel.
+/// Ensures at most ONE `unlock-prompt` dialog is open at any time, with a brief cooldown after cancel
+/// and shared wakeup across all mounted FUSE gatekeepers.
 #[derive(Default)]
 struct PromptGate {
-    last_closed_at: Option<Instant>,
+    cooldown_until: Option<Instant>,
     prompt_open: AtomicBool,
+    controls: Vec<std::sync::Weak<FsControl>>,
+}
+
+impl PromptGate {
+    fn register_control(&mut self, ctrl: &Arc<FsControl>) {
+        self.controls.retain(|w| w.strong_count() > 0);
+        if !self.controls.iter().any(|w| {
+            w.upgrade()
+                .map(|c| Arc::ptr_eq(&c, ctrl))
+                .unwrap_or(false)
+        }) {
+            self.controls.push(Arc::downgrade(ctrl));
+        }
+    }
+
+    fn cancel_all_locked_waiters(&mut self) {
+        self.controls.retain(|w| {
+            if let Some(ctrl) = w.upgrade() {
+                if !ctrl.is_unlocked() {
+                    ctrl.cancel_waiters();
+                }
+                true
+            } else {
+                false
+            }
+        });
+    }
 }
 
 /// Launches `unlock-prompt` if not already open.
 /// Returns `true` if a prompt window is now visible (either newly spawned or already open),
-/// or `false` if suppressed by post-cancel cooldown or spawn error.
+/// or `false` if suppressed by post-cancel cooldown, missing graphical session, or spawn error.
 fn try_spawn_unlock_prompt(
     gate_arc: Arc<Mutex<PromptGate>>,
     respect_cooldown: bool,
     controls: Vec<Arc<FsControl>>,
 ) -> bool {
     {
-        let gate = gate_arc.lock();
+        let mut gate = gate_arc.lock();
+        for c in &controls {
+            gate.register_control(c);
+        }
         if gate.prompt_open.load(Ordering::Acquire) {
             return true; // Already open — frozen FUSE callers should wait for it
         }
         if respect_cooldown {
-            if let Some(t) = gate.last_closed_at {
-                if t.elapsed() < Duration::from_secs(2) {
+            if let Some(until) = gate.cooldown_until {
+                if Instant::now() < until {
                     return false;
                 }
             }
@@ -140,32 +192,40 @@ fn try_spawn_unlock_prompt(
     cmd.arg("unlock-prompt");
     if !apply_graphical_env(&mut cmd) {
         // No Wayland/X11 display available yet (e.g., login is still starting).
-        // Do not spawn a doomed GUI process; callers can retry later.
+        // Do not spawn a doomed GUI process; callers fail fast and can retry later.
         gate_arc.lock().prompt_open.store(false, Ordering::Release);
         return false;
     }
 
+    let spawned_at = Instant::now();
     match cmd.spawn() {
         Ok(mut child) => {
             std::thread::spawn(move || {
-                let _ = child.wait();
+                let status = child.wait().ok();
+                let quick_fail = spawned_at.elapsed() < Duration::from_secs(2)
+                    && status.map(|s| !s.success()).unwrap_or(false);
+                let cooldown = if quick_fail {
+                    log::warn!(
+                        "unlock-prompt exited immediately with error (display not ready?); backing off 5s"
+                    );
+                    Duration::from_secs(5)
+                } else {
+                    Duration::from_secs(2)
+                };
                 let mut gate = gate_arc.lock();
                 gate.prompt_open.store(false, Ordering::Release);
-                gate.last_closed_at = Some(Instant::now());
-                drop(gate);
-                // If the user closed/cancelled the dialog without unlocking, wake all frozen
-                // FUSE operations immediately so they return EACCES instead of hanging.
-                for ctrl in controls {
-                    if !ctrl.is_unlocked() {
-                        ctrl.cancel_waiters();
-                    }
-                }
+                gate.cooldown_until = Some(Instant::now() + cooldown);
+                // If the user closed/cancelled the dialog without unlocking (or GUI failed),
+                // wake all frozen FUSE operations across ALL volumes so they return EACCES.
+                gate.cancel_all_locked_waiters();
             });
             true
         }
         Err(e) => {
             log::warn!("Failed to launch unlock prompt: {}", e);
-            gate_arc.lock().prompt_open.store(false, Ordering::Release);
+            let mut gate = gate_arc.lock();
+            gate.prompt_open.store(false, Ordering::Release);
+            gate.cooldown_until = Some(Instant::now() + Duration::from_secs(3));
             false
         }
     }
@@ -465,20 +525,24 @@ impl DaemonState {
             control.preload_entries(self.entries.clone());
         }
 
+        self.prompt_gate.lock().register_control(&control);
+
         let cb_control = Arc::clone(&control);
         let cb_gate = Arc::clone(&self.prompt_gate);
 
         let on_locked_access: esp_vault_fuse::fs::UnlockCallback = Arc::new(move || {
-            if !cb_control.is_unlocked() {
-                let visible = try_spawn_unlock_prompt(
-                    Arc::clone(&cb_gate),
-                    true,
-                    vec![Arc::clone(&cb_control)],
-                );
-                if !visible {
-                    cb_control.cancel_waiters();
-                }
+            if cb_control.is_unlocked() {
+                return true;
             }
+            let visible = try_spawn_unlock_prompt(
+                Arc::clone(&cb_gate),
+                true,
+                vec![Arc::clone(&cb_control)],
+            );
+            if !visible {
+                cb_control.cancel_waiters();
+            }
+            visible
         });
 
         let scope_id = if vol_id.is_empty() {

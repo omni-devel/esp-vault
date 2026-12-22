@@ -403,14 +403,35 @@ pub fn banner_card(
         .inner_margin(Margin::symmetric(14, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                paint_icon(ui.painter(), ir, icon, fg);
-                ui.label(egui::RichText::new(text).size(13.0).color(fg));
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let total_w = ui.available_width();
+            if total_w < 540.0 {
+                ui.horizontal(|ui| {
+                    let (ir, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                    paint_icon(ui.painter(), ir, icon, fg);
+                    ui.label(egui::RichText::new(text).size(13.0).color(fg));
+                });
+                ui.horizontal_wrapped(|ui| {
                     right_action(ui);
                 });
-            });
+            } else {
+                ui.horizontal(|ui| {
+                    let text_max = (total_w - 190.0).max(160.0);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(text_max, 0.0),
+                        Layout::left_to_right(Align::Center).with_main_wrap(true),
+                        |ui| {
+                            ui.set_max_width(text_max);
+                            let (ir, _) =
+                                ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                            paint_icon(ui.painter(), ir, icon, fg);
+                            ui.label(egui::RichText::new(text).size(13.0).color(fg));
+                        },
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        right_action(ui);
+                    });
+                });
+            }
         });
     resp.response.contains_pointer()
 }
@@ -490,42 +511,65 @@ pub fn metric_tile(
     }
 }
 
-/// Clean preference row (Title + subtitle on left, control widget aligned right).
+/// Clean responsive preference row (Title + subtitle on left, control widget aligned right;
+/// automatically stacks vertically on narrow windowed widths so controls never clip or overlap).
 pub fn pref_row(
     ui: &mut Ui,
     title: &str,
     description: &str,
     right_control: impl FnOnce(&mut Ui),
 ) {
-    ui.horizontal(|ui| {
-        let total_w = ui.available_width();
-        let left_w = (total_w * 0.56).max(200.0);
-        ui.allocate_ui_with_layout(
-            Vec2::new(left_w, 36.0),
-            Layout::top_down(Align::LEFT),
-            |ui| {
+    let total_w = ui.available_width();
+    if total_w < 580.0 {
+        ui.vertical(|ui| {
+            ui.label(
+                egui::RichText::new(title)
+                    .size(13.5)
+                    .strong()
+                    .color(theme::TEXT_PRIMARY),
+            );
+            if !description.is_empty() {
                 ui.label(
-                    egui::RichText::new(title)
-                        .size(13.5)
-                        .strong()
-                        .color(theme::TEXT_PRIMARY),
+                    egui::RichText::new(description)
+                        .size(12.0)
+                        .color(theme::TEXT_SECONDARY),
                 );
-                if !description.is_empty() {
-                    ui.label(
-                        egui::RichText::new(description)
-                            .size(12.0)
-                            .color(theme::TEXT_SECONDARY),
-                    );
-                }
-            },
-        );
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            // Restore natural left-to-right ordering inside a compact horizontal group
-            ui.horizontal(|ui| {
+            }
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
                 right_control(ui);
             });
         });
-    });
+    } else {
+        ui.horizontal(|ui| {
+            let left_w = (total_w * 0.48).max(180.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(left_w, 0.0),
+                Layout::top_down(Align::LEFT),
+                |ui| {
+                    ui.set_max_width(left_w);
+                    ui.label(
+                        egui::RichText::new(title)
+                            .size(13.5)
+                            .strong()
+                            .color(theme::TEXT_PRIMARY),
+                    );
+                    if !description.is_empty() {
+                        ui.label(
+                            egui::RichText::new(description)
+                                .size(12.0)
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                    }
+                },
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    right_control(ui);
+                });
+            });
+        });
+    }
 }
 
 /// Thin horizontal divider line inside cards.

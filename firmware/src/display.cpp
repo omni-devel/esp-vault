@@ -1,4 +1,6 @@
 #include "display.h"
+#include "board_log.h"
+#include "button.h"
 #include "display_font.h"
 #include "io_stats.h"
 #include "protocol.h"
@@ -22,9 +24,11 @@ constexpr uint32_t BOOT_ANIM_MS = 1300;
 constexpr uint16_t GALLERY_HEADER_SIZE = 12;
 constexpr uint32_t GALLERY_MAX_UPLOAD = 400UL * 1024UL;
 constexpr uint16_t GALLERY_FRAME_BYTES = 1024;
-constexpr uint8_t MENU_VISIBLE_ROWS = 5;
-constexpr uint8_t MENU_COUNT = 7;
-constexpr uint32_t MENU_ITEM_H = 10;
+constexpr uint8_t MENU_VISIBLE_ROWS = 4;
+constexpr uint8_t MENU_COUNT = 9;
+constexpr uint32_t MENU_TIMEOUT_MS = 10000UL;
+constexpr uint32_t LOGS_TIMEOUT_MS = 30000UL;
+constexpr uint32_t MENU_HOLD_TARGET_MS = 850UL;
 
 struct Widget {
     uint8_t type;
@@ -37,7 +41,7 @@ struct Config {
     uint8_t version;
     uint8_t panel;        // 0 = SSD1306, 1 = SH1106
     uint8_t contrast;
-    uint8_t flags;        // bit0 = display invert
+    uint8_t flags;        // bit0 = display invert, bit1 = disable idle screensaver
     uint16_t gallery_idle_sec;
     uint8_t widget_count;
     uint8_t reserved;
@@ -51,22 +55,61 @@ struct GalleryAsset {
     uint8_t fps;
 };
 
-enum class Mode : uint8_t { Dashboard = 0, Menu = 1, Gallery = 2 };
-
-const char* kMenuLabels[MENU_COUNT] = {
-    "Gallery", "Lock Vault", "Flash Mode", "Contrast", "LED Bright", "Panel", "Exit",
+enum class Mode : uint8_t {
+    Dashboard = 0,
+    Menu = 1,
+    Gallery = 2,
+    ValueAdjust = 3,
+    Logs = 4,
+    ErrorAlert = 5,
 };
 
-const uint8_t kContrastLevels[] = {0x20, 0x55, 0x8F, 0xCF, 0xFF};
+enum class AdjustTarget : uint8_t {
+    Contrast = 0,
+    LedBrightness = 1,
+};
 
-// 8x8 icons, MSB = leftmost pixel
-const uint8_t ICON_LOCK[8]   PROGMEM = {0x3C, 0x42, 0x42, 0x7E, 0xFF, 0xDB, 0xFF, 0x7E};
-const uint8_t ICON_UNLOCK[8] PROGMEM = {0x3C, 0x42, 0x40, 0x40, 0x7E, 0xFF, 0xDB, 0xFF};
-const uint8_t ICON_SD[8]     PROGMEM = {0x7E, 0xFF, 0xE7, 0xE7, 0xE7, 0xE7, 0xFF, 0x7E};
-const uint8_t ICON_IMAGE[8]  PROGMEM = {0xFF, 0x81, 0x81, 0x99, 0xA5, 0xC3, 0x81, 0xFF};
-const uint8_t ICON_BOLT[8]   PROGMEM = {0x18, 0x30, 0x60, 0x7E, 0x06, 0x0C, 0x18, 0x00};
-const uint8_t ICON_HOST[8]   PROGMEM = {0x18, 0x3C, 0x7E, 0xFF, 0x18, 0x18, 0x18, 0x3C};
-const uint8_t ICON_GEAR[8]   PROGMEM = {0x24, 0xFF, 0xDB, 0xBD, 0xBD, 0xDB, 0xFF, 0x24};
+const char* kMenuLabels[MENU_COUNT] = {
+    "Gallery",
+    "Logs",
+    "Lock Vault",
+    "Screensaver",
+    "Contrast",
+    "LED Bright",
+    "Panel Type",
+    "Flash Mode",
+    "Exit",
+};
+
+const uint8_t kContrastLevels[5] = {0x1E, 0x54, 0x8C, 0xC8, 0xFF};
+
+// Crisp 8x8 monochrome glyphs (MSB = leftmost pixel)
+const uint8_t ICON_LOCK[8]     PROGMEM = {0x3C, 0x42, 0x42, 0x7E, 0xFF, 0xE7, 0xE7, 0x7E};
+const uint8_t ICON_UNLOCK[8]   PROGMEM = {0x3C, 0x42, 0x02, 0x7E, 0xFF, 0xE7, 0xE7, 0x7E};
+const uint8_t ICON_SD[8]       PROGMEM = {0x78, 0xFC, 0xAA, 0xFE, 0xFE, 0xFE, 0xFE, 0x7C};
+const uint8_t ICON_IMAGE[8]    PROGMEM = {0x7E, 0x81, 0x99, 0x85, 0xA3, 0xF1, 0x81, 0x7E};
+const uint8_t ICON_BOLT[8]     PROGMEM = {0x0C, 0x18, 0x30, 0x7E, 0x1C, 0x18, 0x30, 0x20};
+const uint8_t ICON_SHIELD[8]   PROGMEM = {0x3C, 0x7E, 0xDB, 0xDB, 0xDB, 0x7E, 0x3C, 0x18};
+const uint8_t ICON_GEAR[8]     PROGMEM = {0x18, 0x5A, 0x3C, 0xE7, 0xE7, 0x3C, 0x5A, 0x18};
+const uint8_t ICON_CONTRAST[8] PROGMEM = {0x3C, 0x72, 0xF1, 0xF1, 0xF1, 0xF1, 0x72, 0x3C};
+const uint8_t ICON_LED[8]      PROGMEM = {0x18, 0x99, 0x3C, 0x7E, 0x7E, 0x3C, 0x99, 0x18};
+const uint8_t ICON_PANEL[8]    PROGMEM = {0x7E, 0x81, 0xA5, 0x81, 0x81, 0x7E, 0x18, 0x3C};
+const uint8_t ICON_MOON[8]     PROGMEM = {0x1C, 0x38, 0x70, 0x70, 0x70, 0x39, 0x1E, 0x0C};
+const uint8_t ICON_BACK[8]     PROGMEM = {0x10, 0x30, 0x7E, 0xFF, 0x73, 0x33, 0x16, 0x0C};
+const uint8_t ICON_LOG[8]      PROGMEM = {0x7E, 0x81, 0xBD, 0x81, 0xBD, 0x81, 0xB1, 0x7E};
+const uint8_t ICON_ALERT[8]    PROGMEM = {0x18, 0x3C, 0x3C, 0x7E, 0x66, 0xFF, 0xE7, 0xFF};
+
+const uint8_t* kMenuIcons[MENU_COUNT] = {
+    ICON_IMAGE,
+    ICON_LOG,
+    ICON_LOCK,
+    ICON_MOON,
+    ICON_CONTRAST,
+    ICON_LED,
+    ICON_PANEL,
+    ICON_BOLT,
+    ICON_BACK,
+};
 
 // ---------------------------------------------------------------------------
 // Persistent state
@@ -119,10 +162,25 @@ uint32_t hist_write_[64];
 uint8_t hist_head_ = 0;
 uint8_t hist_count_ = 0;
 
-// Menu
+// Menu & ValueAdjust page
 uint8_t menu_index_ = 0;
 uint8_t menu_scroll_ = 0;
 uint32_t menu_opened_ms_ = 0;
+uint32_t last_menu_input_ms_ = 0;
+AdjustTarget adjust_target_ = AdjustTarget::Contrast;
+float adjust_anim_frac_ = 0.0f;
+
+// Log viewer & blocking Error Alert modal (dismissed on button press)
+uint8_t log_cursor_ = 0;
+bool err_pending_ = false;
+char err_tag_[12] = "";
+char err_msg_[72] = "";
+
+// Transient modal toast overlay (e.g. triple-click lock confirmation)
+char toast_title_[20] = "";
+char toast_sub_[22] = "";
+const uint8_t* toast_icon_ = ICON_LOCK;
+uint32_t toast_until_ms_ = 0;
 
 // Gallery
 GalleryAsset assets_[DISPLAY_MAX_ASSETS];
@@ -150,7 +208,7 @@ char upload_name_[32];
 uint32_t last_activity_ms_ = 0;
 
 // ---------------------------------------------------------------------------
-// Small helpers
+// Small helpers & crisp monochrome drawing primitives
 // ---------------------------------------------------------------------------
 inline int clamp_int(int v, int lo, int hi) {
     return v < lo ? lo : (v > hi ? hi : v);
@@ -196,24 +254,42 @@ void fill_rect(int x, int y, int w, int h, uint8_t color) {
     }
 }
 
-void draw_rect(int x, int y, int w, int h, uint8_t color) {
-    if (w <= 0 || h <= 0) return;
-    for (int xx = x; xx < x + w; ++xx) {
-        put_pixel(xx, y, color);
-        put_pixel(xx, y + h - 1, color);
-    }
-    for (int yy = y; yy < y + h; ++yy) {
-        put_pixel(x, yy, color);
-        put_pixel(x + w - 1, yy, color);
-    }
-}
-
 void draw_hline(int x, int y, int w, uint8_t color) {
     for (int i = 0; i < w; ++i) put_pixel(x + i, y, color);
 }
 
 void draw_vline(int x, int y, int h, uint8_t color) {
     for (int i = 0; i < h; ++i) put_pixel(x, y + i, color);
+}
+
+void draw_rect(int x, int y, int w, int h, uint8_t color) {
+    if (w <= 0 || h <= 0) return;
+    draw_hline(x, y, w, color);
+    draw_hline(x, y + h - 1, w, color);
+    draw_vline(x, y, h, color);
+    draw_vline(x + w - 1, y, h, color);
+}
+
+// 1px chamfered rounded rectangle — gives 128x64 monochrome UI a clean hardware look
+void draw_round_rect(int x, int y, int w, int h, uint8_t color) {
+    if (w < 4 || h < 4) {
+        draw_rect(x, y, w, h, color);
+        return;
+    }
+    draw_hline(x + 1, y, w - 2, color);
+    draw_hline(x + 1, y + h - 1, w - 2, color);
+    draw_vline(x, y + 1, h - 2, color);
+    draw_vline(x + w - 1, y + 1, h - 2, color);
+}
+
+void fill_round_rect(int x, int y, int w, int h, uint8_t color) {
+    if (w < 4 || h < 4) {
+        fill_rect(x, y, w, h, color);
+        return;
+    }
+    draw_hline(x + 1, y, w - 2, color);
+    fill_rect(x, y + 1, w, h - 2, color);
+    draw_hline(x + 1, y + h - 1, w - 2, color);
 }
 
 void draw_line(int x0, int y0, int x1, int y1, uint8_t color, bool use_xor = false) {
@@ -267,6 +343,66 @@ int draw_text_align(int x, int y, int w, const char* s, uint8_t color, int scale
     return px;
 }
 
+// Word-wraps ASCII text cleanly inside `max_w` pixels, up to `max_lines` lines (line step 9px).
+void draw_wrapped_text(int x, int y, int max_w, int max_lines, const char* text, uint8_t color) {
+    if (!text || max_w < 6 || max_lines <= 0) return;
+    int max_chars = (max_w + 1) / 6;
+    if (max_chars < 1) max_chars = 1;
+    if (max_chars > 24) max_chars = 24;
+
+    const char* p = text;
+    char line[28];
+    for (int ln = 0; ln < max_lines && *p; ++ln) {
+        while (*p == ' ') ++p;
+        if (!*p) break;
+
+        int take = 0;
+        int last_space = -1;
+        while (p[take] != '\0' && take < max_chars) {
+            if (p[take] == ' ') last_space = take;
+            take++;
+        }
+        if (p[take] != '\0' && last_space > 0) {
+            take = last_space;
+        }
+        if (take > 24) take = 24;
+        memcpy(line, p, take);
+        line[take] = '\0';
+
+        // If this is the last allowed line and more text remains, add ellipsis
+        const char* next = p + take;
+        while (*next == ' ') ++next;
+        if (ln == max_lines - 1 && *next != '\0' && take >= 3) {
+            line[take - 2] = '.';
+            line[take - 1] = '.';
+        }
+        draw_text(x, y + ln * 9, line, color, 1);
+        p = next;
+    }
+}
+
+void fmt_log_time(const BoardLogEntry& e, char* out, size_t n) {
+    if (e.unix_ts > 0) {
+        uint32_t day_secs = static_cast<uint32_t>(e.unix_ts % 86400ULL);
+        uint32_t hh = day_secs / 3600UL;
+        uint32_t mm = (day_secs / 60UL) % 60UL;
+        uint32_t ss = day_secs % 60UL;
+        snprintf(out, n, "%02lu:%02lu:%02lu",
+                 static_cast<unsigned long>(hh),
+                 static_cast<unsigned long>(mm),
+                 static_cast<unsigned long>(ss));
+    } else {
+        uint32_t sec = e.up_ms / 1000UL;
+        if (sec >= 60UL) {
+            snprintf(out, n, "+%lum%02lus",
+                     static_cast<unsigned long>(sec / 60UL),
+                     static_cast<unsigned long>(sec % 60UL));
+        } else {
+            snprintf(out, n, "+%lus", static_cast<unsigned long>(sec));
+        }
+    }
+}
+
 void draw_icon(int x, int y, const uint8_t* icon, uint8_t color, int scale) {
     for (int row = 0; row < 8; ++row) {
         uint8_t bits = pgm_read_byte(&icon[row]);
@@ -278,28 +414,29 @@ void draw_icon(int x, int y, const uint8_t* icon, uint8_t color, int scale) {
     }
 }
 
-void draw_triangle(int x, int y, bool right, uint8_t color) {
-    if (right) {
-        put_pixel(x, y - 2, color);
-        put_pixel(x, y + 2, color);
-        put_pixel(x, y - 1, color);
-        put_pixel(x, y + 1, color);
-        put_pixel(x, y, color);
-        put_pixel(x + 1, y - 1, color);
-        put_pixel(x + 1, y + 1, color);
-        put_pixel(x + 1, y, color);
+// Tiny 5x5 directional arrow (up = read/TX, down = write/RX)
+void draw_small_arrow(int x, int y, bool up, uint8_t color) {
+    if (up) {
         put_pixel(x + 2, y, color);
+        draw_hline(x + 1, y + 1, 3, color);
+        draw_hline(x, y + 2, 5, color);
+        draw_vline(x + 2, y + 1, 5, color);
     } else {
-        put_pixel(x, y - 2, color);
-        put_pixel(x, y + 2, color);
-        put_pixel(x, y - 1, color);
-        put_pixel(x, y, color);
-        put_pixel(x, y + 1, color);
-        put_pixel(x - 1, y, color);
-        put_pixel(x - 1, y - 1, color);
-        put_pixel(x - 1, y + 1, color);
-        put_pixel(x - 2, y, color);
+        draw_vline(x + 2, y, 5, color);
+        draw_hline(x, y + 3, 5, color);
+        draw_hline(x + 1, y + 4, 3, color);
+        put_pixel(x + 2, y + 5, color);
     }
+}
+
+void show_toast(const uint8_t* icon, const char* title, const char* sub, uint32_t dur_ms) {
+    toast_icon_ = icon ? icon : ICON_SHIELD;
+    strncpy(toast_title_, title ? title : "", sizeof(toast_title_) - 1);
+    toast_title_[sizeof(toast_title_) - 1] = '\0';
+    strncpy(toast_sub_, sub ? sub : "", sizeof(toast_sub_) - 1);
+    toast_sub_[sizeof(toast_sub_) - 1] = '\0';
+    toast_until_ms_ = millis() + dur_ms;
+    dirty_ = true;
 }
 
 void fmt_size(uint64_t bytes, char* out, size_t n) {
@@ -345,6 +482,23 @@ uint32_t used_percent() {
     return static_cast<uint32_t>((used * 100ULL) / sd_total_);
 }
 
+bool is_screensaver_enabled() {
+    return ((cfg_.flags & DISPLAY_FLAG_NO_SCREENSAVER) == 0) && (cfg_.gallery_idle_sec > 0);
+}
+
+uint8_t contrast_level_index() {
+    uint8_t best = 0;
+    int best_diff = 1000;
+    for (uint8_t i = 0; i < 5; ++i) {
+        int d = abs(static_cast<int>(cfg_.contrast) - static_cast<int>(kContrastLevels[i]));
+        if (d < best_diff) {
+            best_diff = d;
+            best = i;
+        }
+    }
+    return best;
+}
+
 // ---------------------------------------------------------------------------
 // Config serialization / LittleFS persistence
 // ---------------------------------------------------------------------------
@@ -362,14 +516,14 @@ void default_config() {
     memset(&cfg_, 0, sizeof(cfg_));
     cfg_.version = DISPLAY_CFG_VERSION;
     cfg_.panel = 0;           // SSD1306 by default
-    cfg_.contrast = 0xCF;
-    cfg_.flags = 0;
+    cfg_.contrast = 0xC8;
+    cfg_.flags = 0;           // normal polarity, idle screensaver enabled
     cfg_.gallery_idle_sec = 20;
     cfg_.widget_count = 5;
     set_widget(cfg_.widgets[0], DW_HEADER,        0,  0, 128, 10, 0, 0);
     set_widget(cfg_.widgets[1], DW_STORAGE_BAR,   0, 11, 128, 19, 1, 0);
-    set_widget(cfg_.widgets[2], DW_SPEED_READ,    0, 31,  64, 13, 0, 0);
-    set_widget(cfg_.widgets[3], DW_SPEED_WRITE,  64, 31,  64, 13, 0, 0);
+    set_widget(cfg_.widgets[2], DW_SPEED_READ,    0, 31,  63, 13, 0, 0);
+    set_widget(cfg_.widgets[3], DW_SPEED_WRITE,  65, 31,  63, 13, 0, 0);
     set_widget(cfg_.widgets[4], DW_SPEED_GRAPH,   0, 45, 128, 19, 0, 0);
 }
 
@@ -378,8 +532,8 @@ bool cfg_parse(const uint8_t* d, uint16_t len, Config& out) {
     memset(&out, 0, sizeof(out));
     out.version = d[0];
     out.panel = d[1] ? 1 : 0;
-    out.contrast = d[2] ? d[2] : 0xCF;
-    out.flags = d[3] & 0x01;
+    out.contrast = d[2] ? d[2] : 0xC8;
+    out.flags = d[3] & (DISPLAY_FLAG_INVERT | DISPLAY_FLAG_NO_SCREENSAVER);
     out.gallery_idle_sec = static_cast<uint16_t>(d[4] | (d[5] << 8));
     if (out.gallery_idle_sec > 3600) out.gallery_idle_sec = 3600;
     out.widget_count = d[6] > DISPLAY_MAX_WIDGETS ? DISPLAY_MAX_WIDGETS : d[6];
@@ -404,7 +558,7 @@ uint16_t cfg_serialize(const Config& c, uint8_t* out, uint16_t maxlen) {
     out[0] = DISPLAY_CFG_VERSION;
     out[1] = c.panel;
     out[2] = c.contrast;
-    out[3] = c.flags & 0x01;
+    out[3] = c.flags & (DISPLAY_FLAG_INVERT | DISPLAY_FLAG_NO_SCREENSAVER);
     out[4] = static_cast<uint8_t>(c.gallery_idle_sec & 0xFF);
     out[5] = static_cast<uint8_t>((c.gallery_idle_sec >> 8) & 0xFF);
     out[6] = c.widget_count;
@@ -490,22 +644,23 @@ void panel_apply_contrast() {
 }
 
 void panel_apply_invert() {
-    panel_cmd((cfg_.flags & 0x01) ? 0xA7 : 0xA6);
+    panel_cmd((cfg_.flags & DISPLAY_FLAG_INVERT) ? 0xA7 : 0xA6);
 }
 
 void panel_init() {
     if (!panel_present_) return;
+    uint8_t inv_cmd = static_cast<uint8_t>((cfg_.flags & DISPLAY_FLAG_INVERT) ? 0xA7 : 0xA6);
     uint8_t init_ssd[] = {
         0xAE, 0xD5, 0x80, 0xA8, 0x3F, 0xD3, 0x00, 0x40,
         0x8D, 0x14, 0x20, 0x00, 0xA1, 0xC8, 0xDA, 0x12,
         0x81, cfg_.contrast, 0xD9, 0xF1, 0xDB, 0x40, 0xA4,
-        static_cast<uint8_t>((cfg_.flags & 0x01) ? 0xA7 : 0xA6), 0x2E, 0xAF,
+        inv_cmd, 0x2E, 0xAF,
     };
     uint8_t init_sh1106[] = {
         0xAE, 0xD5, 0x80, 0xA8, 0x3F, 0xD3, 0x00, 0x40,
         0xAD, 0x8B, 0x32, 0xA1, 0xC8, 0xDA, 0x12,
         0x81, cfg_.contrast, 0xD9, 0xF1, 0xDB, 0x40, 0xA4,
-        static_cast<uint8_t>((cfg_.flags & 0x01) ? 0xA7 : 0xA6), 0x2E, 0xAF,
+        inv_cmd, 0x2E, 0xAF,
     };
     panel_type_ = cfg_.panel;
     if (panel_type_ == 1) {
@@ -513,8 +668,6 @@ void panel_init() {
     } else {
         panel_cmds(init_ssd, sizeof(init_ssd));
     }
-    full_flush_needed_ = true;
-    // Clear panel RAM and shadow
     uint8_t zeros[128];
     memset(zeros, 0, sizeof(zeros));
     memset(shadow_, 0, FB_SIZE);
@@ -528,7 +681,6 @@ void panel_init() {
         }
         panel_data(zeros, 128);
     }
-    // After init, mark full flush so the next render populates the panel RAM
     memset(shadow_, 0, FB_SIZE);
     full_flush_needed_ = true;
 }
@@ -536,11 +688,9 @@ void panel_init() {
 void panel_flush_page(uint8_t page, const uint8_t* data) {
     if (!panel_present_) return;
     if (panel_type_ == 1) {
-        // SH1106: 132-column RAM, visible area starts at column 2
         uint8_t c[3] = {static_cast<uint8_t>(0xB0 | page), 0x02, 0x10};
         panel_cmds(c, 3);
     } else {
-        // SSD1306 horizontal addressing: column 0..127, page = page
         uint8_t c[6] = {0x21, 0x00, 0x7F, 0x22, page, page};
         panel_cmds(c, 6);
     }
@@ -563,57 +713,89 @@ void flush_fb(bool force) {
 }
 
 // ---------------------------------------------------------------------------
-// Widget rendering
+// Widget rendering (polished hardware telemetry aesthetics)
 // ---------------------------------------------------------------------------
 void draw_header_widget(const Widget& wg, uint32_t now) {
-    fill_rect(wg.x, wg.y, wg.w, wg.h, 1);
+    fill_round_rect(wg.x, wg.y, wg.w, wg.h, 1);
     int ty = wg.y + (wg.h >= 9 ? (wg.h - 7) / 2 : 0);
-    draw_text(wg.x + 2, ty, "ESP-VAULT", 0, 1);
-    const uint8_t* icon = (vault_state_ >= 2) ? ICON_LOCK : ICON_SD;
-    int ix = wg.x + wg.w - 10;
     int iy = wg.y + (wg.h - 8) / 2;
+
+    if (wg.w >= 48) {
+        draw_icon(wg.x + 3, iy, ICON_SHIELD, 0, 1);
+        draw_text(wg.x + 13, ty, wg.w >= 110 ? "ESP-VAULT" : "VAULT", 0, 1);
+    }
+
+    const uint8_t* st_icon = (vault_state_ >= 2)
+        ? (vault_state_ == 3 ? ICON_UNLOCK : ICON_LOCK)
+        : ICON_SD;
+    int ix = wg.x + wg.w - 11;
     if (wg.w >= 96) {
         const char* st = vault_state_short();
-        // blinking host-activity dot before the state text
-        if (host_connected_ && ((now / 500) & 1) == 0) {
-            int dot_x = wg.x + wg.w - 15 - text_width(st, 1) - 5;
-            fill_rect(dot_x - 1, wg.y + wg.h / 2 - 1, 2, 2, 0);
+        int st_w = text_width(st, 1);
+        // Dark status capsule inside the lit header bar for high visual contrast
+        int pill_w = st_w + 15;
+        int pill_x = wg.x + wg.w - pill_w - 2;
+        if (wg.h >= 10) {
+            fill_round_rect(pill_x, wg.y + 1, pill_w, wg.h - 2, 0);
+            draw_text(pill_x + 3, ty, st, 1, 1);
+            draw_icon(pill_x + pill_w - 10, iy, st_icon, 1, 1);
+        } else {
+            draw_text_align(wg.x, ty, wg.w - 13, st, 0, 1, 2);
+            draw_icon(ix, iy, st_icon, 0, 1);
         }
-        draw_text_align(wg.x, ty, wg.w - 12, st, 0, 1, 2);
-        draw_icon(ix, iy, icon, 0, 1);
+        // Subtle live host-link beacon dot before status capsule
+        if (host_connected_) {
+            int dot_x = pill_x - 5;
+            int cy = wg.y + wg.h / 2;
+            if (((now / 600) & 1) == 0) {
+                fill_rect(dot_x - 1, cy - 1, 3, 3, 0);
+            } else {
+                put_pixel(dot_x, cy, 0);
+            }
+        }
     } else {
-        draw_icon(ix, iy, icon, 0, 1);
+        draw_icon(ix, iy, st_icon, 0, 1);
     }
 }
 
 void draw_storage_bar_widget(const Widget& wg, uint32_t now) {
     if (!sd_present_) {
-        draw_text_align(wg.x, wg.y + (wg.h - 7) / 2, wg.w, "NO SD CARD", 1, 1, 1);
+        draw_round_rect(wg.x, wg.y, wg.w, wg.h, 1);
+        draw_text_align(wg.x, wg.y + (wg.h - 7) / 2, wg.w, "NO MICROSD CARD", 1, 1, 1);
         return;
     }
     uint32_t pct = used_percent();
     int bar_x = wg.x, bar_y = wg.y, bar_w = wg.w, bar_h = wg.h;
     if ((wg.p1 & 1) && wg.h >= 16) {
-        char free_s[12];
+        char free_s[12], pct_s[16];
         fmt_size(sd_total_ > sd_used_ ? sd_total_ - sd_used_ : 0, free_s, sizeof(free_s));
-        char line[40];
-        snprintf(line, sizeof(line), "%u%% USED  %s FREE", static_cast<unsigned>(pct), free_s);
-        draw_text_align(wg.x, wg.y, wg.w, line, 1, 1, 0);
-        bar_y = wg.y + 9;
-        bar_h = wg.h - 9;
+        snprintf(pct_s, sizeof(pct_s), "SD %u%%", static_cast<unsigned>(pct));
+        char right_s[20];
+        snprintf(right_s, sizeof(right_s), "%s FREE", free_s);
+        draw_text(wg.x + 1, wg.y + 1, pct_s, 1, 1);
+        draw_text_align(wg.x, wg.y + 1, wg.w - 1, right_s, 1, 1, 2);
+        bar_y = wg.y + 10;
+        bar_h = wg.h - 10;
     }
-    if (bar_h < 2) bar_h = 2;
-    draw_rect(bar_x, bar_y, bar_w, bar_h, 1);
+    if (bar_h < 3) bar_h = 3;
+    draw_round_rect(bar_x, bar_y, bar_w, bar_h, 1);
     if (bar_h >= 6) {
         int inner_x = bar_x + 2, inner_y = bar_y + 2, inner_w = bar_w - 4, inner_h = bar_h - 4;
         if (inner_w < 1 || inner_h < 1) return;
+        // Subtle 25% / 50% / 75% scale ticks along the empty track
+        for (int q = 1; q <= 3; ++q) {
+            int tx = inner_x + (inner_w * q) / 4;
+            put_pixel(tx, inner_y + inner_h / 2, 1);
+        }
         int fill_w = sd_total_ ? static_cast<int>((static_cast<uint64_t>(inner_w) *
                       (sd_used_ > sd_total_ ? sd_total_ : sd_used_)) / sd_total_) : 0;
         if (fill_w > inner_w) fill_w = inner_w;
-        fill_rect(inner_x, inner_y, fill_w, inner_h, 1);
-        // moving scanline notch inside the filled part
-        if (fill_w > 6 && inner_h >= 2) {
-            uint32_t period = 1800;
+        if (fill_w > 0) {
+            fill_rect(inner_x, inner_y, fill_w, inner_h, 1);
+        }
+        // Smooth animated highlight notch inside filled portion
+        if (fill_w > 8 && inner_h >= 2) {
+            uint32_t period = 2200;
             uint32_t ph = now % period;
             int sx = inner_x + static_cast<int>((static_cast<uint64_t>(ph) * (fill_w - 2)) / period);
             if (sx > inner_x && sx < inner_x + fill_w - 1) {
@@ -675,36 +857,29 @@ void draw_speed_widget(const Widget& wg, bool is_read, uint32_t now) {
     int scale = (wg.p2 >= 1 && wg.w >= 48 && wg.h >= 24) ? 2 : 1;
 
     if (scale == 2) {
-        draw_text(wg.x, wg.y, lbl, 1, 1);
+        draw_small_arrow(wg.x, wg.y + 1, is_read, 1);
+        draw_text(wg.x + 7, wg.y, lbl, 1, 1);
         draw_text(wg.x, wg.y + 9, val, 1, 2);
     } else {
-        draw_text(wg.x, wg.y + 1, lbl, 1, 1);
+        draw_small_arrow(wg.x, wg.y + 1, is_read, 1);
+        draw_text(wg.x + 7, wg.y + 1, lbl, 1, 1);
         draw_text_align(wg.x, wg.y + 1, wg.w, val, 1, 1, 2);
     }
 
-    if (wg.h >= 10) {
+    if (wg.h >= 11) {
         int by = wg.y + wg.h - 3;
         int bw = wg.w;
-        if (bw < 1) return;
-        // 0..200 KB/s scale, plus a tiny floor so idle still shows a dim track
+        if (bw < 2) return;
         int fill = static_cast<int>((static_cast<uint64_t>(bps > 200000UL ? 200000UL : bps) * bw) / 200000UL);
+        for (int i = 0; i < bw; i += 2) put_pixel(wg.x + i, by + 1, 1);
         if (fill > 0) {
             fill_rect(wg.x, by, fill, 3, 1);
-            // animated dark notch moving through the filled part
-            if (fill > 4) {
+            if (fill > 5) {
                 int pos = static_cast<int>((now / 45) % (fill + 4)) - 2;
                 if (pos >= 0 && pos < fill) {
                     draw_vline(wg.x + pos, by, 3, 0);
                 }
             }
-        } else {
-            // dotted idle track
-            for (int i = 0; i < bw; i += 3) put_pixel(wg.x + i, by + 1, 1);
-        }
-        // tiny pulsing cap at the end of the fill
-        if (fill > 2 && ((now / 180) & 1) == 0) {
-            put_pixel(wg.x + fill - 1, by, 1);
-            put_pixel(wg.x + fill - 1, by + 2, 1);
         }
     }
 }
@@ -719,27 +894,36 @@ void draw_vault_state_widget(const Widget& wg, uint32_t now) {
     if (vault_state_ == 3 && ((now / 450) & 1) == 0) {
         int dx = wg.x + 12 + text_width(st, 1) + 3;
         fill_rect(dx, ty + 2, 2, 3, 1);
-    } else if (vault_state_ == 2 && ((now / 900) & 1) == 0) {
-        // subtle blink on the locked icon
-        draw_rect(wg.x, wg.y + (wg.h - 10) / 2, 10, 10, 1);
     }
 }
 
 void draw_speed_graph_widget(const Widget& wg, uint32_t now) {
-    if (hist_count_ == 0 || wg.w < 4 || wg.h < 4) return;
+    if (wg.w < 6 || wg.h < 5) return;
+    int base_y = wg.y + wg.h - 1;
+    int graph_h = wg.h - 2;
+    if (graph_h < 2) graph_h = 2;
+
+    // Subtle telemetry scope corner ticks & baseline
+    put_pixel(wg.x, wg.y, 1);
+    put_pixel(wg.x + 1, wg.y, 1);
+    put_pixel(wg.x, wg.y + 1, 1);
+    put_pixel(wg.x + wg.w - 1, wg.y, 1);
+    put_pixel(wg.x + wg.w - 2, wg.y, 1);
+    put_pixel(wg.x + wg.w - 1, wg.y + 1, 1);
+    for (int xx = wg.x; xx < wg.x + wg.w; xx += 2) put_pixel(xx, base_y, 1);
+    if (wg.h >= 12) {
+        int mid_y = wg.y + wg.h / 2;
+        for (int xx = wg.x + 2; xx < wg.x + wg.w - 2; xx += 6) put_pixel(xx, mid_y, 1);
+    }
+
+    if (hist_count_ == 0) return;
+
     uint32_t max_v = 16384;
     for (int i = 0; i < hist_count_; ++i) {
         if (hist_read_[i] > max_v) max_v = hist_read_[i];
         if (hist_write_[i] > max_v) max_v = hist_write_[i];
     }
-    // round scale up to reduce jitter
     max_v = (max_v + 8191UL) & ~8191UL;
-    int base_y = wg.y + wg.h - 1;
-    int graph_h = wg.h - 2;
-    if (graph_h < 2) graph_h = 2;
-
-    // dotted bottom axis
-    for (int xx = wg.x; xx < wg.x + wg.w; xx += 2) put_pixel(xx, base_y, 1);
 
     // READ history: filled vertical bars
     for (int col = 0; col < wg.w; ++col) {
@@ -766,31 +950,40 @@ void draw_speed_graph_widget(const Widget& wg, uint32_t now) {
         int py = base_y - hh;
         if (have_prev) {
             draw_line(prev_x, prev_y, px, py, 1, true);
-        } else {
+        } else if (hh > 0) {
             xor_pixel(px, py);
         }
         prev_x = px; prev_y = py; have_prev = true;
     }
 
-    // Moving scan line
-    int scan_x = wg.x + static_cast<int>((now / 40) % wg.w);
-    for (int yy = wg.y; yy < base_y; yy += 3) {
-        if (fb_[(yy >> 3) * DISPLAY_WIDTH + scan_x] & (1u << (yy & 7))) {
-            // leave bright pixels alone; only darken background dots
-        } else {
-            put_pixel(scan_x, yy, 1);
+    // Subtle sweep cursor when active
+    if (read_bps_ > 512 || write_bps_ > 512) {
+        int scan_x = wg.x + static_cast<int>((now / 45) % wg.w);
+        for (int yy = wg.y + 1; yy < base_y; yy += 3) {
+            if ((fb_[(yy >> 3) * DISPLAY_WIDTH + scan_x] & (1u << (yy & 7))) == 0) {
+                put_pixel(scan_x, yy, 1);
+            }
         }
+    }
+}
+
+uint8_t bg_fill_pattern(uint8_t mode, int x, int y) {
+    switch (mode % 4) {
+        case 1: return 1;                                    // Solid White (Lit)
+        case 2: return ((x + y) & 1) == 0 ? 1 : 0;           // Checker 50%
+        case 3: return ((x & 1) == 0 && (y & 1) == 0) ? 1 : 0; // Dots 25%
+        default: return 0;                                   // Solid Black (Off)
     }
 }
 
 void draw_gallery_widget(const Widget& wg) {
     if (!gallery_frame_valid_) {
-        draw_text_align(wg.x, wg.y + (wg.h - 7) / 2, wg.w, "NO IMAGES", 1, 1, 1);
+        draw_round_rect(wg.x, wg.y, wg.w, wg.h, 1);
+        draw_text_align(wg.x, wg.y + (wg.h - 7) / 2, wg.w, "NO GIF", 1, 1, 1);
         return;
     }
     int fit = wg.p1 % 3;
     if (fit == 0) {
-        // stretch to widget
         for (int dy = 0; dy < wg.h; ++dy) {
             int sy = (dy * DISPLAY_HEIGHT) / wg.h;
             if (sy > 63) sy = 63;
@@ -802,7 +995,6 @@ void draw_gallery_widget(const Widget& wg) {
             }
         }
     } else if (fit == 1) {
-        // cover: preserve aspect, crop center
         float sx_scale = static_cast<float>(DISPLAY_WIDTH) / static_cast<float>(wg.w);
         float sy_scale = static_cast<float>(DISPLAY_HEIGHT) / static_cast<float>(wg.h);
         float scale = sx_scale > sy_scale ? sx_scale : sy_scale;
@@ -821,22 +1013,28 @@ void draw_gallery_widget(const Widget& wg) {
             }
         }
     } else {
-        // contain: letterboxed
+        // contain: letterboxed with configurable background fill (wg.p2)
         float scale_x = static_cast<float>(wg.w) / DISPLAY_WIDTH;
         float scale_y = static_cast<float>(wg.h) / DISPLAY_HEIGHT;
         float scale = scale_x < scale_y ? scale_x : scale_y;
         int dw = static_cast<int>(DISPLAY_WIDTH * scale);
         int dh = static_cast<int>(DISPLAY_HEIGHT * scale);
+        if (dw < 1) dw = 1;
+        if (dh < 1) dh = 1;
         int ox = (wg.w - dw) / 2;
         int oy = (wg.h - dh) / 2;
-        for (int dy = 0; dy < dh; ++dy) {
-            int sy = (dy * DISPLAY_HEIGHT) / dh;
-            if (sy > 63) sy = 63;
-            for (int dx = 0; dx < dw; ++dx) {
-                int sx = (dx * DISPLAY_WIDTH) / dw;
-                if (sx > 127) sx = 127;
-                uint8_t bit = (gallery_frame_[(sy >> 3) * DISPLAY_WIDTH + sx] >> (sy & 7)) & 1;
-                put_pixel(wg.x + ox + dx, wg.y + oy + dy, bit);
+        for (int dy = 0; dy < wg.h; ++dy) {
+            for (int dx = 0; dx < wg.w; ++dx) {
+                if (dx >= ox && dx < ox + dw && dy >= oy && dy < oy + dh) {
+                    int sx = ((dx - ox) * DISPLAY_WIDTH) / dw;
+                    int sy = ((dy - oy) * DISPLAY_HEIGHT) / dh;
+                    if (sx > 127) sx = 127;
+                    if (sy > 63) sy = 63;
+                    uint8_t bit = (gallery_frame_[(sy >> 3) * DISPLAY_WIDTH + sx] >> (sy & 7)) & 1;
+                    put_pixel(wg.x + dx, wg.y + dy, bit);
+                } else {
+                    put_pixel(wg.x + dx, wg.y + dy, bg_fill_pattern(wg.p2, wg.x + dx, wg.y + dy));
+                }
             }
         }
     }
@@ -852,7 +1050,6 @@ void draw_custom_text_widget(const Widget& wg, uint32_t now) {
     if (tw <= wg.w) {
         draw_text_align(wg.x, ty, wg.w, wg.text, 1, scale, align);
     } else {
-        // marquee scroll (clipped to widget by current clip rect)
         int span = tw + 12 * scale;
         int off = static_cast<int>((now / 30) % span);
         draw_text(wg.x - off, ty, wg.text, 1, scale);
@@ -861,6 +1058,7 @@ void draw_custom_text_widget(const Widget& wg, uint32_t now) {
 }
 
 void draw_space_ring_widget(const Widget& wg, uint32_t now) {
+    (void)now;
     int cx = wg.x + wg.w / 2;
     int cy = wg.y + wg.h / 2;
     int r = (wg.w < wg.h ? wg.w : wg.h) / 2 - 2;
@@ -873,13 +1071,13 @@ void draw_space_ring_widget(const Widget& wg, uint32_t now) {
     }
     float frac = sd_present_ ? static_cast<float>(used_percent()) / 100.0f : 0.0f;
     if (frac > 1.0f) frac = 1.0f;
-    int thick = r >= 20 ? 3 : 2;
+    int thick = r >= 18 ? 3 : 2;
     int steps = r * 8;
     for (int i = 0; i < steps; ++i) {
         float a = -1.5707963f + 6.2831853f * static_cast<float>(i) / static_cast<float>(steps);
         float ca = cosf(a), sa = sinf(a);
         bool active = (static_cast<float>(i) / static_cast<float>(steps) <= frac);
-        if (!active && (i & 1)) continue; // stippled background arc
+        if (!active && (i & 1)) continue;
         for (int d = 0; d < thick; ++d) {
             int rr = r - d;
             put_pixel(cx + static_cast<int>(lroundf(ca * rr)),
@@ -898,7 +1096,7 @@ void draw_space_ring_widget(const Widget& wg, uint32_t now) {
 
 void draw_system_info_widget(const Widget& wg, uint32_t now) {
     if (wg.p1 % 2 == 0) {
-        draw_text(wg.x, wg.y, "FW 2.4.0", 1, 1);
+        draw_text(wg.x, wg.y, "FW 2.4.2", 1, 1);
         if (wg.h >= 16) {
             draw_text(wg.x, wg.y + 9, host_connected_ ? "HOST ONLINE" : "HOST OFFLINE", 1, 1);
         }
@@ -917,10 +1115,11 @@ void draw_system_info_widget(const Widget& wg, uint32_t now) {
 }
 
 void draw_big_value_widget(const Widget& wg, uint32_t now) {
+    (void)now;
     char val[16];
     switch (wg.p1 % 4) {
         case 0:
-            if (sd_present_) snprintf(val, sizeof(val), "%u%%", static_cast<unsigned>(used_percent()));
+            if (sd_present_) snprintf(val, sizeof(val), "%u%%", static_cast<unsigned>(100UL - used_percent()));
             else snprintf(val, sizeof(val), "--");
             break;
         case 1:
@@ -970,83 +1169,376 @@ bool dashboard_has_gallery_widget() {
     return false;
 }
 
-void render_dashboard(uint32_t now) {
+void render_toast_overlay(uint32_t now) {
+    if (toast_until_ms_ == 0 || static_cast<int32_t>(toast_until_ms_ - now) <= 0) {
+        toast_until_ms_ = 0;
+        return;
+    }
+    int box_w = 114;
+    int box_h = toast_sub_[0] != '\0' ? 36 : 26;
+    int bx = (DISPLAY_WIDTH - box_w) / 2;
+    int by = (DISPLAY_HEIGHT - box_h) / 2;
+    // Clear dark margin around modal card so it pops cleanly over any dashboard
+    fill_round_rect(bx - 2, by - 2, box_w + 4, box_h + 4, 0);
+    draw_round_rect(bx, by, box_w, box_h, 1);
+    draw_round_rect(bx + 2, by + 2, box_w - 4, box_h - 4, 1);
+
+    int content_y = toast_sub_[0] != '\0' ? (by + 7) : (by + (box_h - 8) / 2);
+    int tw = text_width(toast_title_, 1);
+    int total_w = 11 + tw;
+    int sx = bx + (box_w - total_w) / 2;
+    draw_icon(sx, content_y, toast_icon_, 1, 1);
+    draw_text(sx + 11, content_y + 1, toast_title_, 1, 1);
+    if (toast_sub_[0] != '\0') {
+        draw_text_align(bx + 4, by + 21, box_w - 8, toast_sub_, 1, 1, 1);
+    }
+}
+
+void render_dashboard(uint32_t now, bool include_toast = true) {
     clear_fb();
     reset_clip();
     if (cfg_.widget_count == 0) {
-        draw_text_align(0, 10, DISPLAY_WIDTH, "ESP-VAULT", 1, 2, 1);
+        draw_round_rect(2, 2, DISPLAY_WIDTH - 4, DISPLAY_HEIGHT - 4, 1);
+        draw_text_align(0, 11, DISPLAY_WIDTH, "ESP-VAULT", 1, 2, 1);
         char free_s[16];
         fmt_size(sd_total_ > sd_used_ ? sd_total_ - sd_used_ : 0, free_s, sizeof(free_s));
         char line[32];
-        snprintf(line, sizeof(line), "FREE %s", free_s);
+        snprintf(line, sizeof(line), "%s  •  FREE %s", vault_state_short(), free_s);
         draw_text_align(0, 34, DISPLAY_WIDTH, line, 1, 1, 1);
         draw_text_align(0, 48, DISPLAY_WIDTH, host_connected_ ? "HOST ONLINE" : "HOST OFFLINE", 1, 1, 1);
-        return;
+    } else {
+        for (int i = 0; i < cfg_.widget_count; ++i) {
+            draw_widget(cfg_.widgets[i], now);
+        }
     }
-    for (int i = 0; i < cfg_.widget_count; ++i) {
-        draw_widget(cfg_.widgets[i], now);
+    if (include_toast) {
+        render_toast_overlay(now);
     }
 }
 
 // ---------------------------------------------------------------------------
-// Menu rendering
+// Menu & Value Bar Page rendering
 // ---------------------------------------------------------------------------
 void menu_value(uint8_t idx, char* out, size_t n) {
     out[0] = '\0';
     switch (idx) {
-        case 0:
-            snprintf(out, n, "%u", static_cast<unsigned>(asset_count_));
+        case 0: // Gallery
+            if (asset_count_ == 0) snprintf(out, n, "NONE");
+            else snprintf(out, n, "%u GIF", static_cast<unsigned>(asset_count_));
             break;
-        case 3:
-            snprintf(out, n, "%u%%", static_cast<unsigned>((static_cast<uint32_t>(cfg_.contrast) * 100UL) / 255UL));
+        case 1: { // Logs
+            uint8_t errs = BoardLog::recent_error_count();
+            uint8_t total = BoardLog::recent_count();
+            if (errs > 0) snprintf(out, n, "%u ERR", static_cast<unsigned>(errs));
+            else if (total == 0) snprintf(out, n, "EMPTY");
+            else snprintf(out, n, "%u", static_cast<unsigned>(total));
             break;
-        case 5:
-            snprintf(out, n, cfg_.panel ? "SH1106" : "SSD1306");
+        }
+        case 2: // Lock Vault
+            snprintf(out, n, vault_state_ == 3 ? "LOCK" : "SAFE");
+            break;
+        case 3: // Screensaver
+            if (is_screensaver_enabled()) {
+                snprintf(out, n, "ON %us", static_cast<unsigned>(cfg_.gallery_idle_sec));
+            } else {
+                snprintf(out, n, "OFF");
+            }
+            break;
+        case 4: // Contrast
+            snprintf(out, n, "%u%%", static_cast<unsigned>((contrast_level_index() + 1) * 20));
+            break;
+        case 5: // LED Bright
+            snprintf(out, n, "%u%%", static_cast<unsigned>((Ws2812Strip::brightness_index() + 1) * 20));
+            break;
+        case 6: // Panel Type
+            snprintf(out, n, cfg_.panel ? "SH1106" : "1306");
+            break;
+        case 7: // Flash Mode
+            snprintf(out, n, "OTA");
             break;
         default:
             break;
     }
 }
 
+void draw_timeout_line(uint32_t now, uint32_t timeout_ms) {
+    uint32_t elapsed = now - last_menu_input_ms_;
+    if (elapsed >= timeout_ms) return;
+    int rem_w = static_cast<int>(((timeout_ms - elapsed) * DISPLAY_WIDTH) / timeout_ms);
+    if (rem_w > 0) {
+        for (int x = 0; x < DISPLAY_WIDTH; x += 3) put_pixel(x, 11, 1);
+        draw_hline(0, 11, rem_w, 1);
+    }
+}
+
 void render_menu(uint32_t now) {
     clear_fb();
     reset_clip();
-    fill_rect(0, 0, DISPLAY_WIDTH, 10, 1);
-    draw_text(2, 2, "MENU", 0, 1);
-    draw_text_align(0, 2, DISPLAY_WIDTH - 3, "1S=OK", 0, 1, 2);
+
+    // Rounded header bar
+    fill_round_rect(0, 0, DISPLAY_WIDTH, 10, 1);
+    draw_icon(3, 1, ICON_GEAR, 0, 1);
+    char hdr_left[20];
+    snprintf(hdr_left, sizeof(hdr_left), "MENU %u/%u",
+             static_cast<unsigned>(menu_index_ + 1), static_cast<unsigned>(MENU_COUNT));
+    draw_text(13, 2, hdr_left, 0, 1);
+
+    // Live hold-to-confirm progress feedback
+    uint32_t held_ms = 0;
+    bool holding = LockButton::is_pressed_hold_ms(&held_ms) && held_ms >= 110;
+    if (holding) {
+        draw_text_align(0, 2, DISPLAY_WIDTH - 3, "HOLD...", 0, 1, 2);
+    } else {
+        draw_text_align(0, 2, DISPLAY_WIDTH - 3, "HOLD:OK", 0, 1, 2);
+    }
+
+    draw_timeout_line(now, MENU_TIMEOUT_MS);
 
     uint32_t since = now - menu_opened_ms_;
-    int slide = 0;
-    if (since < 180) {
-        slide = static_cast<int>(20 * (180 - since) / 180);
-    }
+    int slide = (since < 140) ? static_cast<int>(14 * (140 - since) / 140) : 0;
+
+    // 4 spacious 12px rows (y = 14, 26, 38, 50) + right scrollbar at x = 125..127
+    const int row_w = DISPLAY_WIDTH - 6;
     for (uint8_t r = 0; r < MENU_VISIBLE_ROWS; ++r) {
         uint8_t idx = menu_scroll_ + r;
         if (idx >= MENU_COUNT) break;
-        int y = 12 + r * 10;
+        int y = 14 + r * 12;
         bool sel = (idx == menu_index_);
         int ox = slide;
+
         if (sel) {
-            fill_rect(1 + ox, y, DISPLAY_WIDTH - 2, 9, 1);
-            // animated bouncing selection arrow
-            int bounce = static_cast<int>((sinf(static_cast<float>(now % 900) * 0.0069813f) + 1.0f) * 1.2f);
-            draw_triangle(4 + ox + bounce, y + 4, true, 0);
-            draw_text(10 + ox, y + 1, kMenuLabels[idx], 0, 1);
+            fill_round_rect(ox, y, row_w, 11, 1);
+            // If user is currently holding the button, invert-wipe a progress bar across the row
+            if (holding) {
+                int hw = static_cast<int>((static_cast<uint64_t>(held_ms) * (row_w - 4)) / MENU_HOLD_TARGET_MS);
+                if (hw > row_w - 4) hw = row_w - 4;
+                if (hw > 0) {
+                    draw_hline(ox + 2, y + 9, hw, 0);
+                }
+            }
+            draw_icon(ox + 3, y + 1, kMenuIcons[idx], 0, 1);
+            draw_text(ox + 14, y + 2, kMenuLabels[idx], 0, 1);
         } else {
-            draw_text(10 + ox, y + 1, kMenuLabels[idx], 1, 1);
+            draw_icon(ox + 3, y + 1, kMenuIcons[idx], 1, 1);
+            draw_text(ox + 14, y + 2, kMenuLabels[idx], 1, 1);
         }
+
         char val[16];
         menu_value(idx, val, sizeof(val));
         if (val[0] != '\0') {
-            draw_text_align(2 + ox, y + 1, DISPLAY_WIDTH - 6, val, sel ? 0 : 1, 1, 2);
+            int vw = text_width(val, 1);
+            int vx = ox + row_w - vw - 4;
+            if (sel) {
+                fill_round_rect(vx - 2, y + 1, vw + 5, 9, 0);
+                draw_text(vx + 1, y + 2, val, 1, 1);
+            } else {
+                draw_text(vx, y + 2, val, 1, 1);
+            }
         }
     }
-    if (menu_scroll_ > 0) {
-        // small up indicator near right edge of title bar
-        draw_triangle(DISPLAY_WIDTH - 4, 3, false, 0);
+
+    // Proportional scrollbar track on far right (x = 125..127, y = 14..61)
+    int sb_y = 14, sb_h = 47;
+    for (int yy = sb_y; yy < sb_y + sb_h; yy += 2) put_pixel(126, yy, 1);
+    int thumb_h = (sb_h * MENU_VISIBLE_ROWS) / MENU_COUNT;
+    if (thumb_h < 8) thumb_h = 8;
+    int max_scroll = MENU_COUNT - MENU_VISIBLE_ROWS;
+    int thumb_y = sb_y + (max_scroll > 0 ? ((sb_h - thumb_h) * menu_scroll_) / max_scroll : 0);
+    fill_rect(125, thumb_y, 3, thumb_h, 1);
+}
+
+void render_value_adjust(uint32_t now) {
+    clear_fb();
+    reset_clip();
+
+    const bool is_contrast = (adjust_target_ == AdjustTarget::Contrast);
+    const uint8_t level_idx = is_contrast ? contrast_level_index() : Ws2812Strip::brightness_index();
+    const uint8_t level_num = static_cast<uint8_t>(level_idx + 1); // 1..5
+    const uint8_t pct = static_cast<uint8_t>(level_num * 20);
+    const float target_frac = static_cast<float>(level_num) / 5.0f;
+
+    // Smooth bar interpolation
+    float diff = target_frac - adjust_anim_frac_;
+    if (fabsf(diff) < 0.01f) {
+        adjust_anim_frac_ = target_frac;
+    } else {
+        adjust_anim_frac_ += diff * 0.38f;
     }
-    if (menu_scroll_ + MENU_VISIBLE_ROWS < MENU_COUNT) {
-        draw_triangle(DISPLAY_WIDTH - 4, DISPLAY_HEIGHT - 4, true, 1);
+
+    // Header
+    fill_round_rect(0, 0, DISPLAY_WIDTH, 10, 1);
+    draw_icon(3, 1, is_contrast ? ICON_CONTRAST : ICON_LED, 0, 1);
+    draw_text(13, 2, is_contrast ? "OLED CONTRAST" : "LED BRIGHTNESS", 0, 1);
+    draw_timeout_line(now, MENU_TIMEOUT_MS);
+
+    // Large percentage + level badge
+    char pct_str[12];
+    snprintf(pct_str, sizeof(pct_str), "%u%%", static_cast<unsigned>(pct));
+    draw_text(8, 16, pct_str, 1, 2);
+
+    char lvl_str[16];
+    snprintf(lvl_str, sizeof(lvl_str), "LVL %u/5", static_cast<unsigned>(level_num));
+    int lw = text_width(lvl_str, 1);
+    int pill_w = lw + 10;
+    int pill_x = DISPLAY_WIDTH - pill_w - 8;
+    draw_round_rect(pill_x, 18, pill_w, 11, 1);
+    draw_text(pill_x + 5, 20, lvl_str, 1, 1);
+
+    // Sleek 5-segment progress bar inside rounded capsule (y = 34..49)
+    int bx = 6, by = 34, bw = 116, bh = 15;
+    draw_round_rect(bx, by, bw, bh, 1);
+
+    int inner_x = bx + 3;
+    int inner_y = by + 3;
+    int inner_w = bw - 6; // 110px -> 5 segments * 20px + 4 * 2px gaps = 108px (+1px margin)
+    int inner_h = bh - 6; // 9px
+    int seg_gap = 2;
+    int seg_w = (inner_w - 4 * seg_gap) / 5; // 20px
+    int start_x = inner_x + (inner_w - (5 * seg_w + 4 * seg_gap)) / 2;
+    int anim_px = static_cast<int>(adjust_anim_frac_ * static_cast<float>(5 * seg_w) + 0.5f);
+
+    int consumed = 0;
+    for (int s = 0; s < 5; ++s) {
+        int sx = start_x + s * (seg_w + seg_gap);
+        // Subtle outline / stipple for empty segment
+        for (int xx = sx + 1; xx < sx + seg_w - 1; xx += 2) {
+            put_pixel(xx, inner_y, 1);
+            put_pixel(xx, inner_y + inner_h - 1, 1);
+        }
+        put_pixel(sx, inner_y + inner_h / 2, 1);
+        put_pixel(sx + seg_w - 1, inner_y + inner_h / 2, 1);
+
+        int seg_fill = anim_px - consumed;
+        if (seg_fill > seg_w) seg_fill = seg_w;
+        if (seg_fill > 0) {
+            fill_round_rect(sx, inner_y, seg_fill, inner_h, 1);
+        }
+        consumed += seg_w;
+    }
+
+    // Bottom hint strip (with hold-to-back progress indicator)
+    uint32_t held_ms = 0;
+    bool holding = LockButton::is_pressed_hold_ms(&held_ms) && held_ms >= 110;
+    if (holding) {
+        int hw = static_cast<int>((static_cast<uint64_t>(held_ms) * 116ULL) / MENU_HOLD_TARGET_MS);
+        if (hw > 116) hw = 116;
+        draw_text_align(0, 53, DISPLAY_WIDTH, "RETURNING TO MENU...", 1, 1, 1);
+        draw_hline(6, 62, hw, 1);
+    } else {
+        draw_text(6, 54, "TAP: +20%", 1, 1);
+        draw_text_align(0, 54, DISPLAY_WIDTH - 6, "HOLD: BACK", 1, 1, 2);
+    }
+}
+
+void render_logs(uint32_t now) {
+    clear_fb();
+    reset_clip();
+
+    uint8_t count = BoardLog::recent_count();
+    if (count > 0 && log_cursor_ >= count) {
+        log_cursor_ = 0;
+    }
+
+    // Header
+    fill_round_rect(0, 0, DISPLAY_WIDTH, 10, 1);
+    draw_icon(3, 1, ICON_LOG, 0, 1);
+    char hdr[20];
+    if (count > 0) {
+        snprintf(hdr, sizeof(hdr), "LOGS %u/%u",
+                 static_cast<unsigned>(log_cursor_ + 1), static_cast<unsigned>(count));
+    } else {
+        snprintf(hdr, sizeof(hdr), "LOGS 0/0");
+    }
+    draw_text(13, 2, hdr, 0, 1);
+
+    BoardLogEntry entry;
+    bool have_entry = (count > 0) && BoardLog::get_recent(log_cursor_, entry);
+    if (have_entry) {
+        char ts_str[16];
+        fmt_log_time(entry, ts_str, sizeof(ts_str));
+        draw_text_align(0, 2, DISPLAY_WIDTH - 3, ts_str, 0, 1, 2);
+    }
+    draw_timeout_line(now, LOGS_TIMEOUT_MS);
+
+    if (!have_entry) {
+        draw_round_rect(12, 20, DISPLAY_WIDTH - 24, 24, 1);
+        draw_text_align(0, 28, DISPLAY_WIDTH, "NO LOGS YET", 1, 1, 1);
+    } else {
+        // Tag badge + error indicator
+        char tag_lbl[16];
+        if (entry.is_error) {
+            snprintf(tag_lbl, sizeof(tag_lbl), "! %s", entry.tag);
+            int bw = text_width(tag_lbl, 1) + 6;
+            fill_round_rect(2, 14, bw, 10, 1);
+            draw_text(5, 16, tag_lbl, 0, 1);
+            draw_text_align(0, 16, DISPLAY_WIDTH - 8, "ERROR", 1, 1, 2);
+        } else {
+            snprintf(tag_lbl, sizeof(tag_lbl), "%s", entry.tag);
+            int bw = text_width(tag_lbl, 1) + 6;
+            draw_round_rect(2, 14, bw, 10, 1);
+            draw_text(5, 16, tag_lbl, 1, 1);
+        }
+
+        // Wrapped message body (up to 3 crisp lines = ~60 chars)
+        draw_wrapped_text(2, 26, DISPLAY_WIDTH - 9, 3, entry.msg, 1);
+
+        // Proportional scrollbar on far right when multiple logs exist
+        if (count > 1) {
+            int sb_y = 14, sb_h = 37;
+            for (int yy = sb_y; yy < sb_y + sb_h; yy += 2) put_pixel(126, yy, 1);
+            int thumb_h = sb_h / count;
+            if (thumb_h < 6) thumb_h = 6;
+            int thumb_y = sb_y + ((sb_h - thumb_h) * log_cursor_) / (count - 1);
+            fill_rect(125, thumb_y, 3, thumb_h, 1);
+        }
+    }
+
+    // Bottom hint strip (with hold-to-exit progress indicator)
+    uint32_t held_ms = 0;
+    bool holding = LockButton::is_pressed_hold_ms(&held_ms) && held_ms >= 110;
+    if (holding) {
+        int hw = static_cast<int>((static_cast<uint64_t>(held_ms) * 116ULL) / MENU_HOLD_TARGET_MS);
+        if (hw > 116) hw = 116;
+        draw_text_align(0, 53, DISPLAY_WIDTH, "EXITING LOGS...", 1, 1, 1);
+        draw_hline(6, 62, hw, 1);
+    } else {
+        draw_hline(2, 52, DISPLAY_WIDTH - 4, 1);
+        draw_text(3, 55, "TAP: NEXT", 1, 1);
+        draw_text_align(0, 55, DISPLAY_WIDTH - 3, "HOLD: EXIT", 1, 1, 2);
+    }
+}
+
+void render_error_alert(uint32_t now) {
+    clear_fb();
+    reset_clip();
+
+    // Crisp outer modal frame
+    draw_round_rect(0, 0, DISPLAY_WIDTH, DISPLAY_HEIGHT, 1);
+
+    // Inverted alert header with subtle blinking warning icon
+    fill_round_rect(2, 2, DISPLAY_WIDTH - 4, 11, 1);
+    if (((now / 450) & 1) == 0) {
+        draw_icon(5, 3, ICON_ALERT, 0, 1);
+    }
+    char hdr[22];
+    if (err_tag_[0] != '\0') {
+        snprintf(hdr, sizeof(hdr), "ERROR: %s", err_tag_);
+    } else {
+        snprintf(hdr, sizeof(hdr), "DEVICE ERROR");
+    }
+    draw_text(16, 4, hdr, 0, 1);
+
+    // Full wrapped error log message (up to 4 lines x 20 chars = 80 chars)
+    draw_wrapped_text(4, 16, DISPLAY_WIDTH - 8, 4, err_msg_, 1);
+
+    // Bottom dismiss prompt bar (stays until user presses the button)
+    draw_hline(3, 52, DISPLAY_WIDTH - 6, 1);
+    bool blink = ((now / 650) & 1) == 0;
+    if (blink) {
+        fill_round_rect(8, 54, DISPLAY_WIDTH - 16, 9, 1);
+        draw_text_align(0, 55, DISPLAY_WIDTH, "PRESS BUTTON: OK", 0, 1, 1);
+    } else {
+        draw_text_align(0, 55, DISPLAY_WIDTH, "PRESS BUTTON: OK", 1, 1, 1);
     }
 }
 
@@ -1058,47 +1550,39 @@ void render_boot(uint32_t now) {
     reset_clip();
     uint32_t el = now - boot_start_ms_;
     if (el > BOOT_ANIM_MS) el = BOOT_ANIM_MS;
-    // Phase 1: lock icon reveals top-down over ~380 ms
-    float icon_p = static_cast<float>(el) / 380.0f;
+
+    float icon_p = static_cast<float>(el) / 360.0f;
     if (icon_p > 1.0f) icon_p = 1.0f;
     int reveal_h = static_cast<int>(24.0f * icon_p);
     if (reveal_h > 0) {
-        set_clip(52, 5, 24, reveal_h);
-        draw_icon(52, 5, ICON_LOCK, 1, 3);
+        set_clip(52, 4, 24, reveal_h);
+        draw_icon(52, 4, ICON_SHIELD, 1, 3);
         reset_clip();
     }
-    // Phase 2: typewriter title
+
     const char* title = "ESP-VAULT";
     int chars = 0;
-    if (el > 220) {
-        chars = static_cast<int>((el - 220) / 45);
+    if (el > 200) {
+        chars = static_cast<int>((el - 200) / 42);
         if (chars > 9) chars = 9;
     }
     int tx = (DISPLAY_WIDTH - text_width(title, 2)) / 2;
     for (int i = 0; i < chars; ++i) {
-        draw_char(tx + i * 12, 35, title[i], 1, 2);
+        draw_char(tx + i * 12, 33, title[i], 1, 2);
     }
-    // blinking cursor while typing
     if (chars < 9 && ((now / 140) & 1) == 0) {
-        fill_rect(tx + chars * 12, 36, 10, 12, 1);
+        fill_rect(tx + chars * 12, 34, 10, 12, 1);
     }
-    // Phase 3: subtitle and animated loading bar
-    if (el > 700) {
-        const char* sub = "HARDWARE CRYPTO SD";
-        int sx = (DISPLAY_WIDTH - text_width(sub, 1)) / 2;
-        draw_text(sx, 53, sub, 1, 1);
+    if (el > 660) {
+        const char* sub = "HARDWARE CRYPTO VAULT";
+        draw_text_align(0, 51, DISPLAY_WIDTH, sub, 1, 1, 1);
     }
-    if (el > 820) {
-        // caterpillar loader
-        int bar_x = 32, bar_w = 64, bar_y = 62;
-        draw_hline(bar_x, bar_y, bar_w, 1);
-        int seg = static_cast<int>(el / 55) % (bar_w + 20) - 10;
-        int x0 = seg < 0 ? 0 : seg;
-        int x1 = seg + 14;
-        if (x1 > bar_w) x1 = bar_w;
-        for (int i = x0; i < x1; ++i) {
-            fill_rect(bar_x + i, bar_y - 1, 1, 3, 1);
-        }
+    if (el > 780) {
+        int bar_x = 28, bar_w = 72, bar_y = 61;
+        for (int i = 0; i < bar_w; i += 2) put_pixel(bar_x + i, bar_y, 1);
+        int fill = static_cast<int>(((el - 780) * bar_w) / (BOOT_ANIM_MS - 780));
+        if (fill > bar_w) fill = bar_w;
+        fill_rect(bar_x, bar_y - 1, fill, 3, 1);
     }
 }
 
@@ -1108,9 +1592,9 @@ void render_boot(uint32_t now) {
 void render_flash(uint32_t now) {
     clear_fb();
     reset_clip();
-    fill_rect(0, 0, DISPLAY_WIDTH, 10, 1);
-    draw_text(2, 2, "FLASH MODE", 0, 1);
-    // blinking bolt icon on the right of the header
+    fill_round_rect(0, 0, DISPLAY_WIDTH, 10, 1);
+    draw_icon(3, 1, ICON_BOLT, 0, 1);
+    draw_text(13, 2, "USB OTA FLASH", 0, 1);
     if ((now / 400) & 1) {
         draw_icon(DISPLAY_WIDTH - 11, 1, ICON_BOLT, 0, 1);
     }
@@ -1121,11 +1605,10 @@ void render_flash(uint32_t now) {
         draw_icon(6, 16, ICON_BOLT, 1, 3);
         char line[24];
         snprintf(line, sizeof(line), "%u%%", static_cast<unsigned>(pct));
-        draw_text_align(34, 14, 90, "UPLOADING", 1, 1, 0);
-        draw_text_align(34, 26, 90, line, 1, 3, 0);
-        // striped progress bar
-        int bx = 4, by = 52, bw = 120, bh = 8;
-        draw_rect(bx, by, bw, bh, 1);
+        draw_text_align(34, 14, 90, "WRITING FLASH", 1, 1, 0);
+        draw_text_align(34, 25, 90, line, 1, 3, 0);
+        int bx = 4, by = 51, bw = 120, bh = 10;
+        draw_round_rect(bx, by, bw, bh, 1);
         int fill = static_cast<int>((static_cast<uint64_t>(bw - 4) * pct) / 100UL);
         for (int xx = 0; xx < fill; ++xx) {
             if (((xx + static_cast<int>(now / 60)) % 6) < 4) {
@@ -1133,13 +1616,10 @@ void render_flash(uint32_t now) {
             }
         }
     } else {
-        // idle waiting animation: bouncing chevrons around a big bolt
         int bounce = static_cast<int>((sinf(static_cast<float>(now % 1200) * 0.0052359f) + 1.0f) * 2.0f);
         draw_icon(52, 14 - bounce / 2, ICON_BOLT, 1, 3);
-        draw_text_align(0, 42, DISPLAY_WIDTH, "WAITING FOR HOST", 1, 1, 1);
-        const char* hint = "esp-vault flash";
-        draw_text_align(0, 53, DISPLAY_WIDTH, hint, 1, 1, 1);
-        // animated sweep bar at the bottom
+        draw_text_align(0, 41, DISPLAY_WIDTH, "READY FOR FIRMWARE", 1, 1, 1);
+        draw_text_align(0, 52, DISPLAY_WIDTH, "TAP BUTTON TO CANCEL", 1, 1, 1);
         int bar_x = 20, bar_w = 88, bar_y = 62;
         for (int i = 0; i < bar_w; i += 4) put_pixel(bar_x + i, bar_y, 1);
         int p = static_cast<int>((now / 12) % (bar_w + 12)) - 6;
@@ -1159,7 +1639,8 @@ void render_gallery_full() {
     if (gallery_frame_valid_) {
         memcpy(fb_, gallery_frame_, FB_SIZE);
     } else {
-        draw_text_align(0, 28, DISPLAY_WIDTH, "NO IMAGES", 1, 1, 1);
+        draw_round_rect(8, 16, DISPLAY_WIDTH - 16, 32, 1);
+        draw_text_align(0, 28, DISPLAY_WIDTH, "NO GALLERY GIFS", 1, 1, 1);
     }
 }
 
@@ -1178,7 +1659,7 @@ void close_gallery_file() {
 bool open_gallery_asset(int idx) {
     close_gallery_file();
     if (idx < 0 || idx >= asset_count_) return false;
-    char path[48];
+    char path[64];
     snprintf(path, sizeof(path), "/gallery/%s", assets_[idx].name);
     File f = LittleFS.open(path, "r");
     if (!f) return false;
@@ -1242,9 +1723,7 @@ void gallery_step(uint32_t now, bool force) {
         if (next_frame >= gallery_frames_) {
             if (static_cast<uint32_t>(now - gallery_asset_start_ms_) >= dur && asset_count_ > 1) {
                 int next_asset = (gallery_asset_idx_ + 1) % asset_count_;
-                if (open_gallery_asset(next_asset)) {
-                    // loaded asset 0 frame below
-                }
+                open_gallery_asset(next_asset);
             } else {
                 gallery_cur_frame_ = 0;
             }
@@ -1269,7 +1748,9 @@ void refresh_assets_impl() {
     File e = dir.openNextFile();
     while (e && asset_count_ < DISPLAY_MAX_ASSETS) {
         if (!e.isDirectory()) {
-            String n = e.name();
+            String raw_name = e.name();
+            int slash = raw_name.lastIndexOf('/');
+            String n = (slash >= 0) ? raw_name.substring(slash + 1) : raw_name;
             if (n.endsWith(".evg") && n.length() > 4 && n.length() <= 31) {
                 uint8_t hdr[GALLERY_HEADER_SIZE];
                 if (e.seek(0) && e.read(hdr, GALLERY_HEADER_SIZE) == GALLERY_HEADER_SIZE &&
@@ -1307,7 +1788,6 @@ bool valid_asset_name(const uint8_t* name, uint16_t len) {
     }
     if (name[0] == '.') return false;
     if (name[len - 4] != '.' || name[len - 3] != 'e' || name[len - 2] != 'v' || name[len - 1] != 'g') return false;
-    // reject ".."
     for (uint16_t i = 0; i + 1 < len; ++i) {
         if (name[i] == '.' && name[i + 1] == '.') return false;
     }
@@ -1315,18 +1795,22 @@ bool valid_asset_name(const uint8_t* name, uint16_t len) {
 }
 
 void cycle_contrast() {
-    uint8_t next = kContrastLevels[0];
-    bool found = false;
-    for (size_t i = 0; i < sizeof(kContrastLevels); ++i) {
-        if (kContrastLevels[i] > cfg_.contrast) {
-            next = kContrastLevels[i];
-            found = true;
-            break;
-        }
-    }
-    if (!found) next = kContrastLevels[0];
-    cfg_.contrast = next;
+    uint8_t next_idx = static_cast<uint8_t>((contrast_level_index() + 1) % 5);
+    cfg_.contrast = kContrastLevels[next_idx];
     panel_apply_contrast();
+    save_config();
+    dirty_ = true;
+}
+
+void toggle_screensaver_setting() {
+    if (cfg_.flags & DISPLAY_FLAG_NO_SCREENSAVER) {
+        cfg_.flags &= static_cast<uint8_t>(~DISPLAY_FLAG_NO_SCREENSAVER);
+        if (cfg_.gallery_idle_sec == 0) {
+            cfg_.gallery_idle_sec = 20;
+        }
+    } else {
+        cfg_.flags |= DISPLAY_FLAG_NO_SCREENSAVER;
+    }
     save_config();
     dirty_ = true;
 }
@@ -1343,6 +1827,18 @@ void ensure_menu_scroll() {
     if (menu_index_ >= menu_scroll_ + MENU_VISIBLE_ROWS) {
         menu_scroll_ = static_cast<uint8_t>(menu_index_ - (MENU_VISIBLE_ROWS - 1));
     }
+}
+
+void open_value_adjust_page(AdjustTarget target, uint32_t now) {
+    adjust_target_ = target;
+    uint8_t idx = (target == AdjustTarget::Contrast)
+        ? contrast_level_index()
+        : Ws2812Strip::brightness_index();
+    adjust_anim_frac_ = static_cast<float>(idx + 1) / 5.0f;
+    mode_ = Mode::ValueAdjust;
+    last_menu_input_ms_ = now;
+    last_activity_ms_ = now;
+    dirty_ = true;
 }
 
 void sample_speeds(uint32_t now) {
@@ -1376,12 +1872,18 @@ void render_current(uint32_t now) {
         render_boot(now);
     } else if (flash_screen_) {
         render_flash(now);
+    } else if (mode_ == Mode::ErrorAlert) {
+        render_error_alert(now);
     } else if (mode_ == Mode::Menu) {
         render_menu(now);
+    } else if (mode_ == Mode::ValueAdjust) {
+        render_value_adjust(now);
+    } else if (mode_ == Mode::Logs) {
+        render_logs(now);
     } else if (mode_ == Mode::Gallery) {
         render_gallery_full();
     } else {
-        render_dashboard(now);
+        render_dashboard(now, true);
     }
 }
 
@@ -1396,6 +1898,7 @@ void Display::init() {
     hist_head_ = 0;
     hist_count_ = 0;
     default_config();
+    // Allow up to 8 concurrent open files so active slideshow + VFS existence checks never collide
     fs_ok_ = LittleFS.begin(true, "/littlefs", 4, "spiffs");
     if (fs_ok_) {
         LittleFS.mkdir("/display");
@@ -1422,14 +1925,21 @@ void Display::init() {
     boot_active_ = true;
     boot_start_ms_ = millis();
     last_activity_ms_ = boot_start_ms_;
+    last_menu_input_ms_ = boot_start_ms_;
     last_speed_ms_ = 0;
     last_render_ms_ = 0;
     last_tick_ms_ = boot_start_ms_;
+    toast_until_ms_ = 0;
+    err_pending_ = false;
+    err_tag_[0] = '\0';
+    err_msg_[0] = '\0';
+    log_cursor_ = 0;
+    BoardLog::set_error_hook(Display::show_error_log);
     dirty_ = true;
     full_flush_needed_ = true;
 }
 
-void Display::tick() {
+void Display::tick(bool io_active) {
     if (!initialized_) return;
     uint32_t now = millis();
     if (now - last_tick_ms_ < 2) return;
@@ -1443,12 +1953,33 @@ void Display::tick() {
     // Boot animation end
     if (boot_active_ && (now - boot_start_ms_) >= BOOT_ANIM_MS) {
         boot_active_ = false;
-        mode_ = Mode::Dashboard;
+        mode_ = err_pending_ ? Mode::ErrorAlert : Mode::Dashboard;
         last_activity_ms_ = now;
         dirty_ = true;
     }
 
     if (!panel_present_) return;
+
+    // Auto-close Menu / Value Bar after 10s, Logs after 30s (ErrorAlert stays until button press!)
+    if (!boot_active_ && !flash_screen_) {
+        if ((mode_ == Mode::Menu || mode_ == Mode::ValueAdjust) &&
+            static_cast<uint32_t>(now - last_menu_input_ms_) >= MENU_TIMEOUT_MS) {
+            mode_ = Mode::Dashboard;
+            last_activity_ms_ = now;
+            dirty_ = true;
+        } else if (mode_ == Mode::Logs &&
+                   static_cast<uint32_t>(now - last_menu_input_ms_) >= LOGS_TIMEOUT_MS) {
+            mode_ = Mode::Dashboard;
+            last_activity_ms_ = now;
+            dirty_ = true;
+        }
+    }
+
+    // Expire toast overlay cleanly
+    if (toast_until_ms_ != 0 && static_cast<int32_t>(toast_until_ms_ - now) <= 0) {
+        toast_until_ms_ = 0;
+        dirty_ = true;
+    }
 
     // Gallery frame advancement when visible (fullscreen or widget)
     if (!boot_active_ && !flash_screen_ && asset_count_ > 0) {
@@ -1461,9 +1992,9 @@ void Display::tick() {
         }
     }
 
-    // Idle -> gallery slideshow (if configured and assets exist)
+    // Idle -> gallery slideshow (only when enabled in settings and assets exist)
     if (!boot_active_ && !flash_screen_ && mode_ == Mode::Dashboard &&
-        cfg_.gallery_idle_sec > 0 && asset_count_ > 0) {
+        is_screensaver_enabled() && asset_count_ > 0) {
         uint32_t idle_ms = static_cast<uint32_t>(cfg_.gallery_idle_sec) * 1000UL;
         if (static_cast<uint32_t>(now - last_activity_ms_) >= idle_ms) {
             mode_ = Mode::Gallery;
@@ -1480,15 +2011,15 @@ void Display::tick() {
         should_render = (now - last_render_ms_) >= 45;
     } else if (flash_screen_) {
         should_render = (now - last_render_ms_) >= 50;
-    } else if (mode_ == Mode::Menu) {
-        should_render = (now - last_render_ms_) >= 50;
+    } else if (mode_ == Mode::Menu || mode_ == Mode::ValueAdjust || mode_ == Mode::Logs || mode_ == Mode::ErrorAlert) {
+        should_render = (now - last_render_ms_) >= 45 || dirty_;
     } else if (mode_ == Mode::Gallery) {
         if (gallery_seq_ != last_rendered_gallery_seq_ || dirty_) {
-            // avoid hammering the panel if assets are corrupt / static
             if ((now - last_render_ms_) >= 40 || dirty_) should_render = true;
         }
     } else {
-        should_render = (now - last_render_ms_) >= 66 || dirty_;
+        uint32_t dash_interval = io_active ? 160UL : 66UL;
+        should_render = (now - last_render_ms_) >= dash_interval || dirty_;
     }
 
     if (should_render) {
@@ -1526,44 +2057,136 @@ void Display::after_sd_init() {
 }
 
 bool Display::menu_active() {
-    return initialized_ && mode_ == Mode::Menu;
+    return initialized_ && panel_present_ &&
+           (mode_ == Mode::Menu || mode_ == Mode::ValueAdjust ||
+            mode_ == Mode::Logs || mode_ == Mode::ErrorAlert);
+}
+
+bool Display::captures_rapid_clicks() {
+    return initialized_ && panel_present_ && !flash_screen_ &&
+           (boot_active_ || mode_ == Mode::Menu || mode_ == Mode::ValueAdjust ||
+            mode_ == Mode::Logs || mode_ == Mode::ErrorAlert || mode_ == Mode::Gallery);
 }
 
 bool Display::gallery_active() {
-    return initialized_ && mode_ == Mode::Gallery;
+    return initialized_ && panel_present_ && mode_ == Mode::Gallery;
+}
+
+void Display::show_error_log(const char* tag, const char* msg) {
+    if (!initialized_ || !panel_present_) return;
+    strncpy(err_tag_, tag ? tag : "ERR", sizeof(err_tag_) - 1);
+    err_tag_[sizeof(err_tag_) - 1] = '\0';
+    strncpy(err_msg_, msg ? msg : "Unknown error", sizeof(err_msg_) - 1);
+    err_msg_[sizeof(err_msg_) - 1] = '\0';
+    err_pending_ = true;
+    last_activity_ms_ = millis();
+    if (!boot_active_ && !flash_screen_) {
+        mode_ = Mode::ErrorAlert;
+    }
+    dirty_ = true;
 }
 
 Display::Action Display::on_single_click() {
-    if (!initialized_) return Action::None;
+    if (!initialized_ || !panel_present_) return Action::None;
     uint32_t now = millis();
     last_activity_ms_ = now;
+    toast_until_ms_ = 0;
     dirty_ = true;
     if (flash_screen_) return Action::None;
+
     if (boot_active_) {
         boot_active_ = false;
-        mode_ = Mode::Dashboard;
-        last_activity_ms_ = now;
+        mode_ = err_pending_ ? Mode::ErrorAlert : Mode::Dashboard;
         return Action::None;
     }
+
+    // Dismiss blocking Error Alert window on button press
+    if (mode_ == Mode::ErrorAlert) {
+        err_pending_ = false;
+        mode_ = Mode::Dashboard;
+        return Action::None;
+    }
+
+    // Pressing button during screensaver returns to the main Dashboard screen (NOT Menu!)
+    if (mode_ == Mode::Gallery) {
+        mode_ = Mode::Dashboard;
+        return Action::None;
+    }
+
+    // In Logs viewer: short click scrolls to the next log entry
+    if (mode_ == Mode::Logs) {
+        last_menu_input_ms_ = now;
+        uint8_t count = BoardLog::recent_count();
+        if (count > 0) {
+            log_cursor_ = static_cast<uint8_t>((log_cursor_ + 1) % count);
+        }
+        return Action::None;
+    }
+
+    // On Value Bar page: short click steps the value and keeps the bar open
+    if (mode_ == Mode::ValueAdjust) {
+        last_menu_input_ms_ = now;
+        if (adjust_target_ == AdjustTarget::Contrast) {
+            cycle_contrast();
+        } else {
+            Ws2812Strip::cycle_brightness();
+        }
+        return Action::None;
+    }
+
+    // In Menu: short click moves to the next item immediately
     if (mode_ == Mode::Menu) {
+        last_menu_input_ms_ = now;
         menu_index_ = static_cast<uint8_t>((menu_index_ + 1) % MENU_COUNT);
         ensure_menu_scroll();
         return Action::None;
     }
-    // Dashboard or Gallery: open menu
+
+    // From Dashboard: open Menu
     mode_ = Mode::Menu;
     menu_index_ = 0;
     menu_scroll_ = 0;
     menu_opened_ms_ = now;
+    last_menu_input_ms_ = now;
     return Action::None;
 }
 
 Display::Action Display::on_hold_1s() {
-    if (!initialized_) return Action::None;
+    if (!initialized_ || !panel_present_) return Action::None;
     uint32_t now = millis();
     last_activity_ms_ = now;
+    last_menu_input_ms_ = now;
     dirty_ = true;
-    if (boot_active_ || flash_screen_ || mode_ != Mode::Menu) return Action::None;
+    if (boot_active_ || flash_screen_) return Action::None;
+
+    // Dismiss Error Alert on hold as well
+    if (mode_ == Mode::ErrorAlert) {
+        err_pending_ = false;
+        mode_ = Mode::Dashboard;
+        return Action::None;
+    }
+
+    // Holding during screensaver also wakes cleanly to the main Dashboard
+    if (mode_ == Mode::Gallery) {
+        mode_ = Mode::Dashboard;
+        return Action::None;
+    }
+
+    // Holding in Logs viewer exits Logs back to the main Dashboard
+    if (mode_ == Mode::Logs) {
+        mode_ = Mode::Dashboard;
+        return Action::None;
+    }
+
+    // Holding on Value Bar page returns back to Menu
+    if (mode_ == Mode::ValueAdjust) {
+        mode_ = Mode::Menu;
+        menu_opened_ms_ = now - 200; // skip slide-in animation on back
+        return Action::None;
+    }
+
+    if (mode_ != Mode::Menu) return Action::None;
+
     switch (menu_index_) {
         case 0: // Gallery
             if (asset_count_ > 0) {
@@ -1572,42 +2195,69 @@ Display::Action Display::on_hold_1s() {
                 gallery_step(now, true);
             } else {
                 mode_ = Mode::Dashboard;
+                show_toast(ICON_IMAGE, "GALLERY EMPTY", "UPLOAD VIA PC APP", 1400);
             }
             return Action::None;
-        case 1: // Lock Vault
+        case 1: // Logs
+            mode_ = Mode::Logs;
+            log_cursor_ = 0;
+            last_menu_input_ms_ = now;
+            return Action::None;
+        case 2: // Lock Vault
             mode_ = Mode::Dashboard;
             return Action::LockVault;
-        case 2: // Flash Mode
-            mode_ = Mode::Dashboard;
-            return Action::EnterFlashMode;
-        case 3: // Contrast
-            cycle_contrast();
+        case 3: // Screensaver auto-open toggle
+            toggle_screensaver_setting();
             return Action::None;
-        case 4: // LED Bright
-            Ws2812Strip::cycle_brightness();
+        case 4: // Contrast -> open dedicated Value Bar page
+            open_value_adjust_page(AdjustTarget::Contrast, now);
             return Action::None;
-        case 5: // Panel type
+        case 5: // LED Bright -> open dedicated Value Bar page
+            open_value_adjust_page(AdjustTarget::LedBrightness, now);
+            return Action::None;
+        case 6: // Panel Type
             toggle_panel_type();
             return Action::None;
-        case 6: // Exit
+        case 7: // Flash Mode
+            mode_ = Mode::Dashboard;
+            return Action::EnterFlashMode;
+        case 8: // Exit
             mode_ = Mode::Dashboard;
             return Action::None;
     }
     return Action::None;
 }
 
-void Display::on_double_click() {
+void Display::on_double_click(bool vault_unlocked) {
+    if (!initialized_ || !panel_present_) return;
+    last_activity_ms_ = millis();
+    if (mode_ == Mode::Dashboard && vault_unlocked) {
+        show_toast(ICON_LOCK, "3x CLICK TO LOCK", "PRESS 3 TIMES", 1100);
+    }
+}
+
+void Display::on_triple_click_lock(bool was_unlocked) {
     if (!initialized_) return;
     uint32_t now = millis();
     last_activity_ms_ = now;
     mode_ = Mode::Dashboard;
-    dirty_ = true;
-    (void)now;
+    if (panel_present_) {
+        show_toast(
+            ICON_LOCK,
+            was_unlocked ? "VAULT LOCKED" : "ALREADY LOCKED",
+            was_unlocked ? "KEYS WIPED" : "SAFE & ARMED",
+            1400
+        );
+    }
 }
 
 void Display::on_release_early() {
-    // No special action; keep idle timer fresh
-    last_activity_ms_ = millis();
+    uint32_t now = millis();
+    last_activity_ms_ = now;
+    if (mode_ == Mode::Menu || mode_ == Mode::ValueAdjust) {
+        last_menu_input_ms_ = now;
+    }
+    dirty_ = true;
 }
 
 void Display::update_storage(bool sd_present, uint64_t total, uint64_t used,
@@ -1627,6 +2277,7 @@ void Display::set_flash_mode(bool active) {
     flash_screen_ = active;
     if (active) {
         mode_ = Mode::Dashboard;
+        toast_until_ms_ = 0;
         close_gallery_file();
         ota_active_ = false;
         ota_total_ = 0;
@@ -1655,13 +2306,17 @@ bool Display::cmd_apply_config(const uint8_t* data, uint16_t len, bool persist) 
     if (!cfg_parse(data, DISPLAY_CFG_SIZE, c)) return false;
     uint8_t old_panel = cfg_.panel;
     uint8_t old_contrast = cfg_.contrast;
-    uint8_t old_flags = cfg_.flags;
+    uint8_t old_invert = cfg_.flags & DISPLAY_FLAG_INVERT;
     cfg_ = c;
     if (cfg_.panel != old_panel) {
         if (panel_present_) panel_init();
     } else {
-        if (cfg_.contrast != old_contrast) panel_apply_contrast();
-        if (cfg_.flags != old_flags) panel_apply_invert();
+        if (cfg_.contrast != old_contrast) {
+            panel_apply_contrast();
+        }
+        if ((cfg_.flags & DISPLAY_FLAG_INVERT) != old_invert) {
+            panel_apply_invert();
+        }
     }
     if (persist) save_config();
     dirty_ = true;
@@ -1675,7 +2330,7 @@ uint16_t Display::cmd_preview(uint8_t* out, uint16_t maxlen) {
     out[1] = cfg_.panel;
     out[2] = DISPLAY_WIDTH;
     out[3] = DISPLAY_HEIGHT;
-    render_dashboard(millis());
+    render_dashboard(millis(), false);
     memcpy(out + 4, fb_, FB_SIZE);
     dirty_ = true; // force restoring actual screen on next tick
     return static_cast<uint16_t>(4 + FB_SIZE);
@@ -1704,6 +2359,7 @@ bool Display::cmd_gallery_begin(const uint8_t* name, uint16_t name_len, uint32_t
     }
     if (!valid_asset_name(name, name_len)) return false;
     if (total_size < GALLERY_HEADER_SIZE + GALLERY_FRAME_BYTES || total_size > GALLERY_MAX_UPLOAD) return false;
+    close_gallery_file();
     File f = LittleFS.open("/gallery/upload.tmp", "w");
     if (!f) return false;
     upload_file_ = f;
@@ -1721,7 +2377,6 @@ bool Display::cmd_gallery_chunk(uint32_t offset, const uint8_t* data, uint16_t l
     if (!upload_active_ || !data || len == 0) return false;
     if (offset > upload_total_ || static_cast<uint64_t>(offset) + len > upload_total_) return false;
     if (offset < upload_offset_) {
-        // idempotent retransmission of an already written chunk
         return (static_cast<uint64_t>(offset) + len <= upload_offset_);
     }
     if (offset != upload_offset_) return false;
@@ -1739,9 +2394,12 @@ bool Display::cmd_gallery_end(uint32_t expected_crc) {
     upload_active_ = false;
     if (!ok) {
         LittleFS.remove("/gallery/upload.tmp");
+        BoardLog::log("GALLERY", "upload CRC mismatch");
         return false;
     }
-    char target[48];
+    // Close any open gallery playback handle BEFORE removing/renaming in LittleFS!
+    close_gallery_file();
+    char target[64];
     snprintf(target, sizeof(target), "/gallery/%s", upload_name_);
     LittleFS.remove(target);
     bool renamed = LittleFS.rename("/gallery/upload.tmp", target);
@@ -1752,15 +2410,30 @@ bool Display::cmd_gallery_end(uint32_t expected_crc) {
 
 bool Display::cmd_gallery_delete(const uint8_t* name, uint16_t name_len) {
     if (!fs_ok_ || !valid_asset_name(name, name_len)) return false;
-    char path[48];
-    snprintf(path, sizeof(path), "/gallery/%.*s", static_cast<int>(name_len), reinterpret_cast<const char*>(name));
+    // CRITICAL: when only 1 asset exists in the gallery, `gallery_file_` holds its VFS
+    // descriptor open; ESP-IDF LittleFS refuses `unlink()` on an open file! Close it first.
+    close_gallery_file();
+    if (upload_active_) {
+        upload_file_.close();
+        LittleFS.remove("/gallery/upload.tmp");
+        upload_active_ = false;
+    }
+    char path[64];
+    snprintf(path, sizeof(path), "/gallery/%.*s",
+             static_cast<int>(name_len), reinterpret_cast<const char*>(name));
     bool removed = LittleFS.remove(path);
     refresh_assets_impl();
+    if (asset_count_ == 0 && mode_ == Mode::Gallery) {
+        mode_ = Mode::Dashboard;
+    }
     dirty_ = true;
     return removed;
 }
 
 void Display::refresh_assets() {
     refresh_assets_impl();
+    if (asset_count_ == 0 && mode_ == Mode::Gallery) {
+        mode_ = Mode::Dashboard;
+    }
     dirty_ = true;
 }

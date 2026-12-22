@@ -6,19 +6,19 @@ use eframe::egui::{
 use esp_vault_core::{
     hex_decode, hex_encode, send_ipc, widget_spec, DisplayConfig, DisplayWidget, IpcRequest,
     IpcResponse, DISPLAY_CFG_SIZE, DISPLAY_HEIGHT, DISPLAY_WIDTH, DW_BIG_VALUE, DW_CUSTOM_TEXT,
-    DW_GALLERY, DW_HEADER, DW_NONE, DW_SPACE_RING, DW_SPEED_GRAPH, DW_SPEED_READ, DW_SPEED_WRITE,
-    DW_STORAGE_BAR, DW_STORAGE_TEXT, DW_SYSTEM_INFO, DW_VAULT_STATE, WIDGET_SPECS,
+    DW_GALLERY, DW_HEADER, DW_SPACE_RING, DW_SPEED_GRAPH, DW_SPEED_READ, DW_SPEED_WRITE,
+    DW_STORAGE_BAR, WIDGET_SPECS,
 };
 use image::codecs::gif::GifDecoder;
 use image::imageops::FilterType;
-use image::{AnimationDecoder, DynamicImage, GrayImage, ImageFormat, ImageReader};
+use image::{AnimationDecoder, DynamicImage, GrayAlphaImage, ImageFormat, ImageReader, LumaA};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
-const CANVAS_SCALE: f32 = 4.0;
+const MAX_CANVAS_SCALE: f32 = 4.0;
 const FB_WIDTH: usize = 128;
 const FB_HEIGHT: usize = 64;
 const FB_BYTES: usize = 1024;
@@ -32,8 +32,8 @@ enum SubTab {
 
 #[derive(Clone)]
 struct PreviewData {
-    width: u32,
-    height: u32,
+    _width: u32,
+    _height: u32,
     present: bool,
     panel: String,
     fb: Vec<u8>,
@@ -93,24 +93,6 @@ fn parse_assets(list: &str) -> Vec<DeviceAsset> {
     out
 }
 
-fn parse_preview_bytes(p: &[u8]) -> Result<PreviewData, String> {
-    if p.len() < 4 + FB_BYTES {
-        return Err("Short display preview response".into());
-    }
-    let present = p[0] != 0;
-    let panel = match p[1] {
-        1 => "SH1106".to_string(),
-        _ => "SSD1306".to_string(),
-    };
-    Ok(PreviewData {
-        width: p[2] as u32,
-        height: p[3] as u32,
-        present,
-        panel,
-        fb: p[4..4 + FB_BYTES].to_vec(),
-    })
-}
-
 fn worker_get_config() -> Result<DisplayConfig, String> {
     match send_ipc(&IpcRequest::DisplayGetConfig, 8) {
         Ok(IpcResponse::DisplayConfig { config_hex }) => {
@@ -118,7 +100,8 @@ fn worker_get_config() -> Result<DisplayConfig, String> {
             if bytes.len() < DISPLAY_CFG_SIZE {
                 return Err("Malformed display config from device".into());
             }
-            DisplayConfig::decode(&bytes).ok_or_else(|| "Unsupported display config version".into())
+            DisplayConfig::decode(&bytes)
+                .ok_or_else(|| "Unsupported display config version".into())
         }
         Ok(IpcResponse::Err { error }) => Err(error),
         Ok(_) => Err("Unexpected daemon response".into()),
@@ -129,15 +112,19 @@ fn worker_get_config() -> Result<DisplayConfig, String> {
 fn worker_preview() -> Result<PreviewData, String> {
     match send_ipc(&IpcRequest::DisplayPreview, 8) {
         Ok(IpcResponse::DisplayPreview {
-            pixels_hex, present, panel, width, height,
+            pixels_hex,
+            present,
+            panel,
+            width,
+            height,
         }) => {
             let fb = hex_decode(&pixels_hex).map_err(|e| e.to_string())?;
             if fb.len() < FB_BYTES {
                 return Err("Malformed preview pixels".into());
             }
             Ok(PreviewData {
-                width,
-                height,
+                _width: width,
+                _height: height,
                 present,
                 panel,
                 fb,
@@ -198,7 +185,11 @@ fn spawn_worker() -> (Sender<Job>, Receiver<Res>) {
                 }
                 Job::Save(cfg) => {
                     let result = worker_apply(&cfg, true);
-                    let preview = if result.is_ok() { worker_preview() } else { Err("not saved".into()) };
+                    let preview = if result.is_ok() {
+                        worker_preview()
+                    } else {
+                        Err("not saved".into())
+                    };
                     Res::Saved { result, preview }
                 }
                 Job::ListAssets => Res::Assets(worker_list_assets()),
@@ -208,7 +199,9 @@ fn spawn_worker() -> (Sender<Job>, Receiver<Res>) {
                         data_hex: hex_encode(&data),
                     };
                     let res = match send_ipc(&req, 30) {
-                        Ok(IpcResponse::Ok { message, .. }) => Ok(message.unwrap_or_else(|| format!("Uploaded '{}'", name))),
+                        Ok(IpcResponse::Ok { message, .. }) => {
+                            Ok(message.unwrap_or_else(|| format!("Uploaded '{}'", name)))
+                        }
                         Ok(IpcResponse::Err { error }) => Err(error),
                         Ok(_) => Err("Unexpected daemon response".into()),
                         Err(e) => Err(e.to_string()),
@@ -218,7 +211,9 @@ fn spawn_worker() -> (Sender<Job>, Receiver<Res>) {
                 Job::Delete { name } => {
                     let req = IpcRequest::GalleryDelete { name: name.clone() };
                     match send_ipc(&req, 15) {
-                        Ok(IpcResponse::Ok { message, .. }) => Res::Deleted(Ok(message.unwrap_or_else(|| format!("Deleted '{}'", name)))),
+                        Ok(IpcResponse::Ok { message, .. }) => Res::Deleted(Ok(
+                            message.unwrap_or_else(|| format!("Deleted '{}'", name)),
+                        )),
                         Ok(IpcResponse::Err { error }) => Res::Deleted(Err(error)),
                         Ok(_) => Res::Deleted(Err("Unexpected daemon response".into())),
                         Err(e) => Res::Deleted(Err(e.to_string())),
@@ -233,16 +228,18 @@ fn spawn_worker() -> (Sender<Job>, Receiver<Res>) {
 
 #[derive(Clone)]
 struct GallerySource {
-    frames: Vec<GrayImage>,
+    frames: Vec<GrayAlphaImage>,
+    orig_dims: (u32, u32),
     delays_ms: Vec<u32>,
     total_ms: u32,
 }
 
 #[derive(Clone, Debug)]
 struct GalleryOptions {
-    fit: u8,       // 0 contain, 1 cover, 2 stretch
+    fit: u8,       // 0 contain (letterbox), 1 cover (crop), 2 stretch, 3 center (1:1 / no upscale)
+    bg_fill: u8,   // 0 black (off), 1 white (lit), 2 checker 50%, 3 dots 25%, 4 stripes
     dither: u8,    // 0 FS, 1 Atkinson, 2 Bayer4x4, 3 threshold
-    threshold: u8, // 0..255 (bias for dither modes, cut-off for threshold mode)
+    threshold: u8, // 0..255
     brightness: i32,
     contrast: i32,
     invert: bool,
@@ -254,6 +251,7 @@ impl Default for GalleryOptions {
     fn default() -> Self {
         Self {
             fit: 0,
+            bg_fill: 0,
             dither: 0,
             threshold: 128,
             brightness: 0,
@@ -288,10 +286,15 @@ impl ConvertedAsset {
 }
 
 fn sanitize_asset_name(input: &str) -> String {
-    let stem = Path::new(input)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("image");
+    let trimmed = input.trim();
+    let stem = if trimmed.to_ascii_lowercase().ends_with(".evg") && trimmed.len() > 4 {
+        &trimmed[..trimmed.len() - 4]
+    } else {
+        Path::new(trimmed)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("image")
+    };
     let mut base = String::new();
     for ch in stem.chars() {
         if ch.is_ascii_alphanumeric() {
@@ -339,31 +342,39 @@ fn decode_source(path: &Path) -> Result<GallerySource, String> {
         }
         out
     } else {
-        let img = reader.decode().map_err(|e| format!("Cannot decode image: {}", e))?;
+        let img = reader
+            .decode()
+            .map_err(|e| format!("Cannot decode image: {}", e))?;
         vec![(img, 100)]
     };
 
-    let mut frames: Vec<GrayImage> = Vec::with_capacity(raw_frames.len());
+    let orig_dims = raw_frames
+        .first()
+        .map(|(img, _)| (img.width(), img.height()))
+        .unwrap_or((0, 0));
+
+    let mut frames: Vec<GrayAlphaImage> = Vec::with_capacity(raw_frames.len());
     let mut delays_ms: Vec<u32> = Vec::with_capacity(raw_frames.len());
     let mut total_ms: u32 = 0;
     for (img, delay) in raw_frames {
         let rgba = img.to_rgba8();
         let (w, h) = rgba.dimensions();
-        let mut gray = GrayImage::new(w, h);
+        let mut ga = GrayAlphaImage::new(w, h);
         for (x, y, p) in rgba.enumerate_pixels() {
             let [r, g, b, a] = p.0;
-            let alpha = a as f32 / 255.0;
-            let lum = (0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32) * alpha;
-            gray.put_pixel(x, y, image::Luma([lum.round().clamp(0.0, 255.0) as u8]));
+            let lum = (0.299 * r as f32 + 0.587 * g as f32 + 0.114 * b as f32)
+                .round()
+                .clamp(0.0, 255.0) as u8;
+            ga.put_pixel(x, y, LumaA([lum, a]));
         }
-        // Bound source memory: fit inside 256x256 while preserving aspect
+        // Bound source memory: fit inside 256x256 while preserving aspect and exact original size if <= 256
         let scale = (256.0f32 / w as f32).min(256.0f32 / h as f32).min(1.0);
         let nw = ((w as f32 * scale).round() as u32).max(1);
         let nh = ((h as f32 * scale).round() as u32).max(1);
         let frame = if nw == w && nh == h {
-            gray
+            ga
         } else {
-            image::imageops::resize(&gray, nw, nh, FilterType::Triangle)
+            image::imageops::resize(&ga, nw, nh, FilterType::Triangle)
         };
         total_ms = total_ms.saturating_add(delay);
         frames.push(frame);
@@ -371,16 +382,17 @@ fn decode_source(path: &Path) -> Result<GallerySource, String> {
     }
     Ok(GallerySource {
         frames,
+        orig_dims,
         delays_ms,
         total_ms: total_ms.max(20),
     })
 }
 
-fn sample_bilinear(img: &GrayImage, sx: f32, sy: f32) -> f32 {
+fn sample_bilinear_ga(img: &GrayAlphaImage, sx: f32, sy: f32) -> (f32, f32) {
     let w = img.width() as i32;
     let h = img.height() as i32;
     if w <= 0 || h <= 0 {
-        return 0.0;
+        return (0.0, 0.0);
     }
     let x = sx.clamp(0.0, (w - 1) as f32);
     let y = sy.clamp(0.0, (h - 1) as f32);
@@ -390,29 +402,65 @@ fn sample_bilinear(img: &GrayImage, sx: f32, sy: f32) -> f32 {
     let y1 = (y0 + 1).min(h - 1);
     let fx = x - x0 as f32;
     let fy = y - y0 as f32;
-    let p00 = img.get_pixel(x0 as u32, y0 as u32).0[0] as f32;
-    let p10 = img.get_pixel(x1 as u32, y0 as u32).0[0] as f32;
-    let p01 = img.get_pixel(x0 as u32, y1 as u32).0[0] as f32;
-    let p11 = img.get_pixel(x1 as u32, y1 as u32).0[0] as f32;
-    let top = p00 + (p10 - p00) * fx;
-    let bot = p01 + (p11 - p01) * fx;
-    top + (bot - top) * fy
+
+    let p00 = img.get_pixel(x0 as u32, y0 as u32).0;
+    let p10 = img.get_pixel(x1 as u32, y0 as u32).0;
+    let p01 = img.get_pixel(x0 as u32, y1 as u32).0;
+    let p11 = img.get_pixel(x1 as u32, y1 as u32).0;
+
+    let l_top = p00[0] as f32 + (p10[0] as f32 - p00[0] as f32) * fx;
+    let l_bot = p01[0] as f32 + (p11[0] as f32 - p01[0] as f32) * fx;
+    let lum = l_top + (l_bot - l_top) * fy;
+
+    let a_top = p00[1] as f32 + (p10[1] as f32 - p00[1] as f32) * fx;
+    let a_bot = p01[1] as f32 + (p11[1] as f32 - p01[1] as f32) * fx;
+    let alpha = (a_top + (a_bot - a_top) * fy) / 255.0;
+    (lum, alpha.clamp(0.0, 1.0))
 }
 
-fn frame_to_luma_fit(img: &GrayImage, fit: u8, opts: &GalleryOptions, out: &mut [f32; 8192]) {
+fn bg_fill_bit(mode: u8, x: usize, y: usize) -> bool {
+    match mode {
+        1 => true,                               // White (lit)
+        2 => ((x + y) & 1) == 0,                 // Checker 50%
+        3 => (x & 1) == 0 && (y & 1) == 0,       // Dots 25%
+        4 => ((x + y) & 3) == 0,                 // Diagonal stripes
+        _ => false,                              // Black (off)
+    }
+}
+
+fn bg_effective_luma(mode: u8) -> f32 {
+    match mode {
+        1 => 255.0,
+        2 => 128.0,
+        3 | 4 => 64.0,
+        _ => 0.0,
+    }
+}
+
+fn frame_to_luma_fit(
+    img: &GrayAlphaImage,
+    opts: &GalleryOptions,
+    out: &mut [f32; 8192],
+    bg_mask: &mut [bool; 8192],
+) {
     let sw = img.width() as f32;
     let sh = img.height() as f32;
     let dw = DISPLAY_WIDTH as f32;
     let dh = DISPLAY_HEIGHT as f32;
-    let (scale, ox, oy) = match fit {
+    let (scale, ox, oy) = match opts.fit {
         0 => {
-            // contain
+            // Contain (letterbox / pillarbox)
             let s = (dw / sw).min(dh / sh);
             (s, (dw - sw * s) * 0.5, (dh - sh * s) * 0.5)
         }
         1 => {
-            // cover
+            // Cover (crop)
             let s = (dw / sw).max(dh / sh);
+            (s, (dw - sw * s) * 0.5, (dh - sh * s) * 0.5)
+        }
+        3 => {
+            // Center (1:1 original size if smaller than 128x64; scale down only if larger)
+            let s = (dw / sw).min(dh / sh).min(1.0);
             (s, (dw - sw * s) * 0.5, (dh - sh * s) * 0.5)
         }
         _ => (0.0, 0.0, 0.0),
@@ -420,34 +468,61 @@ fn frame_to_luma_fit(img: &GrayImage, fit: u8, opts: &GalleryOptions, out: &mut 
     let contrast = 1.0 + opts.contrast as f32 / 100.0;
     let bias = opts.brightness as f32 * 2.55;
     let invert = opts.invert;
+    let bg_lum = bg_effective_luma(opts.bg_fill);
+
     for y in 0..FB_HEIGHT {
         for x in 0..FB_WIDTH {
-            let lum = if fit == 2 {
-                // stretch
+            let idx = y * FB_WIDTH + x;
+            let sample = if opts.fit == 2 {
+                // Stretch to full 128x64
                 let sx = ((x as f32 + 0.5) * sw / dw) - 0.5;
                 let sy = ((y as f32 + 0.5) * sh / dh) - 0.5;
-                sample_bilinear(img, sx, sy)
+                Some(sample_bilinear_ga(img, sx, sy))
             } else {
                 let px = x as f32 + 0.5;
                 let py = y as f32 + 0.5;
                 if px < ox || px >= ox + sw * scale || py < oy || py >= oy + sh * scale {
-                    0.0
+                    None
                 } else {
                     let sx = (px - ox) / scale - 0.5;
                     let sy = (py - oy) / scale - 0.5;
-                    sample_bilinear(img, sx, sy)
+                    Some(sample_bilinear_ga(img, sx, sy))
                 }
             };
-            let mut v = (lum - 128.0) * contrast + 128.0 + bias;
-            if invert {
-                v = 255.0 - v;
+
+            match sample {
+                None => {
+                    // Outside image bounds -> fill directly with pure background pattern
+                    bg_mask[idx] = true;
+                    out[idx] = bg_lum;
+                }
+                Some((_lum, alpha)) if alpha < 0.06 => {
+                    // Fully transparent pixel -> fill directly with pure background pattern
+                    bg_mask[idx] = true;
+                    out[idx] = bg_lum;
+                }
+                Some((lum, alpha)) => {
+                    bg_mask[idx] = false;
+                    let mut v = (lum - 128.0) * contrast + 128.0 + bias;
+                    if invert {
+                        v = 255.0 - v;
+                    }
+                    let fg = v.clamp(0.0, 255.0);
+                    out[idx] = fg * alpha + bg_lum * (1.0 - alpha);
+                }
             }
-            out[y * FB_WIDTH + x] = v.clamp(0.0, 255.0);
         }
     }
 }
 
-fn pack_luma_1bit(luma: &[f32; 8192], dither: u8, threshold: u8, out: &mut [u8; FB_BYTES]) {
+fn pack_luma_1bit(
+    luma: &[f32; 8192],
+    bg_mask: &[bool; 8192],
+    bg_fill: u8,
+    dither: u8,
+    threshold: u8,
+    out: &mut [u8; FB_BYTES],
+) {
     out.fill(0);
     let set = |out: &mut [u8; FB_BYTES], x: usize, y: usize, on: bool| {
         if on {
@@ -456,16 +531,22 @@ fn pack_luma_1bit(luma: &[f32; 8192], dither: u8, threshold: u8, out: &mut [u8; 
     };
     match dither {
         3 => {
-            // hard threshold
+            // Hard threshold
             let th = threshold as f32;
             for y in 0..FB_HEIGHT {
                 for x in 0..FB_WIDTH {
-                    set(out, x, y, luma[y * FB_WIDTH + x] >= th);
+                    let i = y * FB_WIDTH + x;
+                    let on = if bg_mask[i] {
+                        bg_fill_bit(bg_fill, x, y)
+                    } else {
+                        luma[i] >= th
+                    };
+                    set(out, x, y, on);
                 }
             }
         }
         2 => {
-            // ordered Bayer 4x4
+            // Ordered Bayer 4x4
             const M: [[f32; 4]; 4] = [
                 [0.0, 8.0, 2.0, 10.0],
                 [12.0, 4.0, 14.0, 6.0],
@@ -475,33 +556,45 @@ fn pack_luma_1bit(luma: &[f32; 8192], dither: u8, threshold: u8, out: &mut [u8; 
             let bias = threshold as f32 - 128.0;
             for y in 0..FB_HEIGHT {
                 for x in 0..FB_WIDTH {
-                    let t = (M[y & 3][x & 3] + 0.5) / 16.0 * 255.0 + bias * 0.4;
-                    set(out, x, y, luma[y * FB_WIDTH + x] >= t);
+                    let i = y * FB_WIDTH + x;
+                    let on = if bg_mask[i] {
+                        bg_fill_bit(bg_fill, x, y)
+                    } else {
+                        let t = (M[y & 3][x & 3] + 0.5) / 16.0 * 255.0 + bias * 0.4;
+                        luma[i] >= t
+                    };
+                    set(out, x, y, on);
                 }
             }
         }
         0 => {
-            // Floyd–Steinberg
+            // Floyd–Steinberg (confines error diffusion to foreground pixels so background stays crisp)
             let mut buf = *luma;
             let th = threshold as f32;
             for y in 0..FB_HEIGHT {
                 for x in 0..FB_WIDTH {
                     let i = y * FB_WIDTH + x;
+                    if bg_mask[i] {
+                        set(out, x, y, bg_fill_bit(bg_fill, x, y));
+                        continue;
+                    }
                     let old = buf[i];
                     let on = old >= th;
                     set(out, x, y, on);
                     let new = if on { 255.0 } else { 0.0 };
                     let err = old - new;
-                    if x + 1 < FB_WIDTH {
+                    if x + 1 < FB_WIDTH && !bg_mask[i + 1] {
                         buf[i + 1] += err * 7.0 / 16.0;
                     }
                     if y + 1 < FB_HEIGHT {
                         let j = i + FB_WIDTH;
-                        if x > 0 {
+                        if x > 0 && !bg_mask[j - 1] {
                             buf[j - 1] += err * 3.0 / 16.0;
                         }
-                        buf[j] += err * 5.0 / 16.0;
-                        if x + 1 < FB_WIDTH {
+                        if !bg_mask[j] {
+                            buf[j] += err * 5.0 / 16.0;
+                        }
+                        if x + 1 < FB_WIDTH && !bg_mask[j + 1] {
                             buf[j + 1] += err * 1.0 / 16.0;
                         }
                     }
@@ -509,34 +602,40 @@ fn pack_luma_1bit(luma: &[f32; 8192], dither: u8, threshold: u8, out: &mut [u8; 
             }
         }
         _ => {
-            // Atkinson
+            // Atkinson (confines error diffusion to foreground pixels)
             let mut buf = *luma;
             let th = threshold as f32;
             for y in 0..FB_HEIGHT {
                 for x in 0..FB_WIDTH {
                     let i = y * FB_WIDTH + x;
+                    if bg_mask[i] {
+                        set(out, x, y, bg_fill_bit(bg_fill, x, y));
+                        continue;
+                    }
                     let old = buf[i];
                     let on = old >= th;
                     set(out, x, y, on);
                     let new = if on { 255.0 } else { 0.0 };
                     let err = (old - new) / 8.0;
-                    if x + 1 < FB_WIDTH {
+                    if x + 1 < FB_WIDTH && !bg_mask[i + 1] {
                         buf[i + 1] += err;
                     }
-                    if x + 2 < FB_WIDTH {
+                    if x + 2 < FB_WIDTH && !bg_mask[i + 2] {
                         buf[i + 2] += err;
                     }
                     if y + 1 < FB_HEIGHT {
                         let j = i + FB_WIDTH;
-                        if x > 0 {
+                        if x > 0 && !bg_mask[j - 1] {
                             buf[j - 1] += err;
                         }
-                        buf[j] += err;
-                        if x + 1 < FB_WIDTH {
+                        if !bg_mask[j] {
+                            buf[j] += err;
+                        }
+                        if x + 1 < FB_WIDTH && !bg_mask[j + 1] {
                             buf[j + 1] += err;
                         }
                     }
-                    if y + 2 < FB_HEIGHT {
+                    if y + 2 < FB_HEIGHT && !bg_mask[i + 2 * FB_WIDTH] {
                         buf[i + 2 * FB_WIDTH] += err;
                     }
                 }
@@ -578,10 +677,18 @@ fn convert_source(source: &GallerySource, opts: &GalleryOptions) -> ConvertedAss
     };
     let mut frames = Vec::with_capacity(output_frames);
     let mut luma = [0f32; 8192];
+    let mut bg_mask = [false; 8192];
     for si in indices {
-        frame_to_luma_fit(&source.frames[si], opts.fit, opts, &mut luma);
+        frame_to_luma_fit(&source.frames[si], opts, &mut luma, &mut bg_mask);
         let mut out = [0u8; FB_BYTES];
-        pack_luma_1bit(&luma, opts.dither, opts.threshold, &mut out);
+        pack_luma_1bit(
+            &luma,
+            &bg_mask,
+            opts.bg_fill,
+            opts.dither,
+            opts.threshold,
+            &mut out,
+        );
         frames.push(out.to_vec());
     }
     ConvertedAsset { frames, fps }
@@ -627,6 +734,7 @@ pub struct DisplayTab {
     sub_tab: SubTab,
     config: DisplayConfig,
     selected_widget: Option<usize>,
+    add_widget_type: u8,
     preview: Option<PreviewData>,
     preview_tex: Option<TextureHandle>,
     drag: Option<DragMode>,
@@ -660,6 +768,7 @@ impl DisplayTab {
             sub_tab: SubTab::Constructor,
             config: DisplayConfig::default(),
             selected_widget: None,
+            add_widget_type: DW_STORAGE_BAR,
             preview: None,
             preview_tex: None,
             drag: None,
@@ -701,12 +810,19 @@ impl DisplayTab {
     fn poll(&mut self, ctx: &egui::Context) {
         loop {
             match self.worker_rx.try_recv() {
-                Ok(Res::Loaded { config, assets, preview }) => {
+                Ok(Res::Loaded {
+                    config,
+                    assets,
+                    preview,
+                }) => {
                     self.busy = false;
                     match config {
                         Ok(c) => {
                             self.config = c;
-                            if self.selected_widget.map_or(false, |i| i >= self.config.widgets.len()) {
+                            if self
+                                .selected_widget
+                                .map_or(false, |i| i >= self.config.widgets.len())
+                            {
                                 self.selected_widget = None;
                             }
                             self.loaded_once = true;
@@ -738,7 +854,9 @@ impl DisplayTab {
                 Ok(Res::Saved { result, preview }) => {
                     self.busy = false;
                     match result {
-                        Ok(()) => self.set_status(true, "Display configuration saved to ESP32 flash."),
+                        Ok(()) => {
+                            self.set_status(true, "Display configuration saved to ESP32 flash.")
+                        }
                         Err(e) => self.set_status(false, format!("Save failed: {}", e)),
                     }
                     if let Ok(p) = preview {
@@ -788,7 +906,9 @@ impl DisplayTab {
         if !self.busy && self.preview_pending {
             self.preview_pending = false;
             self.busy = true;
-            let _ = self.worker_tx.send(Job::ApplyPreview(self.config.clone()));
+            let _ = self
+                .worker_tx
+                .send(Job::ApplyPreview(self.config.clone()));
         }
         if self.busy {
             ctx.request_repaint_after(Duration::from_millis(80));
@@ -798,29 +918,47 @@ impl DisplayTab {
     pub fn render(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         self.poll(ctx);
         self.pump(ctx);
-        if !self.loaded_once && !self.busy && self.last_preview_try.elapsed() > Duration::from_secs(8) {
+        if !self.loaded_once
+            && !self.busy
+            && self.last_preview_try.elapsed() > Duration::from_secs(8)
+        {
             self.last_preview_try = Instant::now();
             self.busy = true;
             let _ = self.worker_tx.send(Job::LoadAll);
         }
 
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.selectable_value(&mut self.sub_tab, SubTab::Constructor, "Constructor");
-            ui.selectable_value(&mut self.sub_tab, SubTab::Gallery, "Gallery & GIF converter");
-            ui.add_space(10.0);
+            ui.selectable_value(
+                &mut self.sub_tab,
+                SubTab::Gallery,
+                "Gallery & GIF converter",
+            );
+            ui.add_space(6.0);
             if let Some(p) = &self.preview {
                 let (dot, label) = if p.present {
                     (theme::SUCCESS, format!("OLED online · {} 128×64", p.panel))
                 } else {
-                    (theme::WARNING, "OLED not detected on I2C (SDA=GPIO32, SCL=GPIO0)".to_string())
+                    (
+                        theme::WARNING,
+                        "OLED not detected on I2C (SDA=GPIO13, SCL=GPIO0)".to_string(),
+                    )
                 };
                 ui.colored_label(dot, "●");
-                ui.label(egui::RichText::new(label).size(12.0).color(theme::TEXT_SECONDARY));
+                ui.label(
+                    egui::RichText::new(label)
+                        .size(12.0)
+                        .color(theme::TEXT_SECONDARY),
+                );
             } else {
-                ui.label(egui::RichText::new("Connecting to device…").size(12.0).color(theme::TEXT_MUTED));
+                ui.label(
+                    egui::RichText::new("Connecting to device…")
+                        .size(12.0)
+                        .color(theme::TEXT_MUTED),
+                );
             }
         });
-        ui.add_space(6.0);
+        ui.add_space(8.0);
 
         if let Some((msg, ok)) = self.status.clone() {
             let (bg, border, fg) = if ok {
@@ -830,14 +968,24 @@ impl DisplayTab {
             };
             egui::Frame::new()
                 .fill(bg)
-                .stroke(Stroke::new(1.0, border))
+                .stroke(Stroke::new(1.0_f32, border))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(egui::Margin::symmetric(12, 8))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.colored_label(fg, msg);
+                    ui.horizontal(|ui| {
+                        ui.colored_label(fg, msg);
+                        ui.with_layout(
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                if ui.small_button("✕").clicked() {
+                                    self.status = None;
+                                }
+                            },
+                        );
+                    });
                 });
-            ui.add_space(6.0);
+            ui.add_space(8.0);
         }
 
         match self.sub_tab {
@@ -846,278 +994,577 @@ impl DisplayTab {
         }
     }
 
-    fn render_constructor(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.horizontal_top(|ui| {
-                // ------------------------- LEFT: canvas + global settings -------------------------
-                ui.vertical(|ui| {
-                    ui.set_width(560.0);
-                    section_card(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("OLED live constructor").size(15.0).strong());
-                            ui.add_space(6.0);
-                            ui.label(egui::RichText::new("drag widgets on the canvas · changes preview live on the real display").size(11.5).color(theme::TEXT_MUTED));
-                        });
-                        ui.add_space(8.0);
-                        self.constructor_canvas(ui, ctx);
-                        ui.add_space(8.0);
+    fn render_constructor_canvas_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        section_card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new("OLED live constructor")
+                        .size(15.0)
+                        .strong(),
+                );
+                ui.label(
+                    egui::RichText::new("drag widgets on canvas · live preview on hardware")
+                        .size(11.5)
+                        .color(theme::TEXT_MUTED),
+                );
+            });
+            ui.add_space(8.0);
+            self.constructor_canvas(ui, ctx);
+            ui.add_space(8.0);
 
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(egui::RichText::new("Panel").size(12.0).color(theme::TEXT_SECONDARY));
-                            let mut panel = self.config.panel;
-                            egui::ComboBox::from_id_salt("panel_type")
-                                .selected_text(if panel == 1 { "SH1106 (1.3\")" } else { "SSD1306 (0.96\")" })
-                                .show_ui(ui, |ui| {
-                                    ui.selectable_value(&mut panel, 0, "SSD1306 (0.96\")");
-                                    ui.selectable_value(&mut panel, 1, "SH1106 (1.3\")");
-                                });
-                            if panel != self.config.panel {
-                                self.config.panel = panel;
-                                self.mark_changed();
-                            }
-                            let mut invert = self.config.flags & 1 != 0;
-                            if ui.checkbox(&mut invert, "Invert").changed() {
-                                self.config.flags = if invert { 1 } else { 0 };
-                                self.mark_changed();
-                            }
-                            let mut contrast = self.config.contrast;
-                            ui.label(egui::RichText::new("Contrast").size(12.0).color(theme::TEXT_SECONDARY));
-                            if ui.add(egui::Slider::new(&mut contrast, 16..=255).show_value(true)).changed() {
-                                self.config.contrast = contrast;
-                                self.mark_changed();
-                            }
-                        });
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(egui::RichText::new("Idle slideshow").size(12.0).color(theme::TEXT_SECONDARY));
-                            let mut idle = self.config.gallery_idle_sec as u32;
-                            if ui.add(egui::Slider::new(&mut idle, 0..=300).suffix(" s")).changed() {
-                                self.config.gallery_idle_sec = idle.min(3600) as u16;
-                                self.mark_changed();
-                            }
-                            if self.config.gallery_idle_sec == 0 {
-                                ui.label(egui::RichText::new("(disabled)").size(11.0).color(theme::TEXT_MUTED));
-                            }
-                        });
-                        ui.add_space(8.0);
-                        ui.horizontal(|ui| {
-                            if button(ui, !self.busy, BtnStyle::Primary, "Save to device").clicked() {
-                                self.busy = true;
-                                self.preview_pending = false;
-                                let _ = self.worker_tx.send(Job::Save(self.config.clone()));
-                            }
-                            if button(ui, !self.busy, BtnStyle::Secondary, "Reload from device").clicked() {
-                                self.busy = true;
-                                let _ = self.worker_tx.send(Job::LoadAll);
-                            }
-                            if button(ui, true, BtnStyle::Secondary, "Default dashboard").clicked() {
-                                self.config = DisplayConfig::default();
-                                self.selected_widget = None;
-                                self.mark_changed();
-                            }
-                            if button(ui, true, BtnStyle::Secondary, "Minimal").clicked() {
-                                self.config.widgets = vec![
-                                    DisplayWidget { type_id: DW_HEADER, x: 0, y: 0, w: 128, h: 10, p1: 0, p2: 0, text: String::new() },
-                                    DisplayWidget { type_id: DW_SPACE_RING, x: 4, y: 12, w: 48, h: 48, p1: 0, p2: 0, text: String::new() },
-                                    DisplayWidget { type_id: DW_SPEED_READ, x: 58, y: 16, w: 68, h: 13, p1: 0, p2: 0, text: String::new() },
-                                    DisplayWidget { type_id: DW_SPEED_WRITE, x: 58, y: 32, w: 68, h: 13, p1: 0, p2: 0, text: String::new() },
-                                ];
-                                self.selected_widget = Some(0);
-                                self.mark_changed();
-                            }
-                            if button(ui, true, BtnStyle::Secondary, "Speeds").clicked() {
-                                self.config.widgets = vec![
-                                    DisplayWidget { type_id: DW_HEADER, x: 0, y: 0, w: 128, h: 10, p1: 0, p2: 0, text: String::new() },
-                                    DisplayWidget { type_id: DW_BIG_VALUE, x: 0, y: 12, w: 64, h: 24, p1: 1, p2: 2, text: String::new() },
-                                    DisplayWidget { type_id: DW_BIG_VALUE, x: 64, y: 12, w: 64, h: 24, p1: 2, p2: 2, text: String::new() },
-                                    DisplayWidget { type_id: DW_SPEED_GRAPH, x: 0, y: 40, w: 128, h: 24, p1: 0, p2: 0, text: String::new() },
-                                ];
-                                self.selected_widget = Some(1);
-                                self.mark_changed();
-                            }
-                            if button(ui, true, BtnStyle::Secondary, "Gallery").clicked() {
-                                self.config.widgets = vec![
-                                    DisplayWidget { type_id: DW_GALLERY, x: 0, y: 0, w: 128, h: 64, p1: 1, p2: 0, text: String::new() },
-                                ];
-                                self.selected_widget = Some(0);
-                                self.mark_changed();
-                            }
-                        });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new("Panel")
+                        .size(12.0)
+                        .color(theme::TEXT_SECONDARY),
+                );
+                let mut panel = self.config.panel;
+                egui::ComboBox::from_id_salt("panel_type")
+                    .selected_text(if panel == 1 {
+                        "SH1106 (1.3\")"
+                    } else {
+                        "SSD1306 (0.96\")"
+                    })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut panel, 0, "SSD1306 (0.96\")");
+                        ui.selectable_value(&mut panel, 1, "SH1106 (1.3\")");
                     });
-                });
+                if panel != self.config.panel {
+                    self.config.panel = panel;
+                    self.mark_changed();
+                }
 
-                ui.add_space(10.0);
+                let mut invert = self.config.is_inverted();
+                if ui.checkbox(&mut invert, "Invert").changed() {
+                    self.config.set_inverted(invert);
+                    self.mark_changed();
+                }
 
-                // ------------------------- RIGHT: widgets + properties + tips -------------------------
-                ui.vertical(|ui| {
-                    section_card(ui, |ui| {
-                        ui.label(egui::RichText::new("Widgets").size(14.0).strong());
-                        ui.label(egui::RichText::new("Up to 8 widgets. Later widgets draw on top.").size(11.0).color(theme::TEXT_MUTED));
-                        ui.add_space(4.0);
-                        let mut action: Option<(usize, i32)> = None;
-                        let mut new_selected: Option<usize> = self.selected_widget;
-                        egui::ScrollArea::vertical().id_salt("widget_list").max_height(170.0).show(ui, |ui| {
-                            let len = self.config.widgets.len();
-                            for i in 0..len {
-                                let w = &self.config.widgets[i];
-                                let spec = widget_spec(w.type_id);
-                                let selected = self.selected_widget == Some(i);
-                                ui.horizontal(|ui| {
-                                    let label = format!("#{} {}  [{},{} {}×{}]", i + 1, spec.name, w.x, w.y, w.w, w.h);
-                                    if ui.selectable_label(selected, egui::RichText::new(label).size(12.0)).clicked() {
-                                        new_selected = Some(i);
-                                    }
-                                    if ui.add_enabled(i > 0, egui::Button::new("↑").small()).clicked() {
-                                        action = Some((i, -1));
-                                    }
-                                    if ui.add_enabled(i + 1 < len, egui::Button::new("↓").small()).clicked() {
-                                        action = Some((i, 1));
-                                    }
-                                    if ui.add(egui::Button::new("✕").small()).clicked() {
-                                        action = Some((i, 99));
-                                    }
-                                });
-                            }
-                        });
-                        self.selected_widget = new_selected;
-                        if let Some((i, kind)) = action {
-                            match kind {
-                                -1 => {
-                                    if i > 0 {
-                                        self.config.widgets.swap(i, i - 1);
-                                        self.selected_widget = Some(i - 1);
-                                    }
-                                }
-                                1 => {
-                                    if i + 1 < self.config.widgets.len() {
-                                        self.config.widgets.swap(i, i + 1);
-                                        self.selected_widget = Some(i + 1);
-                                    }
-                                }
-                                _ => {
-                                    if i < self.config.widgets.len() {
-                                        self.config.widgets.remove(i);
-                                        self.selected_widget = if self.config.widgets.is_empty() {
-                                            None
-                                        } else {
-                                            Some(i.min(self.config.widgets.len() - 1))
-                                        };
-                                    }
-                                }
-                            }
-                            self.mark_changed();
-                        }
+                let mut contrast = self.config.contrast;
+                ui.label(
+                    egui::RichText::new("Contrast")
+                        .size(12.0)
+                        .color(theme::TEXT_SECONDARY),
+                );
+                if ui
+                    .add(egui::Slider::new(&mut contrast, 16..=255).show_value(true))
+                    .changed()
+                {
+                    self.config.contrast = contrast;
+                    self.mark_changed();
+                }
+            });
 
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("Add widget").size(12.0).color(theme::TEXT_SECONDARY));
-                            let mut add_type: u8 = DW_STORAGE_BAR;
-                            egui::ComboBox::from_id_salt("add_widget_type")
-                                .selected_text(widget_spec(add_type).name)
-                                .show_ui(ui, |ui| {
-                                    for spec in WIDGET_SPECS {
-                                        ui.selectable_value(&mut add_type, spec.type_id, spec.name);
-                                    }
-                                });
-                            let full = self.config.widgets.len() >= 8;
-                            if button(ui, !full, BtnStyle::Secondary, "Add").clicked() {
-                                let mut w = DisplayWidget::new(add_type);
-                                // place near bottom-left if room, otherwise center
-                                w.x = 2;
-                                w.y = (64u8.saturating_sub(w.h)).min(12);
-                                w.w = w.w.min(128u8.saturating_sub(w.x));
-                                w.h = w.h.min(64u8.saturating_sub(w.y));
-                                self.config.widgets.push(w);
-                                self.selected_widget = Some(self.config.widgets.len() - 1);
-                                self.mark_changed();
-                            }
-                        });
-                    });
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                let mut screensaver_on = self.config.screensaver_enabled();
+                if ui
+                    .checkbox(&mut screensaver_on, "Open screensaver after idle")
+                    .changed()
+                {
+                    self.config.set_screensaver_enabled(screensaver_on);
+                    self.mark_changed();
+                }
+                let mut idle = self.config.gallery_idle_sec.max(5) as u32;
+                if ui
+                    .add_enabled(
+                        screensaver_on,
+                        egui::Slider::new(&mut idle, 5..=300).suffix(" s"),
+                    )
+                    .changed()
+                {
+                    self.config.gallery_idle_sec = idle.min(3600) as u16;
+                    self.mark_changed();
+                }
+                if !screensaver_on {
+                    ui.label(
+                        egui::RichText::new("(auto-screensaver off)")
+                            .size(11.0)
+                            .color(theme::TEXT_MUTED),
+                    );
+                }
+            });
 
-                    ui.add_space(10.0);
-
-                    section_card(ui, |ui| {
-                        ui.label(egui::RichText::new("Selected widget").size(14.0).strong());
-                        let Some(idx) = self.selected_widget else {
-                            ui.label(egui::RichText::new("Click a widget on the canvas or in the list to edit it.").size(12.0).color(theme::TEXT_MUTED));
-                            return;
-                        };
-                        if idx >= self.config.widgets.len() {
-                            self.selected_widget = None;
-                            return;
-                        }
-                        let spec = widget_spec(self.config.widgets[idx].type_id);
-                        ui.label(egui::RichText::new(spec.name).size(13.0).strong().color(theme::ACCENT_SOFT_FG));
-                        ui.label(egui::RichText::new(spec.desc).size(11.5).color(theme::TEXT_MUTED));
-                        ui.add_space(4.0);
-                        let mut changed = false;
-                        {
-                            let w = &mut self.config.widgets[idx];
-                            ui.horizontal(|ui| {
-                                ui.label("X"); if ui.add(egui::DragValue::new(&mut w.x).range(0..=127)).changed() { changed = true; }
-                                ui.label("Y"); if ui.add(egui::DragValue::new(&mut w.y).range(0..=63)).changed() { changed = true; }
-                                ui.label("W"); if ui.add(egui::DragValue::new(&mut w.w).range(4..=128)).changed() { changed = true; }
-                                ui.label("H"); if ui.add(egui::DragValue::new(&mut w.h).range(4..=64)).changed() { changed = true; }
-                            });
-                            w.w = w.w.max(4).min(128u8.saturating_sub(w.x).max(4));
-                            w.h = w.h.max(4).min(64u8.saturating_sub(w.y).max(4));
-
-                            if !spec.p1_options.is_empty() {
-                                ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new(if spec.p1_label.is_empty() { "Option" } else { spec.p1_label }).size(12.0).color(theme::TEXT_SECONDARY));
-                                    let cur = *spec.p1_options.get(w.p1 as usize).unwrap_or(&"");
-                                    egui::ComboBox::from_id_salt("widget_p1").selected_text(cur).show_ui(ui, |ui| {
-                                        for (i, opt) in spec.p1_options.iter().enumerate() {
-                                            if ui.selectable_value(&mut w.p1, i as u8, *opt).changed() { changed = true; }
-                                        }
-                                    });
-                                });
-                            }
-                            if !spec.p2_options.is_empty() {
-                                ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new(if spec.p2_label.is_empty() { "Option 2" } else { spec.p2_label }).size(12.0).color(theme::TEXT_SECONDARY));
-                                    let cur = *spec.p2_options.get(w.p2 as usize).unwrap_or(&"");
-                                    egui::ComboBox::from_id_salt("widget_p2").selected_text(cur).show_ui(ui, |ui| {
-                                        for (i, opt) in spec.p2_options.iter().enumerate() {
-                                            if ui.selectable_value(&mut w.p2, i as u8, *opt).changed() { changed = true; }
-                                        }
-                                    });
-                                });
-                            }
-                            if w.type_id == DW_CUSTOM_TEXT || spec.has_text {
-                                ui.horizontal(|ui| {
-                                    ui.label(egui::RichText::new("Text").size(12.0).color(theme::TEXT_SECONDARY));
-                                    if ui.add(egui::TextEdit::singleline(&mut w.text).char_limit(15).desired_width(200.0)).changed() {
-                                        changed = true;
-                                    }
-                                });
-                            }
-                        }
-                        if changed {
-                            self.mark_changed();
-                        }
-                    });
-
-                    ui.add_space(10.0);
-                    section_card(ui, |ui| {
-                        ui.label(egui::RichText::new("On-device controls").size(13.0).strong());
-                        ui.label(egui::RichText::new("Short click: open menu / next item\nHold 1 s in menu: activate item\nDouble click anywhere: lock vault (wipe key)\nMenu items: Gallery · Lock Vault · Flash Mode · Contrast · LED Bright · Panel · Exit\nLegacy 5 s hold still enters Flash Mode when menu is closed.").size(11.5).color(theme::TEXT_SECONDARY));
-                        ui.add_space(4.0);
-                        ui.label(egui::RichText::new("Wake the constructor: edits are first applied in RAM for live preview; press “Save to device” to persist them in ESP32 LittleFS.").size(11.0).color(theme::TEXT_MUTED));
-                    });
-                });
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                if button(ui, !self.busy, BtnStyle::Primary, "Save to device").clicked() {
+                    self.busy = true;
+                    self.preview_pending = false;
+                    let _ = self.worker_tx.send(Job::Save(self.config.clone()));
+                }
+                if button(ui, !self.busy, BtnStyle::Secondary, "Reload").clicked() {
+                    self.busy = true;
+                    let _ = self.worker_tx.send(Job::LoadAll);
+                }
+                if button(ui, true, BtnStyle::Secondary, "Default").clicked() {
+                    let keep_flags = self.config.flags;
+                    let keep_idle = self.config.gallery_idle_sec;
+                    let keep_panel = self.config.panel;
+                    self.config = DisplayConfig::default();
+                    self.config.flags = keep_flags;
+                    self.config.gallery_idle_sec = keep_idle;
+                    self.config.panel = keep_panel;
+                    self.selected_widget = None;
+                    self.mark_changed();
+                }
+                if button(ui, true, BtnStyle::Secondary, "Minimal").clicked() {
+                    self.config.widgets = vec![
+                        DisplayWidget {
+                            type_id: DW_HEADER,
+                            x: 0,
+                            y: 0,
+                            w: 128,
+                            h: 10,
+                            p1: 0,
+                            p2: 0,
+                            text: String::new(),
+                        },
+                        DisplayWidget {
+                            type_id: DW_SPACE_RING,
+                            x: 4,
+                            y: 12,
+                            w: 48,
+                            h: 48,
+                            p1: 0,
+                            p2: 0,
+                            text: String::new(),
+                        },
+                        DisplayWidget {
+                            type_id: DW_SPEED_READ,
+                            x: 58,
+                            y: 16,
+                            w: 68,
+                            h: 13,
+                            p1: 0,
+                            p2: 0,
+                            text: String::new(),
+                        },
+                        DisplayWidget {
+                            type_id: DW_SPEED_WRITE,
+                            x: 58,
+                            y: 34,
+                            w: 68,
+                            h: 13,
+                            p1: 0,
+                            p2: 0,
+                            text: String::new(),
+                        },
+                    ];
+                    self.selected_widget = Some(0);
+                    self.mark_changed();
+                }
+                if button(ui, true, BtnStyle::Secondary, "Speeds").clicked() {
+                    self.config.widgets = vec![
+                        DisplayWidget {
+                            type_id: DW_HEADER,
+                            x: 0,
+                            y: 0,
+                            w: 128,
+                            h: 10,
+                            p1: 0,
+                            p2: 0,
+                            text: String::new(),
+                        },
+                        DisplayWidget {
+                            type_id: DW_BIG_VALUE,
+                            x: 0,
+                            y: 12,
+                            w: 64,
+                            h: 24,
+                            p1: 1,
+                            p2: 2,
+                            text: String::new(),
+                        },
+                        DisplayWidget {
+                            type_id: DW_BIG_VALUE,
+                            x: 64,
+                            y: 12,
+                            w: 64,
+                            h: 24,
+                            p1: 2,
+                            p2: 2,
+                            text: String::new(),
+                        },
+                        DisplayWidget {
+                            type_id: DW_SPEED_GRAPH,
+                            x: 0,
+                            y: 40,
+                            w: 128,
+                            h: 24,
+                            p1: 0,
+                            p2: 0,
+                            text: String::new(),
+                        },
+                    ];
+                    self.selected_widget = Some(1);
+                    self.mark_changed();
+                }
+                if button(ui, true, BtnStyle::Secondary, "Gallery").clicked() {
+                    self.config.widgets = vec![DisplayWidget {
+                        type_id: DW_GALLERY,
+                        x: 0,
+                        y: 0,
+                        w: 128,
+                        h: 64,
+                        p1: 1,
+                        p2: 0,
+                        text: String::new(),
+                    }];
+                    self.selected_widget = Some(0);
+                    self.mark_changed();
+                }
             });
         });
     }
 
+    fn render_widgets_list_card(&mut self, ui: &mut egui::Ui) {
+        section_card(ui, |ui| {
+            ui.label(egui::RichText::new("Widgets").size(14.0).strong());
+            ui.label(
+                egui::RichText::new("Up to 8 widgets. Later widgets draw on top.")
+                    .size(11.0)
+                    .color(theme::TEXT_MUTED),
+            );
+            ui.add_space(4.0);
+            let mut action: Option<(usize, i32)> = None;
+            let mut new_selected: Option<usize> = self.selected_widget;
+            egui::ScrollArea::vertical()
+                .id_salt("widget_list")
+                .max_height(170.0)
+                .show(ui, |ui| {
+                    let len = self.config.widgets.len();
+                    for i in 0..len {
+                        let w = &self.config.widgets[i];
+                        let spec = widget_spec(w.type_id);
+                        let selected = self.selected_widget == Some(i);
+                        ui.horizontal(|ui| {
+                            let label = format!(
+                                "#{} {} [{},{} {}×{}]",
+                                i + 1,
+                                spec.name,
+                                w.x,
+                                w.y,
+                                w.w,
+                                w.h
+                            );
+                            if ui
+                                .selectable_label(selected, egui::RichText::new(label).size(12.0))
+                                .clicked()
+                            {
+                                new_selected = Some(i);
+                            }
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui.add(egui::Button::new("✕").small()).clicked() {
+                                        action = Some((i, 99));
+                                    }
+                                    if ui
+                                        .add_enabled(i + 1 < len, egui::Button::new("↓").small())
+                                        .clicked()
+                                    {
+                                        action = Some((i, 1));
+                                    }
+                                    if ui
+                                        .add_enabled(i > 0, egui::Button::new("↑").small())
+                                        .clicked()
+                                    {
+                                        action = Some((i, -1));
+                                    }
+                                },
+                            );
+                        });
+                    }
+                });
+            self.selected_widget = new_selected;
+            if let Some((i, kind)) = action {
+                match kind {
+                    -1 => {
+                        if i > 0 {
+                            self.config.widgets.swap(i, i - 1);
+                            self.selected_widget = Some(i - 1);
+                        }
+                    }
+                    1 => {
+                        if i + 1 < self.config.widgets.len() {
+                            self.config.widgets.swap(i, i + 1);
+                            self.selected_widget = Some(i + 1);
+                        }
+                    }
+                    _ => {
+                        if i < self.config.widgets.len() {
+                            self.config.widgets.remove(i);
+                            self.selected_widget = if self.config.widgets.is_empty() {
+                                None
+                            } else {
+                                Some(i.min(self.config.widgets.len() - 1))
+                            };
+                        }
+                    }
+                }
+                self.mark_changed();
+            }
+
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new("Add widget")
+                        .size(12.0)
+                        .color(theme::TEXT_SECONDARY),
+                );
+                egui::ComboBox::from_id_salt("add_widget_type")
+                    .selected_text(widget_spec(self.add_widget_type).name)
+                    .show_ui(ui, |ui| {
+                        for spec in WIDGET_SPECS {
+                            ui.selectable_value(&mut self.add_widget_type, spec.type_id, spec.name);
+                        }
+                    });
+                let full = self.config.widgets.len() >= 8;
+                if button(ui, !full, BtnStyle::Secondary, "Add").clicked() {
+                    let mut w = DisplayWidget::new(self.add_widget_type);
+                    w.x = 2;
+                    w.y = (64u8.saturating_sub(w.h)).min(12);
+                    w.w = w.w.min(128u8.saturating_sub(w.x));
+                    w.h = w.h.min(64u8.saturating_sub(w.y));
+                    self.config.widgets.push(w);
+                    self.selected_widget = Some(self.config.widgets.len() - 1);
+                    self.mark_changed();
+                }
+            });
+        });
+    }
+
+    fn render_selected_widget_card(&mut self, ui: &mut egui::Ui) {
+        section_card(ui, |ui| {
+            ui.label(egui::RichText::new("Selected widget").size(14.0).strong());
+            let Some(idx) = self.selected_widget else {
+                ui.label(
+                    egui::RichText::new(
+                        "Click a widget on the canvas or in the list to edit its properties.",
+                    )
+                    .size(12.0)
+                    .color(theme::TEXT_MUTED),
+                );
+                return;
+            };
+            if idx >= self.config.widgets.len() {
+                self.selected_widget = None;
+                return;
+            }
+            let spec = widget_spec(self.config.widgets[idx].type_id);
+            ui.label(
+                egui::RichText::new(spec.name)
+                    .size(13.0)
+                    .strong()
+                    .color(theme::ACCENT_SOFT_FG),
+            );
+            ui.label(
+                egui::RichText::new(spec.desc)
+                    .size(11.5)
+                    .color(theme::TEXT_MUTED),
+            );
+            ui.add_space(4.0);
+            let mut changed = false;
+            {
+                let w = &mut self.config.widgets[idx];
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("X");
+                    if ui.add(egui::DragValue::new(&mut w.x).range(0..=127)).changed() {
+                        changed = true;
+                    }
+                    ui.label("Y");
+                    if ui.add(egui::DragValue::new(&mut w.y).range(0..=63)).changed() {
+                        changed = true;
+                    }
+                    ui.label("W");
+                    if ui.add(egui::DragValue::new(&mut w.w).range(4..=128)).changed() {
+                        changed = true;
+                    }
+                    ui.label("H");
+                    if ui.add(egui::DragValue::new(&mut w.h).range(4..=64)).changed() {
+                        changed = true;
+                    }
+                });
+                w.w = w.w.max(4).min(128u8.saturating_sub(w.x).max(4));
+                w.h = w.h.max(4).min(64u8.saturating_sub(w.y).max(4));
+
+                if !spec.p1_options.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new(if spec.p1_label.is_empty() {
+                                "Option"
+                            } else {
+                                spec.p1_label
+                            })
+                            .size(12.0)
+                            .color(theme::TEXT_SECONDARY),
+                        );
+                        let cur = *spec.p1_options.get(w.p1 as usize).unwrap_or(&"");
+                        egui::ComboBox::from_id_salt("widget_p1")
+                            .selected_text(cur)
+                            .show_ui(ui, |ui| {
+                                for (i, opt) in spec.p1_options.iter().enumerate() {
+                                    if ui.selectable_value(&mut w.p1, i as u8, *opt).changed() {
+                                        changed = true;
+                                    }
+                                }
+                            });
+                    });
+                }
+                if !spec.p2_options.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new(if spec.p2_label.is_empty() {
+                                "Option 2"
+                            } else {
+                                spec.p2_label
+                            })
+                            .size(12.0)
+                            .color(theme::TEXT_SECONDARY),
+                        );
+                        let cur = *spec.p2_options.get(w.p2 as usize).unwrap_or(&"");
+                        egui::ComboBox::from_id_salt("widget_p2")
+                            .selected_text(cur)
+                            .show_ui(ui, |ui| {
+                                for (i, opt) in spec.p2_options.iter().enumerate() {
+                                    if ui.selectable_value(&mut w.p2, i as u8, *opt).changed() {
+                                        changed = true;
+                                    }
+                                }
+                            });
+                    });
+                }
+                if w.type_id == DW_CUSTOM_TEXT || spec.has_text {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new("Text")
+                                .size(12.0)
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                        let tw = (ui.available_width() - 12.0).clamp(100.0, 220.0);
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut w.text)
+                                    .char_limit(15)
+                                    .desired_width(tw),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    });
+                }
+            }
+            if changed {
+                self.mark_changed();
+            }
+        });
+    }
+
+    fn render_controls_help_card(&self, ui: &mut egui::Ui) {
+        section_card(ui, |ui| {
+            ui.label(egui::RichText::new("On-device controls").size(13.0).strong());
+            ui.label(
+                egui::RichText::new(
+                    "• Short click on main screen: open menu (auto-closes after 10 s)\n\
+                     • Short click during screensaver / error alert: close & return to main screen\n\
+                     • Short click in menu / logs / value bar: next item, scroll log, or step value (+20%)\n\
+                     • Hold ~0.85 s in menu: activate item (Logs / Contrast / LED Bright; Hold exits)\n\
+                     • Triple click (3×) on main screen: lock vault immediately\n\
+                     • Hold 5 s on main screen: enter USB OTA Flash Mode",
+                )
+                .size(11.5)
+                .color(theme::TEXT_SECONDARY),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(
+                    "Edits preview live in ESP32 RAM; click “Save to device” to persist in LittleFS.",
+                )
+                .size(11.0)
+                .color(theme::TEXT_MUTED),
+            );
+        });
+    }
+
+    fn render_constructor(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let avail = ui.available_width();
+        let gap = 12.0;
+
+        if avail >= 880.0 {
+            let left_w = (avail * 0.56).clamp(480.0, 560.0);
+            let right_w = (avail - left_w - gap).max(280.0);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.allocate_ui_with_layout(
+                    Vec2::new(left_w, 0.0),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        ui.set_width(left_w);
+                        self.render_constructor_canvas_card(ui, ctx);
+                    },
+                );
+                ui.allocate_ui_with_layout(
+                    Vec2::new(right_w, 0.0),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        ui.set_width(right_w);
+                        self.render_widgets_list_card(ui);
+                        ui.add_space(10.0);
+                        self.render_selected_widget_card(ui);
+                        ui.add_space(10.0);
+                        self.render_controls_help_card(ui);
+                    },
+                );
+            });
+        } else {
+            // Responsive windowed mode: full-width canvas card on top, neat 2-col or 1-col below
+            self.render_constructor_canvas_card(ui, ctx);
+            ui.add_space(12.0);
+            if avail >= 560.0 {
+                let col_w = (avail - gap) * 0.5;
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = gap;
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(col_w, 0.0),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            ui.set_width(col_w);
+                            self.render_widgets_list_card(ui);
+                        },
+                    );
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(col_w, 0.0),
+                        egui::Layout::top_down(egui::Align::LEFT),
+                        |ui| {
+                            ui.set_width(col_w);
+                            self.render_selected_widget_card(ui);
+                        },
+                    );
+                });
+            } else {
+                self.render_widgets_list_card(ui);
+                ui.add_space(10.0);
+                self.render_selected_widget_card(ui);
+            }
+            ui.add_space(10.0);
+            self.render_controls_help_card(ui);
+        }
+    }
+
     fn constructor_canvas(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let size = Vec2::new(DISPLAY_WIDTH as f32 * CANVAS_SCALE, DISPLAY_HEIGHT as f32 * CANVAS_SCALE + 14.0);
+        let max_canvas_w = ui.available_width().max(256.0);
+        let scale = (max_canvas_w / DISPLAY_WIDTH as f32).clamp(2.0, MAX_CANVAS_SCALE);
+        let cw = DISPLAY_WIDTH as f32 * scale;
+        let ch = DISPLAY_HEIGHT as f32 * scale;
+        let size = Vec2::new(cw, ch + 16.0);
+
         let (outer, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
-        let canvas = Rect::from_min_size(outer.min, Vec2::new(DISPLAY_WIDTH as f32 * CANVAS_SCALE, DISPLAY_HEIGHT as f32 * CANVAS_SCALE));
+        let canvas = Rect::from_min_size(outer.min, Vec2::new(cw, ch));
         let p = ui.painter_at(outer);
 
         // Bezel
         p.rect_filled(outer, CornerRadius::same(8), Color32::from_rgb(12, 14, 18));
-        // Preview framebuffer
         if let Some(tex) = &self.preview_tex {
             p.image(
                 tex.id(),
@@ -1135,28 +1582,37 @@ impl DisplayTab {
                 theme::TEXT_MUTED,
             );
         }
+
         // Subtle pixel grid (every 8 px in display units)
         for gx in (0..=128).step_by(8) {
-            let x = canvas.left() + gx as f32 * CANVAS_SCALE;
+            let x = canvas.left() + gx as f32 * scale;
             p.line_segment(
                 [Pos2::new(x, canvas.top()), Pos2::new(x, canvas.bottom())],
-                Stroke::new(1.0, Color32::from_rgba_unmultiplied(70, 110, 160, 28)),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(70, 110, 160, 28)),
             );
         }
         for gy in (0..=64).step_by(8) {
-            let y = canvas.top() + gy as f32 * CANVAS_SCALE;
+            let y = canvas.top() + gy as f32 * scale;
             p.line_segment(
                 [Pos2::new(canvas.left(), y), Pos2::new(canvas.right(), y)],
-                Stroke::new(1.0, Color32::from_rgba_unmultiplied(70, 110, 160, 28)),
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(70, 110, 160, 28)),
             );
         }
-        p.rect_stroke(canvas, CornerRadius::same(0), Stroke::new(1.0, theme::BORDER_STRONG), StrokeKind::Inside);
+        p.rect_stroke(
+            canvas,
+            CornerRadius::same(0),
+            Stroke::new(1.0_f32, theme::BORDER_STRONG),
+            StrokeKind::Inside,
+        );
 
         // Widget outlines
         for (i, w) in self.config.widgets.iter().enumerate() {
             let r = Rect::from_min_size(
-                Pos2::new(canvas.left() + w.x as f32 * CANVAS_SCALE, canvas.top() + w.y as f32 * CANVAS_SCALE),
-                Vec2::new(w.w as f32 * CANVAS_SCALE, w.h as f32 * CANVAS_SCALE),
+                Pos2::new(
+                    canvas.left() + w.x as f32 * scale,
+                    canvas.top() + w.y as f32 * scale,
+                ),
+                Vec2::new(w.w as f32 * scale, w.h as f32 * scale),
             );
             let selected = self.selected_widget == Some(i);
             let hovered = resp.hover_pos().map_or(false, |pos| r.contains(pos));
@@ -1170,46 +1626,66 @@ impl DisplayTab {
             p.rect_stroke(
                 r.shrink(0.5),
                 CornerRadius::same(2),
-                Stroke::new(if selected { 2.0 } else { 1.0 }, stroke_col),
+                Stroke::new(if selected { 2.0_f32 } else { 1.0_f32 }, stroke_col),
                 StrokeKind::Inside,
             );
             if selected || hovered {
                 let tag = format!("#{} {}", i + 1, widget_spec(w.type_id).name);
                 let tag_pos = Pos2::new(r.left() + 3.0, (r.top() - 11.0).max(canvas.top() + 1.0));
-                let galley = ui.fonts(|f| f.layout_no_wrap(tag, egui::FontId::proportional(10.5), Color32::WHITE));
-                let bg = Rect::from_min_size(tag_pos - Vec2::new(2.0, 0.0), galley.size() + Vec2::new(4.0, 2.0));
-                p.rect_filled(bg, CornerRadius::same(2), Color32::from_rgba_unmultiplied(20, 28, 44, 225));
+                let galley = ui.fonts(|f| {
+                    f.layout_no_wrap(tag, egui::FontId::proportional(10.5), Color32::WHITE)
+                });
+                let bg = Rect::from_min_size(
+                    tag_pos - Vec2::new(2.0, 0.0),
+                    galley.size() + Vec2::new(4.0, 2.0),
+                );
+                p.rect_filled(
+                    bg,
+                    CornerRadius::same(2),
+                    Color32::from_rgba_unmultiplied(20, 28, 44, 225),
+                );
                 p.galley(tag_pos, galley, Color32::WHITE);
             }
             if selected {
                 let hs = 10.0;
                 let hr = Rect::from_min_max(r.max - Vec2::splat(hs), r.max);
                 p.rect_filled(hr, CornerRadius::same(1), theme::ACCENT);
-                p.rect_stroke(hr, CornerRadius::same(1), Stroke::new(1.0, Color32::WHITE), StrokeKind::Inside);
+                p.rect_stroke(
+                    hr,
+                    CornerRadius::same(1),
+                    Stroke::new(1.0_f32, Color32::WHITE),
+                    StrokeKind::Inside,
+                );
             }
         }
 
-        // Hint strip under the canvas
         p.text(
-            Pos2::new(outer.left() + 2.0, canvas.bottom() + 2.0),
+            Pos2::new(outer.left() + 4.0, canvas.bottom() + 2.0),
             egui::Align2::LEFT_TOP,
-            "128×64 · drag to move · drag the blue corner handle to resize",
+            "128×64 · drag to move · drag blue corner to resize",
             egui::FontId::proportional(10.0),
             theme::TEXT_MUTED,
         );
 
-        // Pointer interaction
         let to_disp = |pos: Pos2| -> (f32, f32) {
-            ((pos.x - canvas.left()) / CANVAS_SCALE, (pos.y - canvas.top()) / CANVAS_SCALE)
+            (
+                (pos.x - canvas.left()) / scale,
+                (pos.y - canvas.top()) / scale,
+            )
         };
         if resp.drag_started() {
             if let Some(pos) = resp.interact_pointer_pos() {
                 let (lx, ly) = to_disp(pos);
                 let mut hit: Option<usize> = None;
                 for (i, w) in self.config.widgets.iter().enumerate().rev() {
-                    let in_rect = lx >= w.x as f32 && lx < (w.x + w.w) as f32 && ly >= w.y as f32 && ly < (w.y + w.h) as f32;
-                    let near_corner = lx >= (w.x + w.w) as f32 - 4.5 && lx <= (w.x + w.w) as f32 + 1.0
-                        && ly >= (w.y + w.h) as f32 - 4.5 && ly <= (w.y + w.h) as f32 + 1.0;
+                    let in_rect = lx >= w.x as f32
+                        && lx < (w.x + w.w) as f32
+                        && ly >= w.y as f32
+                        && ly < (w.y + w.h) as f32;
+                    let near_corner = lx >= (w.x + w.w) as f32 - 4.5
+                        && lx <= (w.x + w.w) as f32 + 1.0
+                        && ly >= (w.y + w.h) as f32 - 4.5
+                        && ly <= (w.y + w.h) as f32 + 1.0;
                     if near_corner {
                         hit = Some(i);
                         self.selected_widget = Some(i);
@@ -1236,7 +1712,11 @@ impl DisplayTab {
             if let (Some(drag), Some(pos)) = (self.drag, ctx.input(|i| i.pointer.interact_pos())) {
                 let (lx, ly) = to_disp(pos);
                 match drag {
-                    DragMode::Move { idx, grab_x, grab_y } => {
+                    DragMode::Move {
+                        idx,
+                        grab_x,
+                        grab_y,
+                    } => {
                         if let Some(w) = self.config.widgets.get_mut(idx) {
                             let nx = (lx - grab_x).round() as i32;
                             let ny = (ly - grab_y).round() as i32;
@@ -1251,8 +1731,12 @@ impl DisplayTab {
                     }
                     DragMode::Resize { idx } => {
                         if let Some(w) = self.config.widgets.get_mut(idx) {
-                            let nw = (lx.round() as i32 - w.x as i32).clamp(4, (DISPLAY_WIDTH as i32 - w.x as i32).max(4)) as u8;
-                            let nh = (ly.round() as i32 - w.y as i32).clamp(4, (DISPLAY_HEIGHT as i32 - w.y as i32).max(4)) as u8;
+                            let nw = (lx.round() as i32 - w.x as i32)
+                                .clamp(4, (DISPLAY_WIDTH as i32 - w.x as i32).max(4))
+                                as u8;
+                            let nh = (ly.round() as i32 - w.y as i32)
+                                .clamp(4, (DISPLAY_HEIGHT as i32 - w.y as i32).max(4))
+                                as u8;
                             if nw != w.w || nh != w.h {
                                 w.w = nw;
                                 w.h = nh;
@@ -1271,7 +1755,11 @@ impl DisplayTab {
                 let (lx, ly) = to_disp(pos);
                 let mut hit: Option<usize> = None;
                 for (i, w) in self.config.widgets.iter().enumerate().rev() {
-                    if lx >= w.x as f32 && lx < (w.x + w.w) as f32 && ly >= w.y as f32 && ly < (w.y + w.h) as f32 {
+                    if lx >= w.x as f32
+                        && lx < (w.x + w.w) as f32
+                        && ly >= w.y as f32
+                        && ly < (w.y + w.h) as f32
+                    {
                         hit = Some(i);
                         break;
                     }
@@ -1279,6 +1767,512 @@ impl DisplayTab {
                 self.selected_widget = hit;
             }
         }
+    }
+
+    fn render_gallery_source_card(&mut self, ui: &mut egui::Ui) {
+        section_card(ui, |ui| {
+            ui.label(egui::RichText::new("Source image / GIF").size(14.0).strong());
+            ui.label(
+                egui::RichText::new(
+                    "PNG · JPEG · GIF · WebP · BMP. Converted to 128×64 1-bit OLED frames in ESP32 flash.",
+                )
+                .size(11.0)
+                .color(theme::TEXT_MUTED),
+            );
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if button(ui, true, BtnStyle::Primary, "Choose file…").clicked() {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .add_filter(
+                            "Images & GIF",
+                            &["png", "jpg", "jpeg", "gif", "webp", "bmp"],
+                        )
+                        .pick_file()
+                    {
+                        self.load_source_file(path);
+                    }
+                }
+                if let Some(path) = &self.source_path {
+                    ui.label(
+                        egui::RichText::new(
+                            path.file_name().and_then(|s| s.to_str()).unwrap_or(""),
+                        )
+                        .size(12.0)
+                        .color(theme::TEXT_SECONDARY),
+                    );
+                } else {
+                    ui.label(
+                        egui::RichText::new("no file selected")
+                            .size(12.0)
+                            .color(theme::TEXT_MUTED),
+                    );
+                }
+            });
+            if let Some(src) = &self.source {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Decoded {} frame(s) · {}×{} px · {:.1} s",
+                        src.frames.len(),
+                        src.orig_dims.0,
+                        src.orig_dims.1,
+                        src.total_ms as f32 / 1000.0
+                    ))
+                    .size(11.0)
+                    .color(theme::TEXT_MUTED),
+                );
+            }
+            if let Some(err) = &self.convert_err {
+                ui.colored_label(theme::DANGER_FG, err);
+            }
+
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new("Display parameters").size(13.0).strong());
+            ui.add_space(2.0);
+
+            let mut changed = false;
+            let slider_w = (ui.available_width() - 145.0).clamp(90.0, 210.0);
+            let prev_spacing = ui.spacing().slider_width;
+            ui.spacing_mut().slider_width = slider_w;
+
+            egui::Grid::new("gallery_params_grid")
+                .num_columns(2)
+                .spacing([12.0, 7.0])
+                .show(ui, |ui| {
+                    ui.label(
+                        egui::RichText::new("Fit")
+                            .size(12.0)
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                    egui::ComboBox::from_id_salt("gallery_fit")
+                        .selected_text(match self.opts.fit {
+                            1 => "Cover (crop)",
+                            2 => "Stretch (128×64)",
+                            3 => "Center (1:1 / no upscale)",
+                            _ => "Contain (letterbox)",
+                        })
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_value(&mut self.opts.fit, 0, "Contain (letterbox)")
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            if ui
+                                .selectable_value(
+                                    &mut self.opts.fit,
+                                    3,
+                                    "Center (1:1 / no upscale)",
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            if ui
+                                .selectable_value(&mut self.opts.fit, 1, "Cover (crop)")
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            if ui
+                                .selectable_value(&mut self.opts.fit, 2, "Stretch (128×64)")
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        });
+                    ui.end_row();
+
+                    ui.label(
+                        egui::RichText::new("Background")
+                            .size(12.0)
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                    egui::ComboBox::from_id_salt("gallery_bg_fill")
+                        .selected_text(match self.opts.bg_fill {
+                            1 => "White (lit)",
+                            2 => "Checker 50%",
+                            3 => "Dots 25%",
+                            4 => "Diagonal stripes",
+                            _ => "Black (off)",
+                        })
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_value(&mut self.opts.bg_fill, 0, "Black (off)")
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            if ui
+                                .selectable_value(&mut self.opts.bg_fill, 1, "White (lit)")
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            if ui
+                                .selectable_value(&mut self.opts.bg_fill, 2, "Checker 50%")
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            if ui
+                                .selectable_value(&mut self.opts.bg_fill, 3, "Dots 25%")
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            if ui
+                                .selectable_value(&mut self.opts.bg_fill, 4, "Diagonal stripes")
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        });
+                    ui.end_row();
+
+                    ui.label(
+                        egui::RichText::new("Dither")
+                            .size(12.0)
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                    egui::ComboBox::from_id_salt("gallery_dither")
+                        .selected_text(match self.opts.dither {
+                            1 => "Atkinson",
+                            2 => "Bayer 4×4",
+                            3 => "Threshold",
+                            _ => "Floyd–Steinberg",
+                        })
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_value(&mut self.opts.dither, 0, "Floyd–Steinberg")
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            if ui
+                                .selectable_value(&mut self.opts.dither, 1, "Atkinson")
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            if ui
+                                .selectable_value(&mut self.opts.dither, 2, "Bayer 4×4")
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            if ui
+                                .selectable_value(&mut self.opts.dither, 3, "Threshold")
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        });
+                    ui.end_row();
+
+                    ui.label(
+                        egui::RichText::new("Brightness")
+                            .size(12.0)
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                    if ui
+                        .add(egui::Slider::new(&mut self.opts.brightness, -100..=100))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.end_row();
+
+                    ui.label(
+                        egui::RichText::new("Contrast")
+                            .size(12.0)
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                    if ui
+                        .add(egui::Slider::new(&mut self.opts.contrast, -100..=100))
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    ui.end_row();
+
+                    ui.label(
+                        egui::RichText::new("Threshold")
+                            .size(12.0)
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                    let mut th = self.opts.threshold as u32;
+                    if ui.add(egui::Slider::new(&mut th, 1..=254)).changed() {
+                        self.opts.threshold = th as u8;
+                        changed = true;
+                    }
+                    ui.end_row();
+
+                    ui.label(
+                        egui::RichText::new("Target FPS")
+                            .size(12.0)
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                    let mut fps = self.opts.fps as u32;
+                    if ui.add(egui::Slider::new(&mut fps, 1..=15)).changed() {
+                        self.opts.fps = fps as u8;
+                        changed = true;
+                    }
+                    ui.end_row();
+
+                    ui.label(
+                        egui::RichText::new("Max frames")
+                            .size(12.0)
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                    let mut mf = self.opts.max_frames as u32;
+                    if ui.add(egui::Slider::new(&mut mf, 1..=80)).changed() {
+                        self.opts.max_frames = mf as u8;
+                        changed = true;
+                    }
+                    ui.end_row();
+                });
+
+            ui.spacing_mut().slider_width = prev_spacing;
+            ui.add_space(4.0);
+            if ui
+                .checkbox(&mut self.opts.invert, "Invert image polarity")
+                .changed()
+            {
+                changed = true;
+            }
+            if changed {
+                self.opts_dirty = true;
+            }
+        });
+    }
+
+    fn render_gallery_upload_card(&mut self, ui: &mut egui::Ui) {
+        section_card(ui, |ui| {
+            ui.label(egui::RichText::new("Upload to ESP32").size(14.0).strong());
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new("Asset name")
+                        .size(12.0)
+                        .color(theme::TEXT_SECONDARY),
+                );
+                let tw = (ui.available_width() - 8.0).clamp(120.0, 220.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.gallery_name)
+                        .desired_width(tw)
+                        .hint_text("my_animation"),
+                );
+            });
+            let clean = if self.gallery_name.trim().is_empty() {
+                String::new()
+            } else {
+                sanitize_asset_name(self.gallery_name.trim())
+            };
+            if !clean.is_empty() {
+                ui.label(
+                    egui::RichText::new(format!("Stored on device as {}", clean))
+                        .size(11.0)
+                        .color(theme::TEXT_MUTED),
+                );
+            }
+            if let Some(conv) = &self.converted {
+                let bytes = 12 + conv.frames.len() * FB_BYTES;
+                let dur_ms = conv.frames.len() as u64 * 1000 / conv.fps.max(1) as u64;
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{} frames · {} fps · {:.2} s · {:.1} KB (1-bit 128×64)",
+                        conv.frames.len(),
+                        conv.fps,
+                        dur_ms as f32 / 1000.0,
+                        bytes as f32 / 1024.0
+                    ))
+                    .size(12.0)
+                    .color(theme::SUCCESS_FG),
+                );
+            }
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                let can_upload = self.converted.is_some() && !clean.is_empty() && !self.busy;
+                if button(ui, can_upload, BtnStyle::Primary, "Upload to device").clicked() {
+                    if let Some(conv) = &self.converted {
+                        self.busy = true;
+                        let data = conv.to_evg_bytes();
+                        let _ = self.worker_tx.send(Job::Upload {
+                            name: clean.clone(),
+                            data,
+                        });
+                    }
+                }
+                if self.busy {
+                    ui.spinner();
+                    ui.label(
+                        egui::RichText::new("working…")
+                            .size(12.0)
+                            .color(theme::TEXT_MUTED),
+                    );
+                }
+            });
+        });
+    }
+
+    fn render_gallery_preview_card(&self, ui: &mut egui::Ui) {
+        section_card(ui, |ui| {
+            ui.label(egui::RichText::new("Monochrome preview").size(14.0).strong());
+            ui.add_space(6.0);
+            let max_pw = ui.available_width().max(128.0);
+            let pscale = (max_pw / DISPLAY_WIDTH as f32).clamp(1.0, 2.0);
+            let (preview_rect, _) = ui.allocate_exact_size(
+                Vec2::new(DISPLAY_WIDTH as f32 * pscale, DISPLAY_HEIGHT as f32 * pscale),
+                Sense::hover(),
+            );
+            let p = ui.painter_at(preview_rect);
+            p.rect_filled(
+                preview_rect,
+                CornerRadius::same(6),
+                Color32::from_rgb(7, 12, 20),
+            );
+            if let Some(tex) = &self.local_tex {
+                p.image(
+                    tex.id(),
+                    preview_rect,
+                    Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            } else {
+                p.text(
+                    preview_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "choose an image or GIF",
+                    egui::FontId::proportional(12.0),
+                    theme::TEXT_MUTED,
+                );
+            }
+            p.rect_stroke(
+                preview_rect,
+                CornerRadius::same(6),
+                Stroke::new(1.0_f32, theme::BORDER),
+                StrokeKind::Inside,
+            );
+            if let Some(conv) = &self.converted {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "Frame {} / {}",
+                        self.local_frame + 1,
+                        conv.frames.len().max(1)
+                    ))
+                    .size(11.5)
+                    .color(theme::TEXT_MUTED),
+                );
+            }
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new(
+                    "Gallery assets live in 1.4 MB ESP32 LittleFS flash and stay available even when the vault is locked. Use Background fill above to fill margins around smaller or transparent images.",
+                )
+                .size(11.0)
+                .color(theme::TEXT_MUTED),
+            );
+        });
+    }
+
+    fn render_gallery_device_card(&mut self, ui: &mut egui::Ui) {
+        section_card(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("On device").size(14.0).strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if button(ui, !self.busy, BtnStyle::Secondary, "Refresh").clicked() {
+                        self.busy = true;
+                        let _ = self.worker_tx.send(Job::ListAssets);
+                    }
+                });
+            });
+            ui.add_space(4.0);
+            if self.assets.is_empty() {
+                ui.label(
+                    egui::RichText::new(
+                        "No gallery assets on the ESP32 yet. Convert an image/GIF and upload it.",
+                    )
+                    .size(12.0)
+                    .color(theme::TEXT_MUTED),
+                );
+            }
+            let mut to_delete: Option<String> = None;
+            egui::ScrollArea::vertical()
+                .id_salt("asset_list")
+                .max_height(260.0)
+                .show(ui, |ui| {
+                    for a in &self.assets {
+                        egui::Frame::new()
+                            .fill(theme::BG_SUBTLE)
+                            .stroke(Stroke::new(1.0_f32, theme::BORDER))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::same(8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                let row_w = ui.available_width();
+                                let text_max_w = (row_w - 68.0).max(80.0);
+                                ui.horizontal(|ui| {
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(text_max_w, 0.0),
+                                        egui::Layout::top_down(egui::Align::LEFT),
+                                        |ui| {
+                                            ui.set_max_width(text_max_w);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(&a.name)
+                                                        .size(12.5)
+                                                        .strong(),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(&a.name);
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{} frames · {} fps · {:.1} KB",
+                                                    a.frames,
+                                                    a.fps,
+                                                    a.size as f32 / 1024.0
+                                                ))
+                                                .size(11.0)
+                                                .color(theme::TEXT_MUTED),
+                                            );
+                                        },
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui
+                                                .add_enabled(
+                                                    !self.busy,
+                                                    egui::Button::new("Delete").small(),
+                                                )
+                                                .clicked()
+                                            {
+                                                to_delete = Some(a.name.clone());
+                                            }
+                                        },
+                                    );
+                                });
+                            });
+                        ui.add_space(4.0);
+                    }
+                });
+            if let Some(name) = to_delete {
+                self.busy = true;
+                let _ = self.worker_tx.send(Job::Delete { name });
+            }
+            ui.add_space(4.0);
+            let total_bytes: u32 = self.assets.iter().map(|a| a.size).sum();
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} asset(s) · {:.1} KB used of ~1.4 MB flash",
+                    self.assets.len(),
+                    total_bytes as f32 / 1024.0
+                ))
+                .size(11.0)
+                .color(theme::TEXT_MUTED),
+            );
+        });
     }
 
     fn render_gallery(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -1307,233 +2301,98 @@ impl DisplayTab {
                 if let Some(tex) = &mut self.local_tex {
                     tex.set(img, TextureOptions::NEAREST);
                 } else {
-                    self.local_tex = Some(ctx.load_texture("local_gallery_preview", img, TextureOptions::NEAREST));
+                    self.local_tex = Some(ctx.load_texture(
+                        "local_gallery_preview",
+                        img,
+                        TextureOptions::NEAREST,
+                    ));
                 }
             }
         }
 
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        let avail = ui.available_width();
+        let gap = 12.0;
+
+        if avail >= 1000.0 {
+            // Wide desktop: 3 balanced columns
+            let left_w = (avail * 0.38).clamp(350.0, 420.0);
+            let mid_w = 296.0;
+            let right_w = (avail - left_w - mid_w - gap * 2.0).max(270.0);
             ui.horizontal_top(|ui| {
-                // ----------------------- LEFT: conversion settings -----------------------
-                ui.vertical(|ui| {
-                    ui.set_width(410.0);
-                    section_card(ui, |ui| {
-                        ui.label(egui::RichText::new("Source image / GIF").size(14.0).strong());
-                        ui.label(egui::RichText::new("PNG · JPEG · GIF · WebP · BMP. Converted to 128×64 1-bit OLED frames in ESP32 flash.").size(11.0).color(theme::TEXT_MUTED));
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            if button(ui, true, BtnStyle::Primary, "Choose file…").clicked() {
-                                if let Some(path) = rfd::FileDialog::new()
-                                    .add_filter("Images & GIF", &["png", "jpg", "jpeg", "gif", "webp", "bmp"])
-                                    .pick_file()
-                                {
-                                    self.load_source_file(path);
-                                }
-                            }
-                            if let Some(path) = &self.source_path {
-                                ui.label(egui::RichText::new(path.file_name().and_then(|s| s.to_str()).unwrap_or("")).size(12.0).color(theme::TEXT_SECONDARY));
-                            } else {
-                                ui.label(egui::RichText::new("no file selected").size(12.0).color(theme::TEXT_MUTED));
-                            }
-                        });
-                        if let Some(src) = &self.source {
-                            let dims = src.frames.first().map(|f| (f.width(), f.height())).unwrap_or((0, 0));
-                            ui.label(egui::RichText::new(format!("Decoded {} frame(s) · {}×{} source cap · {:.1} s", src.frames.len(), dims.0, dims.1, src.total_ms as f32 / 1000.0)).size(11.0).color(theme::TEXT_MUTED));
-                        }
-                        if let Some(err) = &self.convert_err {
-                            ui.colored_label(theme::DANGER_FG, err);
-                        }
-                        ui.add_space(8.0);
-                        ui.label(egui::RichText::new("Display parameters").size(13.0).strong());
-                        let mut changed = false;
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("Fit").size(12.0).color(theme::TEXT_SECONDARY));
-                            egui::ComboBox::from_id_salt("gallery_fit").selected_text(match self.opts.fit { 1 => "Cover (crop)", 2 => "Stretch", _ => "Contain (letterbox)" }).show_ui(ui, |ui| {
-                                if ui.selectable_value(&mut self.opts.fit, 0, "Contain (letterbox)").changed() { changed = true; }
-                                if ui.selectable_value(&mut self.opts.fit, 1, "Cover (crop)").changed() { changed = true; }
-                                if ui.selectable_value(&mut self.opts.fit, 2, "Stretch").changed() { changed = true; }
-                            });
-                            ui.label(egui::RichText::new("Dither").size(12.0).color(theme::TEXT_SECONDARY));
-                            egui::ComboBox::from_id_salt("gallery_dither").selected_text(match self.opts.dither { 1 => "Atkinson", 2 => "Bayer 4×4", 3 => "Threshold", _ => "Floyd–Steinberg" }).show_ui(ui, |ui| {
-                                if ui.selectable_value(&mut self.opts.dither, 0, "Floyd–Steinberg").changed() { changed = true; }
-                                if ui.selectable_value(&mut self.opts.dither, 1, "Atkinson").changed() { changed = true; }
-                                if ui.selectable_value(&mut self.opts.dither, 2, "Bayer 4×4").changed() { changed = true; }
-                                if ui.selectable_value(&mut self.opts.dither, 3, "Threshold").changed() { changed = true; }
-                            });
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("Brightness").size(12.0).color(theme::TEXT_SECONDARY));
-                            if ui.add(egui::Slider::new(&mut self.opts.brightness, -100..=100)).changed() { changed = true; }
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("Contrast").size(12.0).color(theme::TEXT_SECONDARY));
-                            if ui.add(egui::Slider::new(&mut self.opts.contrast, -100..=100)).changed() { changed = true; }
-                        });
-                        ui.horizontal(|ui| {
-                            let mut th = self.opts.threshold as u32;
-                            ui.label(egui::RichText::new("Threshold").size(12.0).color(theme::TEXT_SECONDARY));
-                            if ui.add(egui::Slider::new(&mut th, 1..=254)).changed() { self.opts.threshold = th as u8; changed = true; }
-                            if ui.checkbox(&mut self.opts.invert, "Invert").changed() { changed = true; }
-                        });
-                        ui.horizontal(|ui| {
-                            let mut fps = self.opts.fps as u32;
-                            ui.label(egui::RichText::new("Target FPS").size(12.0).color(theme::TEXT_SECONDARY));
-                            if ui.add(egui::Slider::new(&mut fps, 1..=15)).changed() { self.opts.fps = fps as u8; changed = true; }
-                            let mut mf = self.opts.max_frames as u32;
-                            ui.label(egui::RichText::new("Max frames").size(12.0).color(theme::TEXT_SECONDARY));
-                            if ui.add(egui::Slider::new(&mut mf, 1..=80)).changed() { self.opts.max_frames = mf as u8; changed = true; }
-                        });
-                        if changed {
-                            self.opts_dirty = true;
-                        }
-                    });
-
-                    ui.add_space(10.0);
-                    section_card(ui, |ui| {
-                        ui.label(egui::RichText::new("Upload to ESP32").size(14.0).strong());
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("Asset name").size(12.0).color(theme::TEXT_SECONDARY));
-                            if !self.gallery_name.ends_with(".evg") && !self.gallery_name.contains('.') {
-                                // keep editable while typing; add suffix on upload
-                            }
-                            ui.add(egui::TextEdit::singleline(&mut self.gallery_name).desired_width(220.0).hint_text("my_animation"));
-                        });
-                        let clean = if self.gallery_name.trim().is_empty() {
-                            String::new()
-                        } else {
-                            sanitize_asset_name(self.gallery_name.trim())
-                        };
-                        if !clean.is_empty() {
-                            ui.label(egui::RichText::new(format!("Stored on device as {}", clean)).size(11.0).color(theme::TEXT_MUTED));
-                        }
-                        if let Some(conv) = &self.converted {
-                            let bytes = 12 + conv.frames.len() * FB_BYTES;
-                            let dur_ms = conv.frames.len() as u64 * 1000 / conv.fps.max(1) as u64;
-                            ui.label(egui::RichText::new(format!(
-                                "{} frames · {} fps · {:.2} s · {:.1} KB (1-bit 128×64)",
-                                conv.frames.len(), conv.fps, dur_ms as f32 / 1000.0, bytes as f32 / 1024.0
-                            )).size(12.0).color(theme::SUCCESS_FG));
-                        }
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            let can_upload = self.converted.is_some() && !clean.is_empty() && !self.busy;
-                            if button(ui, can_upload, BtnStyle::Primary, "Upload to device").clicked() {
-                                if let Some(conv) = &self.converted {
-                                    if check_name_unique(&self.assets, &clean) || !asset_exists(&self.assets, &clean) {
-                                        self.busy = true;
-                                        let data = conv.to_evg_bytes();
-                                        let _ = self.worker_tx.send(Job::Upload { name: clean.clone(), data });
-                                    } else {
-                                        self.set_status(false, format!("Asset '{}' already exists — rename it or delete it first.", clean));
-                                    }
-                                }
-                            }
-                            if self.busy {
-                                ui.spinner();
-                                ui.label(egui::RichText::new("working…").size(12.0).color(theme::TEXT_MUTED));
-                            }
-                        });
-                    });
-                });
-
-                ui.add_space(10.0);
-
-                // ----------------------- MIDDLE: local preview -----------------------
-                ui.vertical(|ui| {
-                    ui.set_width(300.0);
-                    section_card(ui, |ui| {
-                        ui.label(egui::RichText::new("Monochrome preview").size(14.0).strong());
-                        ui.add_space(6.0);
-                        let (preview_rect, _) = ui.allocate_exact_size(
-                            Vec2::new(DISPLAY_WIDTH as f32 * 2.0, DISPLAY_HEIGHT as f32 * 2.0),
-                            Sense::hover(),
-                        );
-                        let p = ui.painter_at(preview_rect);
-                        p.rect_filled(preview_rect, CornerRadius::same(6), Color32::from_rgb(7, 12, 20));
-                        if let Some(tex) = &self.local_tex {
-                            p.image(
-                                tex.id(),
-                                preview_rect,
-                                Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1.0, 1.0)),
-                                Color32::WHITE,
-                            );
-                        } else {
-                            p.text(
-                                preview_rect.center(),
-                                egui::Align2::CENTER_CENTER,
-                                "choose an image or GIF",
-                                egui::FontId::proportional(12.0),
-                                theme::TEXT_MUTED,
-                            );
-                        }
-                        p.rect_stroke(preview_rect, CornerRadius::same(6), Stroke::new(1.0, theme::BORDER), StrokeKind::Inside);
-                        if let Some(conv) = &self.converted {
-                            ui.label(egui::RichText::new(format!("Frame {} / {}", self.local_frame + 1, conv.frames.len().max(1))).size(11.5).color(theme::TEXT_MUTED));
-                        }
-                        ui.add_space(4.0);
-                        ui.label(egui::RichText::new("On the device, gallery assets live in 1.4 MB LittleFS flash — they stay available even when the vault is locked. After the idle timeout the dashboard automatically switches to a slideshow; the menu item “Gallery” opens it immediately.").size(11.0).color(theme::TEXT_MUTED));
-                    });
-                });
-
-                ui.add_space(10.0);
-
-                // ----------------------- RIGHT: device gallery assets -----------------------
-                ui.vertical(|ui| {
-                    ui.set_width(340.0);
-                    section_card(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new("On device").size(14.0).strong());
-                            ui.add_space(6.0);
-                            if button(ui, !self.busy, BtnStyle::Secondary, "Refresh").clicked() {
-                                self.busy = true;
-                                let _ = self.worker_tx.send(Job::ListAssets);
-                            }
-                        });
-                        ui.add_space(4.0);
-                        if self.assets.is_empty() {
-                            ui.label(egui::RichText::new("No gallery assets on the ESP32 yet. Convert an image/GIF and upload it here.").size(12.0).color(theme::TEXT_MUTED));
-                        }
-                        let mut to_delete: Option<String> = None;
-                        egui::ScrollArea::vertical().id_salt("asset_list").max_height(260.0).show(ui, |ui| {
-                            for a in &self.assets {
-                                egui::Frame::new()
-                                    .fill(theme::BG_SUBTLE)
-                                    .stroke(Stroke::new(1.0, theme::BORDER))
-                                    .corner_radius(CornerRadius::same(8))
-                                    .inner_margin(egui::Margin::same(8))
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.vertical(|ui| {
-                                                ui.label(egui::RichText::new(&a.name).size(12.5).strong());
-                                                ui.label(egui::RichText::new(format!("{} frames · {} fps · {:.1} KB", a.frames, a.fps, a.size as f32 / 1024.0)).size(11.0).color(theme::TEXT_MUTED));
-                                            });
-                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                                if ui.add_enabled(!self.busy, egui::Button::new("Delete").small()).clicked() {
-                                                    to_delete = Some(a.name.clone());
-                                                }
-                                            });
-                                        });
-                                    });
-                            }
-                        });
-                        if let Some(name) = to_delete {
-                            self.busy = true;
-                            let _ = self.worker_tx.send(Job::Delete { name });
-                        }
-                        ui.add_space(4.0);
-                        let total_bytes: u32 = self.assets.iter().map(|a| a.size).sum();
-                        ui.label(egui::RichText::new(format!("{} asset(s) · {:.1} KB used of ~1.4 MB flash", self.assets.len(), total_bytes as f32 / 1024.0)).size(11.0).color(theme::TEXT_MUTED));
-                    });
-                });
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.allocate_ui_with_layout(
+                    Vec2::new(left_w, 0.0),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        ui.set_width(left_w);
+                        self.render_gallery_source_card(ui);
+                        ui.add_space(10.0);
+                        self.render_gallery_upload_card(ui);
+                    },
+                );
+                ui.allocate_ui_with_layout(
+                    Vec2::new(mid_w, 0.0),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        ui.set_width(mid_w);
+                        self.render_gallery_preview_card(ui);
+                    },
+                );
+                ui.allocate_ui_with_layout(
+                    Vec2::new(right_w, 0.0),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        ui.set_width(right_w);
+                        self.render_gallery_device_card(ui);
+                    },
+                );
             });
-        });
+        } else if avail >= 600.0 {
+            // Standard windowed mode (e.g. 920x680): 2 columns — zero horizontal overflow!
+            let left_w = ((avail - gap) * 0.53).max(300.0);
+            let right_w = (avail - left_w - gap).max(250.0);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.allocate_ui_with_layout(
+                    Vec2::new(left_w, 0.0),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        ui.set_width(left_w);
+                        self.render_gallery_source_card(ui);
+                        ui.add_space(10.0);
+                        self.render_gallery_upload_card(ui);
+                    },
+                );
+                ui.allocate_ui_with_layout(
+                    Vec2::new(right_w, 0.0),
+                    egui::Layout::top_down(egui::Align::LEFT),
+                    |ui| {
+                        ui.set_width(right_w);
+                        self.render_gallery_preview_card(ui);
+                        ui.add_space(10.0);
+                        self.render_gallery_device_card(ui);
+                    },
+                );
+            });
+        } else {
+            // Narrow window (<600px content area): clean single column
+            self.render_gallery_source_card(ui);
+            ui.add_space(10.0);
+            self.render_gallery_preview_card(ui);
+            ui.add_space(10.0);
+            self.render_gallery_upload_card(ui);
+            ui.add_space(10.0);
+            self.render_gallery_device_card(ui);
+        }
     }
 
     fn load_source_file(&mut self, path: PathBuf) {
         match decode_source(&path) {
             Ok(src) => {
-                let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("image");
+                let stem = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("image");
                 self.gallery_name = stem.to_string();
                 self.convert_err = None;
                 self.source = Some(src);
@@ -1553,12 +2412,4 @@ impl DisplayTab {
             }
         }
     }
-}
-
-fn asset_exists(assets: &[DeviceAsset], name: &str) -> bool {
-    assets.iter().any(|a| a.name == name)
-}
-
-fn check_name_unique(_assets: &[DeviceAsset], _name: &str) -> bool {
-    true
 }

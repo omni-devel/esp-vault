@@ -14,8 +14,70 @@ static bool s_time_synced = false;
 static uint64_t s_boot_unix = 0;
 static uint32_t s_last_prune_ms = 0;
 
+static BoardLogEntry s_ring[BoardLog::RING_CAPACITY];
+static uint8_t s_ring_head = 0;
+static uint8_t s_ring_count = 0;
+static BoardLog::ErrorHook s_error_hook = nullptr;
+
+static bool contains_icase(const char* haystack, const char* needle) {
+    if (!haystack || !needle || !*needle) return false;
+    for (const char* p = haystack; *p; ++p) {
+        const char* a = p;
+        const char* b = needle;
+        while (*a && *b) {
+            char ca = (*a >= 'A' && *a <= 'Z') ? static_cast<char>(*a + 32) : *a;
+            char cb = (*b >= 'A' && *b <= 'Z') ? static_cast<char>(*b + 32) : *b;
+            if (ca != cb) break;
+            ++a;
+            ++b;
+        }
+        if (*b == '\0') return true;
+    }
+    return false;
+}
+
+static bool classify_is_error(const char* tag, const char* msg) {
+    if (!tag || !msg) return false;
+    // Normal USB unplug / daemon stop is not a hardware/storage error popup
+    if (strcmp(tag, "HOST") == 0) return false;
+    if (strcmp(tag, "ERR") == 0 || strcmp(tag, "ERROR") == 0) return true;
+    return contains_icase(msg, "err") ||
+           contains_icase(msg, "fail") ||
+           contains_icase(msg, "corrupt") ||
+           contains_icase(msg, "mismatch") ||
+           contains_icase(msg, "not detected") ||
+           contains_icase(msg, "denied") ||
+           contains_icase(msg, "abort");
+}
+
 void BoardLog::set_sd_ready(bool ready) {
     s_sd_ready = ready;
+}
+
+void BoardLog::set_error_hook(ErrorHook hook) {
+    s_error_hook = hook;
+}
+
+uint8_t BoardLog::recent_count() {
+    return s_ring_count;
+}
+
+uint8_t BoardLog::recent_error_count() {
+    uint8_t errs = 0;
+    for (uint8_t i = 0; i < s_ring_count; ++i) {
+        uint8_t slot = static_cast<uint8_t>((s_ring_head + RING_CAPACITY - 1 - i) % RING_CAPACITY);
+        if (s_ring[slot].is_error) errs++;
+    }
+    return errs;
+}
+
+bool BoardLog::get_recent(uint8_t idx_from_newest, BoardLogEntry& out) {
+    if (idx_from_newest >= s_ring_count) return false;
+    uint8_t slot = static_cast<uint8_t>(
+        (s_ring_head + RING_CAPACITY - 1 - idx_from_newest) % RING_CAPACITY
+    );
+    out = s_ring[slot];
+    return true;
 }
 
 void BoardLog::set_unix_time(uint64_t now_unix) {
@@ -35,7 +97,33 @@ uint64_t BoardLog::current_unix_time() {
 }
 
 void BoardLog::log(const char* tag, const char* msg) {
-    if (!s_sd_ready || !tag || !msg) return;
+    if (!tag || !msg) return;
+
+    uint64_t ts = current_unix_time();
+    uint32_t up_ms = millis();
+
+    // Always store in RAM ring buffer (works even before/without SD card)
+    BoardLogEntry& ent = s_ring[s_ring_head];
+    memset(&ent, 0, sizeof(ent));
+    ent.unix_ts = ts;
+    ent.up_ms = up_ms;
+    strncpy(ent.tag, tag, sizeof(ent.tag) - 1);
+    size_t dst_i = 0;
+    for (size_t i = 0; msg[i] != '\0' && dst_i + 1 < sizeof(ent.msg); ++i) {
+        char c = msg[i];
+        ent.msg[dst_i++] = (c == '\n' || c == '\r') ? ' ' : c;
+    }
+    ent.msg[dst_i] = '\0';
+    ent.is_error = classify_is_error(ent.tag, ent.msg);
+
+    s_ring_head = static_cast<uint8_t>((s_ring_head + 1) % RING_CAPACITY);
+    if (s_ring_count < RING_CAPACITY) s_ring_count++;
+
+    if (ent.is_error && s_error_hook) {
+        s_error_hook(ent.tag, ent.msg);
+    }
+
+    if (!s_sd_ready) return;
 
     // If log grew past MAX_LOG_BYTES, prune before appending
     if (SD_MMC.exists(PATH_BOARD_LOG)) {
@@ -52,8 +140,6 @@ void BoardLog::log(const char* tag, const char* msg) {
     File f = SD_MMC.open(PATH_BOARD_LOG, FILE_APPEND);
     if (!f) return;
 
-    uint64_t ts = current_unix_time();
-    uint32_t up_ms = millis();
     char hdr[48];
     int hlen = snprintf(
         hdr, sizeof(hdr), "%llu|%lu|%s ",
@@ -79,7 +165,7 @@ void BoardLog::log(const char* tag, const char* msg) {
 }
 
 void BoardLog::logf(const char* tag, const char* fmt, ...) {
-    if (!s_sd_ready || !fmt) return;
+    if (!tag || !fmt) return;
     char buf[192];
     va_list ap;
     va_start(ap, fmt);
@@ -252,7 +338,12 @@ bool BoardLog::read_slice(uint32_t offset, uint8_t* out_buf, uint16_t max_len,
 }
 
 bool BoardLog::clear() {
-    if (!s_sd_ready) return false;
+    s_ring_head = 0;
+    s_ring_count = 0;
+    if (!s_sd_ready) {
+        log("LOGS", "cleared by user");
+        return false;
+    }
     if (SD_MMC.exists(PATH_BOARD_LOG)) {
         SD_MMC.remove(PATH_BOARD_LOG);
     }

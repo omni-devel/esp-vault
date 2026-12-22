@@ -103,7 +103,7 @@ struct Frame {
     uint8_t cmd;
     uint8_t seq;
     uint16_t len;
-    uint8_t payload[MAX_PAYLOAD];
+    alignas(4) uint8_t payload[MAX_PAYLOAD];
 };
 
 uint32_t crc32_step(uint32_t crc, const uint8_t* data, size_t len);

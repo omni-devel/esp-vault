@@ -1602,7 +1602,83 @@ impl eframe::App for EspVaultApp {
             )
             .show(ctx, |ui| {
                 let (title, subtitle) = self.active_tab.title_and_subtitle();
-                ui.horizontal(|ui| {
+                let avail_w = ui.available_width();
+                let reserved_right = if self.is_mounted { 395.0 } else { 295.0 };
+
+                let mut render_toolbar_controls = |ui: &mut egui::Ui| {
+                    if let Some(ref st) = self.device_status {
+                        let (dot, bg, border, fg) = match st.state {
+                            VaultState::Unlocked => (
+                                theme::SUCCESS,
+                                theme::SUCCESS_BG,
+                                theme::SUCCESS,
+                                theme::SUCCESS_FG,
+                            ),
+                            VaultState::Locked => (
+                                theme::WARNING,
+                                theme::WARNING_BG,
+                                theme::WARNING,
+                                theme::WARNING_FG,
+                            ),
+                            VaultState::Uninitialized => (
+                                theme::ACCENT,
+                                theme::ACCENT_SOFT_BG,
+                                theme::ACCENT,
+                                theme::ACCENT_SOFT_FG,
+                            ),
+                            VaultState::NoSd => (
+                                theme::DANGER,
+                                theme::DANGER_BG,
+                                theme::DANGER_BORDER,
+                                theme::DANGER_FG,
+                            ),
+                        };
+                        status_badge(ui, st.state.label(), dot, bg, border, fg);
+                    } else {
+                        status_badge(
+                            ui,
+                            "Disconnected",
+                            theme::TEXT_MUTED,
+                            theme::BG_CARD,
+                            theme::BORDER,
+                            theme::TEXT_SECONDARY,
+                        );
+                    }
+
+                    if self.is_mounted {
+                        let mount_badge = if self.mounted_volumes.len() > 1 {
+                            format!("{} Mounted", self.mounted_volumes.len())
+                        } else {
+                            "Mounted".to_string()
+                        };
+                        status_badge(
+                            ui,
+                            &mount_badge,
+                            theme::SUCCESS,
+                            theme::SUCCESS_BG,
+                            theme::SUCCESS,
+                            theme::SUCCESS_FG,
+                        );
+                    }
+
+                    if button(ui, !self.busy, BtnStyle::Ghost, "Sync")
+                        .on_hover_text("Rescan serial ports & refresh device status")
+                        .clicked()
+                    {
+                        self.start_refresh(ctx);
+                    }
+
+                    if !self.is_connected() {
+                        if button(ui, !self.busy, BtnStyle::Primary, "Connect").clicked() {
+                            self.start_connect(ctx);
+                        }
+                    } else if button(ui, !self.busy, BtnStyle::Secondary, "Disconnect").clicked() {
+                        self.start_disconnect(ctx);
+                    }
+                };
+
+                if avail_w < 610.0 {
+                    // Compact window: stack title/subtitle above controls so zero overlap is possible
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         ui.label(
@@ -1617,83 +1693,43 @@ impl eframe::App for EspVaultApp {
                                 .color(theme::TEXT_SECONDARY),
                         );
                     });
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-
-                        if !self.is_connected() {
-                            if button(ui, !self.busy, BtnStyle::Primary, "Connect").clicked() {
-                                self.start_connect(ctx);
-                            }
-                        } else if button(ui, !self.busy, BtnStyle::Secondary, "Disconnect")
-                            .clicked()
-                        {
-                            self.start_disconnect(ctx);
-                        }
-
-                        if button(ui, !self.busy, BtnStyle::Ghost, "Sync")
-                            .on_hover_text("Rescan serial ports & refresh device status")
-                            .clicked()
-                        {
-                            self.start_refresh(ctx);
-                        }
-
-                        if self.is_mounted {
-                            let mount_badge = if self.mounted_volumes.len() > 1 {
-                                format!("{} Mounted", self.mounted_volumes.len())
-                            } else {
-                                "Mounted".to_string()
-                            };
-                            status_badge(
-                                ui,
-                                &mount_badge,
-                                theme::SUCCESS,
-                                theme::SUCCESS_BG,
-                                theme::SUCCESS,
-                                theme::SUCCESS_FG,
-                            );
-                        }
-
-                        if let Some(ref st) = self.device_status {
-                            let (dot, bg, border, fg) = match st.state {
-                                VaultState::Unlocked => (
-                                    theme::SUCCESS,
-                                    theme::SUCCESS_BG,
-                                    theme::SUCCESS,
-                                    theme::SUCCESS_FG,
-                                ),
-                                VaultState::Locked => (
-                                    theme::WARNING,
-                                    theme::WARNING_BG,
-                                    theme::WARNING,
-                                    theme::WARNING_FG,
-                                ),
-                                VaultState::Uninitialized => (
-                                    theme::ACCENT,
-                                    theme::ACCENT_SOFT_BG,
-                                    theme::ACCENT,
-                                    theme::ACCENT_SOFT_FG,
-                                ),
-                                VaultState::NoSd => (
-                                    theme::DANGER,
-                                    theme::DANGER_BG,
-                                    theme::DANGER_BORDER,
-                                    theme::DANGER_FG,
-                                ),
-                            };
-                            status_badge(ui, st.state.label(), dot, bg, border, fg);
-                        } else {
-                            status_badge(
-                                ui,
-                                "Disconnected",
-                                theme::TEXT_MUTED,
-                                theme::BG_CARD,
-                                theme::BORDER,
-                                theme::TEXT_SECONDARY,
-                            );
-                        }
+                        render_toolbar_controls(ui);
                     });
-                });
+                } else {
+                    let left_max = (avail_w - reserved_right).max(180.0);
+                    ui.horizontal(|ui| {
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(left_max, 0.0),
+                            Layout::top_down(Align::LEFT),
+                            |ui| {
+                                ui.set_max_width(left_max);
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.label(
+                                    egui::RichText::new(title)
+                                        .size(19.0)
+                                        .strong()
+                                        .color(theme::TEXT_PRIMARY),
+                                );
+                                ui.label(
+                                    egui::RichText::new(subtitle)
+                                        .size(12.5)
+                                        .color(theme::TEXT_SECONDARY),
+                                );
+                            },
+                        );
+
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            // Render inside a compact left-to-right group pushed to the right edge
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                render_toolbar_controls(ui);
+                            });
+                        });
+                    });
+                }
             });
 
         let hr = hdr_resp.response.rect;
@@ -1717,7 +1753,12 @@ impl eframe::App for EspVaultApp {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         // Constrain content width cleanly for balanced desktop proportions
-                        let max_w = ui.available_width().min(860.0);
+                        let width_cap = if self.active_tab == ActiveTab::Display {
+                            1160.0
+                        } else {
+                            920.0
+                        };
+                        let max_w = ui.available_width().min(width_cap);
                         ui.set_max_width(max_w);
 
                         // System driver install prompt banner
@@ -1878,10 +1919,8 @@ impl eframe::App for EspVaultApp {
 
 impl EspVaultApp {
     fn render_dashboard_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        // 3 pixel-identical 88px tall metric tiles
         let avail_w = ui.available_width();
         let gap = 12.0;
-        let tile_w = ((avail_w - gap * 2.0) / 3.0).max(160.0);
 
         let (port_val, port_sub) = match &self.config.port_mode {
             PortMode::Auto => {
@@ -1952,11 +1991,45 @@ impl EspVaultApp {
             "Inactive".into()
         };
 
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = gap;
+        if avail_w >= 500.0 {
+            let tile_w = (avail_w - gap * 2.0) / 3.0;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                metric_tile(
+                    ui,
+                    tile_w,
+                    "DEVICE & PORT",
+                    &port_val,
+                    &port_sub,
+                    Icon::Usb,
+                    theme::ACCENT_SOFT_FG,
+                    None,
+                );
+                metric_tile(
+                    ui,
+                    tile_w,
+                    "MICROSD STORAGE",
+                    &sd_val,
+                    &sd_sub,
+                    Icon::SdCard,
+                    theme::SUCCESS,
+                    sd_prog,
+                );
+                metric_tile(
+                    ui,
+                    tile_w,
+                    "ACTIVE SESSION",
+                    &sess_val,
+                    &entries_sub,
+                    Icon::Clock,
+                    theme::WARNING,
+                    None,
+                );
+            });
+        } else {
             metric_tile(
                 ui,
-                tile_w,
+                avail_w,
                 "DEVICE & PORT",
                 &port_val,
                 &port_sub,
@@ -1964,9 +2037,10 @@ impl EspVaultApp {
                 theme::ACCENT_SOFT_FG,
                 None,
             );
+            ui.add_space(8.0);
             metric_tile(
                 ui,
-                tile_w,
+                avail_w,
                 "MICROSD STORAGE",
                 &sd_val,
                 &sd_sub,
@@ -1974,9 +2048,10 @@ impl EspVaultApp {
                 theme::SUCCESS,
                 sd_prog,
             );
+            ui.add_space(8.0);
             metric_tile(
                 ui,
-                tile_w,
+                avail_w,
                 "ACTIVE SESSION",
                 &sess_val,
                 &entries_sub,
@@ -1984,7 +2059,7 @@ impl EspVaultApp {
                 theme::WARNING,
                 None,
             );
-        });
+        }
 
         ui.add_space(16.0);
 
@@ -2531,10 +2606,12 @@ impl EspVaultApp {
                             let mut action_mount = false;
                             let mut action_open: Option<String> = None;
 
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                let path_edit_w =
+                                    (ui.available_width() - 220.0).clamp(140.0, 340.0);
                                 ui.add(
                                     egui::TextEdit::singleline(&mut edited_draft)
-                                        .desired_width(340.0)
+                                        .desired_width(path_edit_w)
                                         .hint_text("/home/user/vault-folder"),
                                 );
                                 if button(ui, !self.busy, BtnStyle::Secondary, "Browse...").clicked()
@@ -2544,38 +2621,34 @@ impl EspVaultApp {
                                     }
                                 }
 
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if path_dirty && !edited_draft.trim().is_empty() {
-                                        if button(
-                                            ui,
-                                            !self.busy,
-                                            BtnStyle::Primary,
-                                            "Save & Mount",
-                                        )
-                                        .clicked()
-                                        {
-                                            action_save_mount = true;
-                                        }
-                                    } else if is_vol_mounted {
-                                        if button(ui, !self.busy, BtnStyle::Secondary, "Unmount")
-                                            .clicked()
-                                        {
-                                            action_unmount = true;
-                                        }
-                                        if let Some(ref p) = saved_path {
-                                            if button(ui, true, BtnStyle::Primary, "Open").clicked()
-                                            {
-                                                action_open = Some(p.clone());
-                                            }
-                                        }
-                                    } else if !edited_draft.trim().is_empty() {
-                                        if button(ui, !self.busy, BtnStyle::Primary, "Mount")
-                                            .clicked()
-                                        {
-                                            action_mount = true;
+                                if path_dirty && !edited_draft.trim().is_empty() {
+                                    if button(
+                                        ui,
+                                        !self.busy,
+                                        BtnStyle::Primary,
+                                        "Save & Mount",
+                                    )
+                                    .clicked()
+                                    {
+                                        action_save_mount = true;
+                                    }
+                                } else if is_vol_mounted {
+                                    if let Some(ref p) = saved_path {
+                                        if button(ui, true, BtnStyle::Primary, "Open").clicked() {
+                                            action_open = Some(p.clone());
                                         }
                                     }
-                                });
+                                    if button(ui, !self.busy, BtnStyle::Secondary, "Unmount")
+                                        .clicked()
+                                    {
+                                        action_unmount = true;
+                                    }
+                                } else if !edited_draft.trim().is_empty() {
+                                    if button(ui, !self.busy, BtnStyle::Primary, "Mount").clicked()
+                                    {
+                                        action_mount = true;
+                                    }
+                                }
                             });
                             self.draft_volume_paths
                                 .insert(v.id.clone(), edited_draft.clone());
@@ -2772,15 +2845,15 @@ impl EspVaultApp {
                 .or_else(|| self.volumes.first().map(|v| v.id.clone()))
                 .unwrap_or_default();
 
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.explorer_search)
-                        .desired_width(200.0)
+                        .desired_width(170.0)
                         .hint_text("Search files..."),
                 );
                 ui.add(
                     egui::TextEdit::singleline(&mut self.new_folder_name)
-                        .desired_width(180.0)
+                        .desired_width(160.0)
                         .hint_text("New folder path..."),
                 );
                 if button(
@@ -2800,11 +2873,9 @@ impl EspVaultApp {
                     };
                     self.start_mkdir(ctx, full_dev_path);
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if button(ui, !self.busy, BtnStyle::Ghost, "Refresh").clicked() {
-                        self.start_refresh(ctx);
-                    }
-                });
+                if button(ui, !self.busy, BtnStyle::Ghost, "Refresh").clicked() {
+                    self.start_refresh(ctx);
+                }
             });
 
             ui.add_space(8.0);
@@ -3233,7 +3304,7 @@ impl EspVaultApp {
 
             divider(ui);
             ui.add_space(4.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let install_label = if st.is_fully_installed() {
                     "Reinstall Driver & Manager"
                 } else {
@@ -3275,12 +3346,10 @@ impl EspVaultApp {
                     }
                 }
 
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if button(ui, true, BtnStyle::Ghost, "Re-check").clicked() {
-                        self.install_status = check_installation();
-                        self.trigger_daemon_poll(ctx, false);
-                    }
-                });
+                if button(ui, true, BtnStyle::Ghost, "Re-check").clicked() {
+                    self.install_status = check_installation();
+                    self.trigger_daemon_poll(ctx, false);
+                }
             });
         });
 
@@ -3381,7 +3450,7 @@ impl EspVaultApp {
     fn render_logs_tab(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         section_card(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if button(
                     ui,
                     true,
@@ -3412,43 +3481,41 @@ impl EspVaultApp {
                     self.fetch_board_logs(&ctx);
                 }
 
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    match self.log_source {
-                        LogSource::Driver => {
-                            if button(ui, true, BtnStyle::Ghost, "Clear Log").clicked() {
-                                self.logs.clear();
-                            }
-                        }
-                        LogSource::Board => {
-                            let connected =
-                                self.resolved_port.is_some() || self.direct_client.is_some();
-                            if button(
-                                ui,
-                                connected && !self.board_logs_loading,
-                                BtnStyle::Ghost,
-                                "Clear SD Log",
-                            )
-                            .clicked()
-                            {
-                                self.clear_board_logs(&ctx);
-                            }
-                            if button(
-                                ui,
-                                connected && !self.board_logs_loading,
-                                BtnStyle::Secondary,
-                                if self.board_logs_loading {
-                                    "Loading..."
-                                } else {
-                                    "Refresh"
-                                },
-                            )
-                            .clicked()
-                            {
-                                self.fetch_board_logs(&ctx);
-                            }
+                match self.log_source {
+                    LogSource::Driver => {
+                        if button(ui, true, BtnStyle::Ghost, "Clear Log").clicked() {
+                            self.logs.clear();
                         }
                     }
-                });
+                    LogSource::Board => {
+                        let connected =
+                            self.resolved_port.is_some() || self.direct_client.is_some();
+                        if button(
+                            ui,
+                            connected && !self.board_logs_loading,
+                            BtnStyle::Secondary,
+                            if self.board_logs_loading {
+                                "Loading..."
+                            } else {
+                                "Refresh"
+                            },
+                        )
+                        .clicked()
+                        {
+                            self.fetch_board_logs(&ctx);
+                        }
+                        if button(
+                            ui,
+                            connected && !self.board_logs_loading,
+                            BtnStyle::Ghost,
+                            "Clear SD Log",
+                        )
+                        .clicked()
+                        {
+                            self.clear_board_logs(&ctx);
+                        }
+                    }
+                }
             });
 
             if self.log_source == LogSource::Board {

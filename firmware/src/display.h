@@ -18,6 +18,8 @@ constexpr uint8_t DISPLAY_HEIGHT = 64;
 constexpr uint8_t DISPLAY_MAX_WIDGETS = 8;
 constexpr uint16_t DISPLAY_CFG_SIZE = 192; // 8-byte header + 8 * 23-byte widget records
 constexpr uint8_t DISPLAY_CFG_VERSION = 1;
+constexpr uint8_t DISPLAY_FLAG_INVERT = 0x01;
+constexpr uint8_t DISPLAY_FLAG_NO_SCREENSAVER = 0x02; // 0 = auto screensaver enabled, 1 = disabled
 constexpr uint8_t DISPLAY_MAX_ASSETS = 16;
 
 // Widget type identifiers used by the PC constructor and firmware renderer.
@@ -46,10 +48,11 @@ public:
     };
 
     static void init();
-    static void tick();
+    static void tick(bool io_active = false);
 
     static bool is_present();
     static bool menu_active();
+    static bool captures_rapid_clicks();
     // Called around SD_MMC.begin() to release/re-attach the I2C pins (GPIO13 is SD DAT3).
     static void before_sd_init();
     static void after_sd_init();
@@ -58,7 +61,8 @@ public:
     // Button input routed by main.cpp (LockButton events).
     static Action on_single_click();
     static Action on_hold_1s();
-    static void on_double_click();
+    static void on_double_click(bool vault_unlocked);
+    static void on_triple_click_lock(bool was_unlocked);
     static void on_release_early();
 
     // Periodic status pushed from main.cpp.
@@ -68,6 +72,9 @@ public:
     // OTA / Flash Mode screen.
     static void set_flash_mode(bool active);
     static void set_ota_progress(uint32_t written, uint32_t total);
+
+    // Popup error window triggered automatically by BoardLog on errors (dismissed on button press).
+    static void show_error_log(const char* tag, const char* msg);
 
     // ---- Protocol command handlers (called from main.cpp handle_frame) ----
     static uint16_t cmd_get_config(uint8_t* out, uint16_t maxlen);

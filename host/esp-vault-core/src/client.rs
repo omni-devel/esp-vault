@@ -379,6 +379,13 @@ impl VaultClient {
     }
 
     fn log_serial_noise(bytes: &[u8]) {
+        // Never log stale/late binary protocol frames (e.g. a late ListIndex slice after
+        // a UART timeout retry), which could otherwise dump decrypted metadata strings.
+        if bytes.windows(2).any(|w| w == [SYNC_0, SYNC_1])
+            || bytes.windows(4).any(|w| w == b"EVI2" || w == b"EVI1")
+        {
+            return;
+        }
         let mut text = String::new();
         for &b in bytes {
             if b == b'\n' || b == b'\r' || (0x20..=0x7E).contains(&b) {
